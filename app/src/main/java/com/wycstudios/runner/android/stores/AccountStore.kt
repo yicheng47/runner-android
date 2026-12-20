@@ -14,10 +14,13 @@ import com.wycstudios.runner.android.services.keystore.PendingSignOut
 import com.wycstudios.runner.android.services.keystore.SecretStore
 import com.wycstudios.runner.android.services.keystore.SecretStoreException
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicLong
 
 sealed class AccountState {
@@ -67,6 +70,7 @@ class AccountStore(
 ) {
     private val stateLock = Any()
     private val generation = AtomicLong(0L)
+    private val pollWakeSignal = Channel<Unit>(Channel.CONFLATED)
     private var activeCredential: AccountCredential? = null
     private val _state: MutableStateFlow<AccountState>
     val state: StateFlow<AccountState>
@@ -217,13 +221,75 @@ class AccountStore(
         return Result.success(poll.state)
     }
 
+    fun wakeEnrollmentPoll() {
+        if (_state.value is AccountState.Enrolling) {
+            pollWakeSignal.trySend(Unit)
+        }
+    }
+
     suspend fun pollUntilFinished(): Result<EnrollmentState> {
+        val initial = _state.value as? AccountState.Enrolling
+            ?: return Result.failure(IllegalStateException("No enrollment in progress."))
+        val baseIntervalSeconds = initial.intervalSeconds.coerceAtLeast(1).toLong()
+        var currentIntervalSeconds = baseIntervalSeconds
+
         while (true) {
+            while (pollWakeSignal.tryReceive().isSuccess) Unit
             val enrolling = _state.value as? AccountState.Enrolling
-                ?: return Result.failure(IllegalStateException("No enrollment in progress."))
-            val result = pollOnce().getOrElse { err -> return Result.failure(err) }
-            if (result != EnrollmentState.Pending) return Result.success(result)
-            delay(enrolling.intervalSeconds * 1_000L)
+                ?: return Result.failure(CancellationException("Enrollment was cancelled or superseded."))
+            if (enrolling.origin != initial.origin || enrolling.deviceCode.value != initial.deviceCode.value) {
+                return Result.failure(CancellationException("Enrollment was cancelled or superseded."))
+            }
+
+            val attempt = pollOnce()
+            if (attempt.isSuccess) {
+                val state = attempt.getOrThrow()
+                if (state != EnrollmentState.Pending) return Result.success(state)
+                currentIntervalSeconds = baseIntervalSeconds
+                waitForNextPoll(enrolling.expiresAtMs, currentIntervalSeconds * 1_000L)
+                continue
+            }
+
+            val err = attempt.exceptionOrNull()!!
+            if (err is CancellationException) {
+                currentCoroutineContext().ensureActive()
+                return Result.failure(err)
+            }
+            if (err is SecretStoreException) {
+                return Result.failure(err)
+            }
+            if (err is HubRpcException) {
+                when (err.code) {
+                    in TERMINAL_POLL_ERROR_CODES -> return Result.failure(err)
+                    "resource_exhausted" -> {
+                        currentIntervalSeconds = maxOf(
+                            currentIntervalSeconds + RESOURCE_EXHAUSTED_STEP_SECONDS,
+                            err.retryAfterSeconds ?: 0L,
+                        )
+                        if (clockMs() < enrolling.expiresAtMs) {
+                            waitForNextPoll(enrolling.expiresAtMs, currentIntervalSeconds * 1_000L)
+                        }
+                        continue
+                    }
+                    else -> {
+                        currentIntervalSeconds = minOf(MAX_POLL_BACKOFF_SECONDS, currentIntervalSeconds * 2L)
+                        if (clockMs() < enrolling.expiresAtMs) {
+                            waitForNextPoll(enrolling.expiresAtMs, currentIntervalSeconds * 1_000L)
+                        }
+                        continue
+                    }
+                }
+            }
+            return Result.failure(err)
+        }
+    }
+
+    private suspend fun waitForNextPoll(expiresAtMs: Long, delayMs: Long) {
+        val remainingMs = (expiresAtMs - clockMs()).coerceAtLeast(0L)
+        val boundedMs = minOf(delayMs, remainingMs)
+        if (boundedMs <= 0L) return
+        withTimeoutOrNull(boundedMs) {
+            pollWakeSignal.receive()
         }
     }
 
@@ -231,6 +297,7 @@ class AccountStore(
         if (_state.value is AccountState.Enrolling) {
             generation.incrementAndGet()
             _state.value = AccountState.SignedOut()
+            pollWakeSignal.trySend(Unit)
         }
     }
 
@@ -384,5 +451,15 @@ class AccountStore(
             clientId = normalized.clientId,
             account = normalized.account,
         ) to normalized
+    }
+
+    companion object {
+        private const val RESOURCE_EXHAUSTED_STEP_SECONDS: Long = 5L
+        private const val MAX_POLL_BACKOFF_SECONDS: Long = 60L
+        private val TERMINAL_POLL_ERROR_CODES = setOf(
+            "invalid_argument",
+            "permission_denied",
+            "protocol",
+        )
     }
 }

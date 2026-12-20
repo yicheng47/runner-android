@@ -37,6 +37,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -54,6 +55,7 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.time.Instant
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.EmptyCoroutineContext
 
 const val LOCAL_NETWORK_PERMISSION_ERROR: String =
@@ -97,6 +99,11 @@ class Hosts(
     private val canUseLan: () -> Boolean = { true },
     private val ioDispatcher: CoroutineDispatcher? = null,
     private val onHostActivity: (() -> Unit)? = null,
+    private val canAutoReconnect: () -> Boolean = { true },
+    private val networkHandoffPingTimeoutMs: Long = NETWORK_HANDOFF_PING_TIMEOUT_MS,
+    private val autoReconnectBaseDelayMs: Long = DEFAULT_AUTO_RECONNECT_BASE_DELAY_MS,
+    private val autoReconnectMaxDelayMs: Long = DEFAULT_AUTO_RECONNECT_MAX_DELAY_MS,
+    private val autoReconnectMaxAttempts: Int = DEFAULT_AUTO_RECONNECT_MAX_ATTEMPTS,
 ) {
     private val reconcileMutex = Mutex()
     private val standbyProbeSemaphore = Semaphore(STANDBY_PROBE_CONCURRENCY)
@@ -115,6 +122,7 @@ class Hosts(
         class OnLanPermissionGranted : HostIntent()
         class DisconnectActive : HostIntent()
         data class NetworkTransition(val forceReconnect: Boolean) : HostIntent()
+        data class AutoReconnect(val fingerprint: String, val epoch: Long) : HostIntent()
     }
 
     private val policyWriteChannel = Channel<Pair<() -> Unit, HostIntent>>(capacity = Channel.UNLIMITED)
@@ -122,8 +130,23 @@ class Hosts(
     private val dialLock = Any()
     private var inFlightDialJob: Job? = null
     private var inFlightDialTarget: String? = null
+    private var inFlightDialIsAutoReconnect: Boolean = false
     private var latestOpenGeneration: Long = 0L
     private var pendingEnsureOpenJob: Job? = null
+
+    private val autoReconnectLock = Any()
+    @Volatile
+    private var appInForeground: Boolean = false
+    @Volatile
+    private var disconnectedByCaller: Boolean = false
+    private var autoReconnectJob: Job? = null
+    private var autoReconnectTargetFp: String? = null
+    private var autoReconnectAttempts: Int = 0
+    private var autoReconnectEpoch: Long = 0L
+    private var autoReconnectTriggeredForClient: HostClient? = null
+
+    private val _connectAttemptGeneration = MutableStateFlow(0L)
+    internal val connectAttemptGeneration: StateFlow<Long> = _connectAttemptGeneration.asStateFlow()
 
     private val _openSessionsHost = MutableStateFlow<String?>(null)
     val openSessionsHost: StateFlow<String?> = _openSessionsHost.asStateFlow()
@@ -198,13 +221,45 @@ class Hosts(
 
     fun activeHostClient(): HostClient? = activeClient
 
+    fun setForeground(inForeground: Boolean) {
+        val pendingState: Triple<HostClient?, String, HostConnectionState>? = synchronized(autoReconnectLock) {
+            appInForeground = inForeground
+            if (!inForeground) {
+                cancelAutoReconnectLocked(resetAttempts = true)
+                null
+            } else {
+                val fp = _openSessionsHost.value
+                val activeConn = _activeConnection.value
+                val st = if (fp != null && activeConn.first == fp) activeConn.second else null
+                if (fp != null && st != null && (st is HostConnectionState.Disconnected || st is HostConnectionState.Error)) {
+                    Triple(activeClient?.takeIf { it.fingerprint == fp }, fp, st)
+                } else {
+                    null
+                }
+            }
+        }
+        if (!inForeground) {
+            cancelInFlightAutoReconnectDial()
+            return
+        }
+        if (pendingState != null) {
+            maybeScheduleAutoReconnect(pendingState.first, pendingState.second, pendingState.third)
+        }
+    }
+
     /**
      * Switches the single active host (`openSessionsHost`). Any previously active [HostClient] is
      * cleanly closed before opening the new host so at most one persistent channel exists.
      * Re-evaluates allowed targets if the current active route is no longer permitted.
      */
-    suspend fun openHost(fingerprint: String?): Result<Unit> = reconcileMutex.withLock {
-        openHostLocked(fingerprint)
+    suspend fun openHost(fingerprint: String?): Result<Unit> {
+        disconnectedByCaller = false
+        if (fingerprint != null) _connectAttemptGeneration.update { it + 1L }
+        cancelAutoReconnect(resetAttempts = true)
+        cancelInFlightAutoReconnectDial()
+        return reconcileMutex.withLock {
+            openHostLocked(fingerprint)
+        }
     }
 
     /**
@@ -214,8 +269,11 @@ class Hosts(
      * stall on disk I/O or slow network dials, and route reorders never cancel an in-flight dial.
      */
     fun requestOpenHost(fingerprint: String?): Job {
+        disconnectedByCaller = false
+        if (fingerprint != null) _connectAttemptGeneration.update { it + 1L }
+        cancelAutoReconnect(resetAttempts = true)
         val gen = synchronized(dialLock) {
-            if (inFlightDialTarget != fingerprint) {
+            if (inFlightDialTarget != fingerprint || inFlightDialIsAutoReconnect) {
                 inFlightDialJob?.cancel()
             }
             ++latestOpenGeneration
@@ -224,6 +282,7 @@ class Hosts(
     }
 
     fun requestEnsureOpenHost(): Job = synchronized(dialLock) {
+        disconnectedByCaller = false
         val existing = pendingEnsureOpenJob
         if (existing != null && existing.isActive) {
             return@synchronized existing
@@ -247,6 +306,9 @@ class Hosts(
             localStore.setTurnedOff(fingerprint, turnedOff)
             if (turnedOff) {
                 _standbyProbes.update { it - fingerprint }
+                if (_openSessionsHost.value == fingerprint) {
+                    cancelAutoReconnect(resetAttempts = true)
+                }
                 cancelInFlightDial(onlyIfTarget = fingerprint)
             }
         }
@@ -265,6 +327,8 @@ class Hosts(
         enqueuePolicyWrite(HostIntent.OnLanPermissionGranted()) {}
 
     fun requestDisconnectActiveHost(): Job {
+        disconnectedByCaller = true
+        cancelAutoReconnect(resetAttempts = true)
         cancelInFlightDial()
         return enqueuePolicyWrite(HostIntent.DisconnectActive()) {}
     }
@@ -272,33 +336,38 @@ class Hosts(
     fun requestHandleNetworkTransition(forceReconnect: Boolean = false): Job =
         enqueuePolicyWrite(HostIntent.NetworkTransition(forceReconnect)) {}
 
-    suspend fun disconnectActiveHost() = reconcileMutex.withLock {
-        closeActiveClientLocked()
+    suspend fun disconnectActiveHost() {
+        disconnectedByCaller = true
+        cancelAutoReconnect(resetAttempts = true)
+        cancelInFlightAutoReconnectDial()
+        reconcileMutex.withLock {
+            closeActiveClientLocked()
+        }
     }
 
     suspend fun handleNetworkTransition(forceReconnect: Boolean = false) = reconcileMutex.withLock {
+        if (!canAutoReconnect()) return@withLock
+        disconnectedByCaller = false
+        cancelAutoReconnect(resetAttempts = true)
         val fp = _openSessionsHost.value ?: return@withLock
         val local = localStore.get(fp) ?: return@withLock
         if (local.isTurnedOff) return@withLock
         val current = activeClient
         if (current == null || current.fingerprint != fp) {
             val curState = _activeConnection.value.takeIf { it.first == fp }?.second
-            if (curState is HostConnectionState.Revoked ||
-                curState is HostConnectionState.Paused ||
-                curState is HostConnectionState.RelaySignedOut
-            ) {
+            if (curState != null && !isAutoReconnectable(curState)) {
                 return@withLock
             }
             openHostLocked(fp)
             return@withLock
         }
-        when (current.state.value) {
+        when (val st = current.state.value) {
             is HostConnectionState.Connected -> {
                 if (forceReconnect) {
                     closeActiveClientLocked()
                     openHostLocked(fp)
                 } else {
-                    val alive = withTimeoutOrNull(NETWORK_HANDOFF_PING_TIMEOUT_MS) { current.ping() }?.isSuccess == true
+                    val alive = withTimeoutOrNull(networkHandoffPingTimeoutMs) { current.ping() }?.isSuccess == true
                     if (!alive) {
                         closeActiveClientLocked()
                         openHostLocked(fp)
@@ -312,11 +381,17 @@ class Hosts(
                                 isRouteStillAllowed = { target -> isRouteCurrentlyAllowed(fp, target) },
                             )
                         }
+                        if (activeClient === current && current.state.value is HostConnectionState.Connected) {
+                            val store = hostStoreFor(fp)
+                            scope.launch { store.refreshOverview() }
+                        }
                     }
                 }
             }
             is HostConnectionState.Disconnected, is HostConnectionState.Error -> {
-                openHostLocked(fp)
+                if (isAutoReconnectable(st)) {
+                    openHostLocked(fp)
+                }
             }
             else -> Unit
         }
@@ -358,11 +433,24 @@ class Hosts(
         }
     }
 
-    private suspend fun runTrackableDial(targetFp: String?, block: suspend () -> Unit) {
+    private fun cancelInFlightAutoReconnectDial() {
+        synchronized(dialLock) {
+            if (inFlightDialIsAutoReconnect) {
+                inFlightDialJob?.cancel()
+            }
+        }
+    }
+
+    private suspend fun runTrackableDial(
+        targetFp: String?,
+        isAutoReconnect: Boolean = false,
+        block: suspend () -> Unit,
+    ) {
         val job = scope.launch(start = CoroutineStart.LAZY) { block() }
         synchronized(dialLock) {
             inFlightDialTarget = targetFp
             inFlightDialJob = job
+            inFlightDialIsAutoReconnect = isAutoReconnect
         }
         job.start()
         try {
@@ -372,6 +460,7 @@ class Hosts(
                 if (inFlightDialJob === job) {
                     inFlightDialJob = null
                     inFlightDialTarget = null
+                    inFlightDialIsAutoReconnect = false
                 }
             }
         }
@@ -471,6 +560,20 @@ class Hosts(
                             }
                         }
                     }
+                    is HostIntent.AutoReconnect -> {
+                        val stillValid = synchronized(autoReconnectLock) {
+                            intent.epoch == autoReconnectEpoch &&
+                                appInForeground &&
+                                !disconnectedByCaller &&
+                                canAutoReconnect() &&
+                                _openSessionsHost.value == intent.fingerprint
+                        }
+                        if (stillValid && !localStore.isTurnedOff(intent.fingerprint)) {
+                            runTrackableDial(intent.fingerprint, isAutoReconnect = true) {
+                                autoReconnectLocked(intent.fingerprint, intent.epoch)
+                            }
+                        }
+                    }
                 }
             } finally {
                 intent.done.complete(Unit)
@@ -567,7 +670,7 @@ class Hosts(
         val client = createClient(fingerprint)
         val store = hostStoreFor(fingerprint)
         store.bindClient(client)
-        attachActiveClientLocked(client)
+        attachActiveClientLocked(client, autoReconnectArmed = AtomicBoolean(true))
 
         val result = try {
             client.connect(targets, keys)
@@ -580,6 +683,7 @@ class Hosts(
             throw ce
         }
         result.onSuccess { welcome ->
+            onActiveHostConnected(fingerprint)
             localStore.recordWelcomeMetadata(
                 fingerprint = fingerprint,
                 name = welcome.name,
@@ -589,6 +693,16 @@ class Hosts(
                 tailscale = welcome.tailscale,
                 lastSeenAt = nowIso(),
             )
+            val latest = client.state.value
+            if (activeClient === client &&
+                (latest is HostConnectionState.Disconnected || latest is HostConnectionState.Error)
+            ) {
+                maybeScheduleAutoReconnect(client, fingerprint, latest)
+            }
+        }.onFailure {
+            if (activeClient === client) {
+                maybeScheduleAutoReconnect(client, fingerprint, client.state.value)
+            }
         }
         return result.map { }
     }
@@ -601,6 +715,9 @@ class Hosts(
      * saved route/turned-off policies after re-pairing.
      */
     suspend fun pairWithLink(link: PairingLink): Result<Computer> {
+        disconnectedByCaller = false
+        _connectAttemptGeneration.update { it + 1L }
+        cancelAutoReconnect(resetAttempts = true)
         cancelInFlightDial()
         return reconcileMutex.withLock {
             val previousOpenFp = _openSessionsHost.value
@@ -619,7 +736,8 @@ class Hosts(
             val client = createClient(link.fingerprint)
             val store = hostStoreFor(link.fingerprint)
             store.bindClient(client)
-            attachActiveClientLocked(client)
+            val autoReconnectArmed = AtomicBoolean(false)
+            attachActiveClientLocked(client, autoReconnectArmed)
             _openSessionsHost.value = link.fingerprint
 
             val deviceName = preferencesStore.current.deviceName
@@ -682,6 +800,7 @@ class Hosts(
                         lastSeenAt = timestamp,
                     )
                     enforcePolicyAfterPairingLocked(paired.hostFingerprint, paired.route, savedKeys)
+                    autoReconnectArmed.set(true)
                     val projected = computers.value.firstOrNull { it.fingerprint == paired.hostFingerprint }
                         ?: Computer(id = paired.hostFingerprint, fingerprint = paired.hostFingerprint, name = paired.welcome.name, paired = true)
                     Result.success(projected)
@@ -707,6 +826,9 @@ class Hosts(
         origin: String? = null,
         displayName: String? = null,
     ): Result<Computer> {
+        disconnectedByCaller = false
+        _connectAttemptGeneration.update { it + 1L }
+        cancelAutoReconnect(resetAttempts = true)
         cancelInFlightDial()
         return reconcileMutex.withLock {
             val previousOpenFp = _openSessionsHost.value
@@ -742,7 +864,8 @@ class Hosts(
             val client = createClient(fingerprint)
             val store = hostStoreFor(fingerprint)
             store.bindClient(client)
-            attachActiveClientLocked(client)
+            val autoReconnectArmed = AtomicBoolean(false)
+            attachActiveClientLocked(client, autoReconnectArmed)
             _openSessionsHost.value = fingerprint
 
             val target = RouteTarget.Relay(
@@ -801,6 +924,7 @@ class Hosts(
                         lastSeenAt = timestamp,
                     )
                     enforcePolicyAfterPairingLocked(paired.hostFingerprint, paired.route, savedKeys)
+                    autoReconnectArmed.set(true)
                     val projected = computers.value.firstOrNull { it.fingerprint == paired.hostFingerprint }
                         ?: Computer(id = paired.hostFingerprint, fingerprint = paired.hostFingerprint, name = paired.welcome.name, paired = true)
                     Result.success(projected)
@@ -1051,6 +1175,9 @@ class Hosts(
         localStore.setTurnedOff(fingerprint, turnedOff)
         if (turnedOff) {
             _standbyProbes.update { it - fingerprint }
+            if (_openSessionsHost.value == fingerprint) {
+                cancelAutoReconnect(resetAttempts = true)
+            }
         }
         if (_openSessionsHost.value == fingerprint) {
             if (turnedOff) {
@@ -1129,6 +1256,9 @@ class Hosts(
      * local entry intact so the user can retry without Hub sync recreating a half-deleted entry.
      */
     suspend fun forgetComputer(fingerprint: String): Result<Unit> {
+        if (_openSessionsHost.value == fingerprint) {
+            cancelAutoReconnect(resetAttempts = true)
+        }
         cancelInFlightDial(onlyIfTarget = fingerprint)
         return reconcileMutex.withLock {
             if (_openSessionsHost.value == fingerprint) {
@@ -1186,13 +1316,166 @@ class Hosts(
         },
     )
 
-    private fun attachActiveClientLocked(client: HostClient) {
+    private fun attachActiveClientLocked(
+        client: HostClient,
+        autoReconnectArmed: AtomicBoolean,
+    ) {
         activeClient = client
         activeStateJob?.cancel()
-        activeStateJob = scope.launch {
+        activeStateJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            var sawInitial = false
             client.state.collect { st ->
                 _activeConnection.value = client.fingerprint to st
+                if (!sawInitial) {
+                    sawInitial = true
+                    return@collect
+                }
+                if (!autoReconnectArmed.get()) return@collect
+                when (st) {
+                    is HostConnectionState.Connected -> onActiveHostConnected(client.fingerprint)
+                    is HostConnectionState.Disconnected, is HostConnectionState.Error ->
+                        maybeScheduleAutoReconnect(client, client.fingerprint, st)
+                    is HostConnectionState.Revoked,
+                    is HostConnectionState.Paused,
+                    is HostConnectionState.RelaySignedOut,
+                    is HostConnectionState.RouteDisabled ->
+                        cancelAutoReconnect(resetAttempts = true)
+                    is HostConnectionState.Connecting -> Unit
+                }
             }
+        }
+    }
+
+    private suspend fun autoReconnectLocked(fingerprint: String, epoch: Long) = reconcileMutex.withLock {
+        val stillValid = synchronized(autoReconnectLock) {
+            epoch == autoReconnectEpoch &&
+                appInForeground &&
+                !disconnectedByCaller &&
+                canAutoReconnect() &&
+                _openSessionsHost.value == fingerprint
+        }
+        if (!stillValid) return@withLock
+        val local = localStore.get(fingerprint) ?: return@withLock
+        if (local.isTurnedOff) return@withLock
+        val current = activeClient
+        if (current != null && current.fingerprint == fingerprint) {
+            val st = current.state.value
+            if (!isAutoReconnectable(st)) return@withLock
+        } else {
+            val curState = _activeConnection.value.takeIf { it.first == fingerprint }?.second
+            if (curState != null && !isAutoReconnectable(curState)) return@withLock
+        }
+        openHostLocked(fingerprint)
+        val abortedAfterDial = synchronized(autoReconnectLock) {
+            !appInForeground || disconnectedByCaller || !canAutoReconnect() || _openSessionsHost.value != fingerprint
+        } || localStore.isTurnedOff(fingerprint)
+        if (abortedAfterDial && activeClient?.fingerprint == fingerprint) {
+            closeActiveClientLocked()
+        }
+    }
+
+    private fun onActiveHostConnected(fingerprint: String) {
+        synchronized(autoReconnectLock) {
+            if (autoReconnectTargetFp == null || autoReconnectTargetFp == fingerprint) {
+                cancelAutoReconnectLocked(resetAttempts = true)
+            }
+        }
+    }
+
+    private fun isAutoReconnectable(state: HostConnectionState): Boolean = when (state) {
+        is HostConnectionState.Disconnected -> true
+        is HostConnectionState.Error -> {
+            state.message != LOCAL_NETWORK_PERMISSION_ERROR &&
+                state.relayCloseCode?.retryable != false
+        }
+        is HostConnectionState.Revoked,
+        is HostConnectionState.Paused,
+        is HostConnectionState.RelaySignedOut,
+        is HostConnectionState.RouteDisabled,
+        is HostConnectionState.Connected,
+        is HostConnectionState.Connecting -> false
+    }
+
+    private fun maybeScheduleAutoReconnect(
+        client: HostClient?,
+        fingerprint: String,
+        state: HostConnectionState,
+    ) {
+        if (!isAutoReconnectable(state)) {
+            cancelAutoReconnect(resetAttempts = true)
+            return
+        }
+        val local = localStore.get(fingerprint) ?: return
+        if (local.isTurnedOff) {
+            cancelAutoReconnect(resetAttempts = true)
+            return
+        }
+        if (buildOrderedTargets(fingerprint, local).isEmpty()) {
+            cancelAutoReconnect(resetAttempts = true)
+            return
+        }
+        val (delayMs, epoch) = synchronized(autoReconnectLock) {
+            if (!appInForeground || disconnectedByCaller || !canAutoReconnect()) return
+            if (_openSessionsHost.value != fingerprint) return
+            if (client != null) {
+                if (activeClient !== client) return
+                if (autoReconnectTriggeredForClient === client) return
+                autoReconnectTriggeredForClient = client
+            }
+            if (autoReconnectTargetFp != fingerprint) {
+                autoReconnectTargetFp = fingerprint
+                autoReconnectAttempts = 0
+            }
+            if (autoReconnectAttempts >= autoReconnectMaxAttempts) return
+            val attemptIndex = autoReconnectAttempts++
+            val shift = attemptIndex.coerceAtMost(10)
+            val expDelayMs = (autoReconnectBaseDelayMs * (1L shl shift)).coerceAtMost(autoReconnectMaxDelayMs)
+            val retryAfterMs = (state as? HostConnectionState.Error)
+                ?.retryAfterSeconds
+                ?.coerceAtLeast(1L)
+                ?.times(1_000L)
+                ?: 0L
+            val computedDelay = maxOf(expDelayMs, retryAfterMs)
+            val nextEpoch = ++autoReconnectEpoch
+            autoReconnectJob?.cancel()
+            computedDelay to nextEpoch
+        }
+
+        val job = scope.launch {
+            delay(delayMs)
+            val stillValid = synchronized(autoReconnectLock) {
+                epoch == autoReconnectEpoch &&
+                    appInForeground &&
+                    !disconnectedByCaller &&
+                    canAutoReconnect() &&
+                    _openSessionsHost.value == fingerprint
+            }
+            if (!stillValid) return@launch
+            enqueuePolicyWrite(HostIntent.AutoReconnect(fingerprint, epoch)) {}
+        }
+        synchronized(autoReconnectLock) {
+            if (epoch == autoReconnectEpoch) {
+                autoReconnectJob = job
+            } else {
+                job.cancel()
+            }
+        }
+    }
+
+    private fun cancelAutoReconnect(resetAttempts: Boolean) {
+        synchronized(autoReconnectLock) {
+            cancelAutoReconnectLocked(resetAttempts)
+        }
+    }
+
+    private fun cancelAutoReconnectLocked(resetAttempts: Boolean) {
+        autoReconnectEpoch++
+        autoReconnectJob?.cancel()
+        autoReconnectJob = null
+        autoReconnectTriggeredForClient = null
+        if (resetAttempts) {
+            autoReconnectAttempts = 0
+            autoReconnectTargetFp = null
         }
     }
 
@@ -1389,5 +1672,8 @@ class Hosts(
     companion object {
         const val STANDBY_PROBE_CONCURRENCY: Int = 4
         const val NETWORK_HANDOFF_PING_TIMEOUT_MS: Long = 2_500L
+        const val DEFAULT_AUTO_RECONNECT_BASE_DELAY_MS: Long = 2_000L
+        const val DEFAULT_AUTO_RECONNECT_MAX_DELAY_MS: Long = 30_000L
+        const val DEFAULT_AUTO_RECONNECT_MAX_ATTEMPTS: Int = 5
     }
 }

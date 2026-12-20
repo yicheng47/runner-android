@@ -20,6 +20,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -36,6 +37,9 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.wycstudios.runner.android.BuildConfig
 import com.wycstudios.runner.android.models.DEFAULT_ORIGIN
 import com.wycstudios.runner.android.services.account.ClientEnrollmentInfo
@@ -81,6 +85,22 @@ fun HubSignInScreen(
                 pollError = err.message ?: "Sign-in polling failed."
             }
         }
+    }
+
+    // Keep the lifecycle observer stable across SignedOut -> Enrolling transitions so an ON_PAUSE
+    // dispatched before recomposition when launching Chrome Custom Tab still wakes polling on return.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, accountStore) {
+        val waker = EnrollmentResumeWaker { accountStore.wakeEnrollmentPoll() }
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> waker.onPause()
+                Lifecycle.Event.ON_RESUME -> waker.onResume()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     // Fire approval handoff at most once per signed-in identity (unaffected by host sync updates).
@@ -286,6 +306,23 @@ fun HubSignInScreen(
                 }
             }
             Spacer(modifier = Modifier.height(12.dp))
+        }
+    }
+}
+
+internal class EnrollmentResumeWaker(
+    private val onWake: () -> Unit,
+) {
+    private var paused: Boolean = false
+
+    fun onPause() {
+        paused = true
+    }
+
+    fun onResume() {
+        if (paused) {
+            paused = false
+            onWake()
         }
     }
 }

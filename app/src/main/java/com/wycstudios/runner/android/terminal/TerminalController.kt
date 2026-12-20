@@ -1,5 +1,6 @@
 package com.wycstudios.runner.android.terminal
 
+import com.wycstudios.runner.android.models.companion.ControlMode
 import com.wycstudios.runner.android.models.companion.Controller
 import com.wycstudios.runner.android.services.connection.HostConnectionState
 import com.wycstudios.runner.android.stores.HostStore
@@ -44,13 +45,26 @@ internal class TerminalController(
         requested = true
         error.value = null
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            store.attachTerminal(session, size.cols, size.rows, size.cellWidth, size.cellHeight)
+            store.attachTerminal(
+                sessionId = session,
+                cols = size.cols,
+                rows = size.rows,
+                cellWidth = size.cellWidth,
+                cellHeight = size.cellHeight,
+                control = ControlMode.Take,
+            )
                 .onFailure {
                     requested = false
                     error.value = it.message
                 }
                 .onSuccess { store.markViewed(session) }
         }
+    }
+
+    internal fun onAttachmentRestored() {
+        if (disposed) return
+        requested = true
+        error.value = null
     }
 
     fun closed() {

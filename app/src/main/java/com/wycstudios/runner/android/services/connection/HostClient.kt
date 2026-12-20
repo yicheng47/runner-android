@@ -326,13 +326,12 @@ class HostClient(
         _state.value = HostConnectionState.Connecting
 
         val raceScope = CoroutineScope(scope.coroutineContext + SupervisorJob())
+        val pending = routes.map { target ->
+            target to raceScope.async {
+                dialAndConnectSingle(target, keys)
+            }
+        }.toMutableList()
         try {
-            val pending = routes.map { target ->
-                target to raceScope.async {
-                    dialAndConnectSingle(target, keys)
-                }
-            }.toMutableList()
-
             var lastFailure: Throwable = IllegalStateException("All routes failed.")
             var rateLimitFailure: Throwable? = null
             var winner: LiveSession? = null
@@ -364,15 +363,6 @@ class HostClient(
                 }
             }
 
-            for ((_, deferred) in pending) {
-                deferred.cancel()
-                deferred.invokeOnCompletion {
-                    if (!deferred.isCancelled) {
-                        deferred.getCompleted().getOrNull()?.let { closeSessionQuietly(it) }
-                    }
-                }
-            }
-
             val winning = winner
             if (winning != null) {
                 startActor(winning)
@@ -382,6 +372,14 @@ class HostClient(
             updateTerminalErrorState(effectiveFailure)
             return Result.failure(effectiveFailure)
         } finally {
+            for ((_, deferred) in pending) {
+                deferred.cancel()
+                deferred.invokeOnCompletion {
+                    if (!deferred.isCancelled) {
+                        deferred.getCompleted().getOrNull()?.let { closeSessionQuietly(it) }
+                    }
+                }
+            }
             raceScope.cancel()
         }
     }

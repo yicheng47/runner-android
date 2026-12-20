@@ -195,7 +195,7 @@ fun NewChatSheet(
                         SheetFormRow(
                             label = "Agent",
                             value = runtimeObj?.label ?: draft.runtime ?: "Default",
-                            leading = { RuntimeMark(runtime = draft.runtime, size = 16.dp) },
+                            leading = { RuntimeMark(runtime = draft.runtime, size = 18.dp) },
                             onClick = { if (availableRuntimes.isNotEmpty()) runtimeMenu = true },
                         )
                         DropdownMenu(
@@ -205,7 +205,7 @@ fun NewChatSheet(
                         ) {
                             for (rt in availableRuntimes) {
                                 DropdownMenuItem(
-                                    leadingIcon = { RuntimeMark(runtime = rt.name, size = 16.dp) },
+                                    leadingIcon = { RuntimeMark(runtime = rt.name, size = 18.dp) },
                                     text = { Text(rt.label, color = colors.fg) },
                                     trailingIcon = {
                                         if (rt.name == draft.runtime) {

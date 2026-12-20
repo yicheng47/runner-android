@@ -10,7 +10,10 @@ import com.wycstudios.runner.android.models.HostInfo
 import com.wycstudios.runner.android.models.OriginValidator
 import com.wycstudios.runner.android.models.Secret
 import com.wycstudios.runner.android.models.SecretRedactor
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -67,6 +70,7 @@ class OkHttpJsonHttpClient(
                 .url(url)
                 .post(bodyJson.toRequestBody(JSON_MEDIA_TYPE))
                 .header("Accept", "application/json")
+                .header("Connect-Protocol-Version", CONNECT_PROTOCOL_VERSION)
             if (bearerToken != null) {
                 builder.header("Authorization", "Bearer ${bearerToken.value}")
             }
@@ -90,10 +94,13 @@ class OkHttpJsonHttpClient(
                 }
                 HttpJsonResponse(statusCode = response.code, body = body, retryAfterSeconds = retryAfter)
             }
+        }.onFailure { err ->
+            if (err is CancellationException) throw err
         }
     }
 
     companion object {
+        const val CONNECT_PROTOCOL_VERSION: String = "1"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private const val MAX_RESPONSE_BYTES: Long = 128L * 1024L
     }
@@ -314,6 +321,10 @@ class AccountService(
         bearerToken: Secret?,
     ): Result<String> {
         val httpResp = http.postJson(url, bodyJson, bearerToken).getOrElse { err ->
+            if (err is CancellationException) {
+                currentCoroutineContext().ensureActive()
+                return Result.failure(err)
+            }
             return Result.failure(HubRpcException("network", SecretRedactor.redact(err.message ?: "Network error.")))
         }
         if (httpResp.statusCode != 200) {
@@ -322,6 +333,7 @@ class AccountService(
             }.getOrDefault(RpcErrorWire())
             val code = when {
                 httpResp.statusCode == 401 -> "unauthenticated"
+                httpResp.statusCode == 403 -> "permission_denied"
                 httpResp.statusCode == 429 -> "resource_exhausted"
                 rpcErr.code in KNOWN_RPC_CODES -> rpcErr.code
                 else -> "unknown"
@@ -342,6 +354,7 @@ class AccountService(
     companion object {
         private val KNOWN_RPC_CODES = setOf(
             "invalid_argument",
+            "permission_denied",
             "resource_exhausted",
             "unauthenticated",
             "unavailable",

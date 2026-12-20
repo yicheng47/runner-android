@@ -7,16 +7,30 @@ import com.wycstudios.runner.android.services.account.AccountService
 import com.wycstudios.runner.android.services.account.ClientEnrollmentInfo
 import com.wycstudios.runner.android.services.account.EnrollmentState
 import com.wycstudios.runner.android.services.account.HttpJsonResponse
+import com.wycstudios.runner.android.services.account.HubRpcException
 import com.wycstudios.runner.android.services.account.JsonHttpClient
 import com.wycstudios.runner.android.services.account.OkHttpJsonHttpClient
 import com.wycstudios.runner.android.services.channel.X25519KeyPair
 import com.wycstudios.runner.android.services.keystore.AccountCredential
 import com.wycstudios.runner.android.services.keystore.LocalComputerStore
 import com.wycstudios.runner.android.services.keystore.PairedHostKeys
+import com.wycstudios.runner.android.services.keystore.SecretStore
+import com.wycstudios.runner.android.services.keystore.SecretStoreException
 import com.wycstudios.runner.android.testsupport.InMemorySecretStore
+import com.wycstudios.runner.android.ui.onboarding.EnrollmentResumeWaker
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.net.InetAddress
+import java.net.ServerSocket
+import kotlin.concurrent.thread
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -325,5 +339,354 @@ class AccountStoreTest {
         assertTrue(stale401.await().isFailure)
         assertEquals(credB, secretStore.getAccountCredential()?.credential?.value)
         assertEquals(listOf(fpB), (storeB.state.value as AccountState.SignedIn).hosts.map { it.fingerprint })
+    }
+
+    @Test
+    fun okHttpJsonHttpClientIncludesConnectProtocolVersionHeaderOnEveryPost() = runBlocking {
+        val capturedHeaders = LinkedHashMap<String, String>()
+        val server = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        val acceptThread = thread(start = true) {
+            server.accept().use { socket ->
+                val reader = BufferedReader(InputStreamReader(socket.getInputStream()))
+                reader.readLine() // request line
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    if (line.isEmpty()) break
+                    val idx = line.indexOf(':')
+                    if (idx > 0) {
+                        capturedHeaders[line.substring(0, idx).trim().lowercase()] =
+                            line.substring(idx + 1).trim()
+                    }
+                }
+                val body = """{"ok":true}"""
+                val response = "HTTP/1.1 200 OK\r\n" +
+                    "Content-Type: application/json\r\n" +
+                    "Content-Length: ${body.toByteArray().size}\r\n" +
+                    "Connection: close\r\n\r\n$body"
+                socket.getOutputStream().write(response.toByteArray())
+                socket.getOutputStream().flush()
+            }
+        }
+        try {
+            val client = OkHttpJsonHttpClient()
+            val resp = client.postJson(
+                url = "http://127.0.0.1:${server.localPort}/runner.v1.HostEnrollmentService/StartEnrollment",
+                bodyJson = "{}",
+                bearerToken = null,
+            ).getOrThrow()
+            acceptThread.join(2_000L)
+            assertEquals(200, resp.statusCode)
+            assertEquals("1", capturedHeaders["connect-protocol-version"])
+            assertEquals("application/json", capturedHeaders["accept"])
+            assertTrue(capturedHeaders["content-type"].orEmpty().startsWith("application/json"))
+        } finally {
+            server.close()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun pollUntilFinishedBacksOffOnTransientErrorsResetsOnPendingAndWakesOnResume() = runTest {
+        val secretStore = InMemorySecretStore()
+        val validCred = "rhc_" + "v".repeat(43)
+        val pollTimesMs = mutableListOf<Long>()
+        val responses: ArrayDeque<Result<HttpJsonResponse>> = ArrayDeque(
+            listOf(
+                // 1. network -> 5 * 2 = 10s
+                Result.failure(RuntimeException("socket closed in background")),
+                // 2. unavailable -> 10 * 2 = 20s
+                Result.success(HttpJsonResponse(503, """{"code":"unavailable","message":"retry"}""")),
+                // 3. internal -> 20 * 2 = 40s
+                Result.success(HttpJsonResponse(500, """{"code":"internal","message":"transient"}""")),
+                // 4. unknown -> 40 * 2 = 60s
+                Result.success(HttpJsonResponse(502, """{"code":"unknown","message":"gateway"}""")),
+                // 5. network -> capped at 60s
+                Result.failure(RuntimeException("still offline")),
+                // 6. Pending -> resets back to 5s
+                Result.success(HttpJsonResponse(200, """{"state":"ENROLLMENT_STATE_PENDING"}""")),
+                // 7. resource_exhausted with Retry-After=12 -> max(5+5, 12) = 12s
+                Result.success(HttpJsonResponse(429, """{"code":"resource_exhausted","message":"slow down"}""", retryAfterSeconds = 12L)),
+                // 8. resource_exhausted without Retry-After -> max(12+5, 0) = 17s (will be woken early at +1s!)
+                Result.success(HttpJsonResponse(429, """{"code":"resource_exhausted","message":"slow down"}""", retryAfterSeconds = null)),
+                // 9. Approved immediately after foreground resume wakeup!
+                Result.success(
+                    HttpJsonResponse(
+                        200,
+                        """{"state":"ENROLLMENT_STATE_APPROVED","clientId":"501","credential":"$validCred","account":{"username":"jason","displayName":"Jason"}}""",
+                    ),
+                ),
+            ),
+        )
+
+        val http = RecordingHttpClient { url, _, _ ->
+            when {
+                url.endsWith("StartEnrollment") -> Result.success(
+                    HttpJsonResponse(
+                        200,
+                        """{"deviceCode":"pV8m2Qy1nX0bJk3sTq7wE5rLc9aZ4hUd6gFiYoN1MjA","userCode":"BCDF-GHJK","verificationUri":"https://runner.example/hosts/add","verificationUriComplete":"https://runner.example/hosts/add?code=BCDF-GHJK","expiresIn":600,"interval":5}""",
+                    ),
+                )
+                url.endsWith("PollEnrollment") -> {
+                    pollTimesMs.add(testScheduler.currentTime)
+                    responses.removeFirst()
+                }
+                else -> Result.success(HttpJsonResponse(200, "{}"))
+            }
+        }
+
+        val store = AccountStore(secretStore, AccountService(http), clockMs = { testScheduler.currentTime })
+        store.startEnrollment(ClientEnrollmentInfo("Pixel 9", osVersion = "Android 16"), "https://runner.example").getOrThrow()
+
+        val polling = async { store.pollUntilFinished() }
+        // Advance through polls 1..8 (0, 10s, 30s, 70s, 130s, 190s, 195s, 207s), then wake at 208s (during 17s wait).
+        advanceTimeBy(208_000L)
+        runCurrent()
+        assertEquals(listOf(0L, 10_000L, 30_000L, 70_000L, 130_000L, 190_000L, 195_000L, 207_000L), pollTimesMs)
+        assertFalse("Should still be sleeping in 17s wait before wakeup", polling.isCompleted)
+
+        store.wakeEnrollmentPoll()
+        runCurrent()
+        assertEquals(EnrollmentState.Approved, polling.await().getOrThrow())
+        assertEquals(
+            listOf(0L, 10_000L, 30_000L, 70_000L, 130_000L, 190_000L, 195_000L, 207_000L, 208_000L),
+            pollTimesMs,
+        )
+        assertTrue(store.state.value is AccountState.SignedIn)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun pollUntilFinishedFailsImmediatelyOnTerminalErrorsAndExpiresAtDeadline() = runTest {
+        val validCred = "rhc_" + "t".repeat(43)
+        val terminalResponses = listOf(
+            "invalid_argument" to HttpJsonResponse(400, """{"code":"invalid_argument","message":"bad code"}"""),
+            "permission_denied" to HttpJsonResponse(403, """{"code":"permission_denied","message":"forbidden"}"""),
+            "protocol" to HttpJsonResponse(200, """{not-json"""),
+        )
+        for ((expectedCode, response) in terminalResponses) {
+            var polls = 0
+            val http = RecordingHttpClient { url, _, _ ->
+                if (url.endsWith("StartEnrollment")) {
+                    Result.success(
+                        HttpJsonResponse(
+                            200,
+                            """{"deviceCode":"pV8m2Qy1nX0bJk3sTq7wE5rLc9aZ4hUd6gFiYoN1MjA","userCode":"BCDF-GHJK","verificationUri":"https://runner.example/hosts/add","expiresIn":600,"interval":5}""",
+                        ),
+                    )
+                } else {
+                    polls++
+                    Result.success(response)
+                }
+            }
+            val store = AccountStore(InMemorySecretStore(), AccountService(http), clockMs = { testScheduler.currentTime })
+            store.startEnrollment(ClientEnrollmentInfo("Pixel", osVersion = "Android 16"), "https://runner.example").getOrThrow()
+            val res = store.pollUntilFinished()
+            assertTrue("Expected failure for $expectedCode", res.isFailure)
+            assertEquals("Must fail immediately on $expectedCode without retry", 1, polls)
+            assertEquals(expectedCode, (res.exceptionOrNull() as HubRpcException).code)
+        }
+
+        // SecretStoreException fails immediately without retrying.
+        val brokenSecretStore = object : SecretStore by InMemorySecretStore() {
+            override fun putAccountCredential(credential: AccountCredential) {
+                throw SecretStoreException("keystore locked")
+            }
+        }
+        var secretStorePolls = 0
+        val approveHttp = RecordingHttpClient { url, _, _ ->
+            if (url.endsWith("StartEnrollment")) {
+                Result.success(
+                    HttpJsonResponse(
+                        200,
+                        """{"deviceCode":"pV8m2Qy1nX0bJk3sTq7wE5rLc9aZ4hUd6gFiYoN1MjA","userCode":"BCDF-GHJK","verificationUri":"https://runner.example/hosts/add","expiresIn":600,"interval":5}""",
+                    ),
+                )
+            } else {
+                secretStorePolls++
+                Result.success(
+                    HttpJsonResponse(
+                        200,
+                        """{"state":"ENROLLMENT_STATE_APPROVED","clientId":"501","credential":"$validCred","account":{"username":"jason"}}""",
+                    ),
+                )
+            }
+        }
+        val brokenStore = AccountStore(brokenSecretStore, AccountService(approveHttp), clockMs = { testScheduler.currentTime })
+        brokenStore.startEnrollment(ClientEnrollmentInfo("Pixel", osVersion = "Android 16"), "https://runner.example").getOrThrow()
+        val secretErr = brokenStore.pollUntilFinished()
+        assertTrue(secretErr.exceptionOrNull() is SecretStoreException)
+        assertEquals(1, secretStorePolls)
+
+        // CancellationException via cancelEnrollment wakes and fails immediately.
+        var cancelPolls = 0
+        val pendingHttp = RecordingHttpClient { url, _, _ ->
+            if (url.endsWith("StartEnrollment")) {
+                Result.success(
+                    HttpJsonResponse(
+                        200,
+                        """{"deviceCode":"pV8m2Qy1nX0bJk3sTq7wE5rLc9aZ4hUd6gFiYoN1MjA","userCode":"BCDF-GHJK","verificationUri":"https://runner.example/hosts/add","expiresIn":600,"interval":5}""",
+                    ),
+                )
+            } else {
+                cancelPolls++
+                Result.success(HttpJsonResponse(200, """{"state":"ENROLLMENT_STATE_PENDING"}"""))
+            }
+        }
+        val cancelStore = AccountStore(InMemorySecretStore(), AccountService(pendingHttp), clockMs = { testScheduler.currentTime })
+        cancelStore.startEnrollment(ClientEnrollmentInfo("Pixel", osVersion = "Android 16"), "https://runner.example").getOrThrow()
+        val cancelJob = async { cancelStore.pollUntilFinished() }
+        runCurrent()
+        assertEquals(1, cancelPolls)
+        cancelStore.cancelEnrollment()
+        runCurrent()
+        assertTrue(cancelJob.await().exceptionOrNull() is CancellationException)
+
+        // Persistent transient failures stop cleanly at expiresAtMs and transition to Expired.
+        var expirePolls = 0
+        val offlineHttp = RecordingHttpClient { url, _, _ ->
+            if (url.endsWith("StartEnrollment")) {
+                Result.success(
+                    HttpJsonResponse(
+                        200,
+                        """{"deviceCode":"pV8m2Qy1nX0bJk3sTq7wE5rLc9aZ4hUd6gFiYoN1MjA","userCode":"BCDF-GHJK","verificationUri":"https://runner.example/hosts/add","expiresIn":25,"interval":5}""",
+                    ),
+                )
+            } else {
+                expirePolls++
+                Result.failure(RuntimeException("offline"))
+            }
+        }
+        val expireStore = AccountStore(InMemorySecretStore(), AccountService(offlineHttp), clockMs = { testScheduler.currentTime })
+        val startAt = testScheduler.currentTime
+        expireStore.startEnrollment(ClientEnrollmentInfo("Pixel", osVersion = "Android 16"), "https://runner.example").getOrThrow()
+        val expireResult = expireStore.pollUntilFinished().getOrThrow()
+        assertEquals(EnrollmentState.Expired, expireResult)
+        assertEquals(startAt + 25_000L, testScheduler.currentTime)
+        assertEquals(2, expirePolls) // t=0 (+10s -> t=10s), t=10s (+min(20s,15s) -> t=25s expires without extra network hit)
+        assertTrue(expireStore.state.value is AccountState.SignedOut)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun enrollmentResumeWakerHandlesFirstPauseBeforeRecompositionDuringLongBackoff() = runTest {
+        val secretStore = InMemorySecretStore()
+        val validCred = "rhc_" + "w".repeat(43)
+        val pollTimesMs = mutableListOf<Long>()
+        val responses: ArrayDeque<Result<HttpJsonResponse>> = ArrayDeque(
+            listOf(
+                Result.failure(RuntimeException("bg-1")), // +10s
+                Result.failure(RuntimeException("bg-2")), // +20s
+                Result.failure(RuntimeException("bg-3")), // +40s
+                Result.failure(RuntimeException("bg-4")), // +60s (long backoff)
+                Result.success(
+                    HttpJsonResponse(
+                        200,
+                        """{"state":"ENROLLMENT_STATE_APPROVED","clientId":"501","credential":"$validCred","account":{"username":"jason"}}""",
+                    ),
+                ),
+            ),
+        )
+        val http = RecordingHttpClient { url, _, _ ->
+            if (url.endsWith("StartEnrollment")) {
+                Result.success(
+                    HttpJsonResponse(
+                        200,
+                        """{"deviceCode":"pV8m2Qy1nX0bJk3sTq7wE5rLc9aZ4hUd6gFiYoN1MjA","userCode":"BCDF-GHJK","verificationUri":"https://runner.example/hosts/add","expiresIn":600,"interval":5}""",
+                    ),
+                )
+            } else {
+                pollTimesMs.add(testScheduler.currentTime)
+                responses.removeFirst()
+            }
+        }
+        val store = AccountStore(secretStore, AccountService(http), clockMs = { testScheduler.currentTime })
+        // Stable observer registered while SignedOut (before startEnrollment / recomposition).
+        val waker = EnrollmentResumeWaker { store.wakeEnrollmentPoll() }
+
+        store.startEnrollment(ClientEnrollmentInfo("Pixel", osVersion = "Android 16"), "https://runner.example").getOrThrow()
+        // ON_PAUSE arrives immediately when Chrome launches, before any Enrolling recomposition.
+        waker.onPause()
+
+        val polling = async { store.pollUntilFinished() }
+        // Advance into the 60s backoff wait (0, 10s, 30s, 70s -> sleeping until 130s).
+        advanceTimeBy(72_000L)
+        runCurrent()
+        assertEquals(listOf(0L, 10_000L, 30_000L, 70_000L), pollTimesMs)
+        assertFalse(polling.isCompleted)
+
+        // First return from Chrome Custom Tab wakes polling immediately instead of waiting out 60s!
+        waker.onResume()
+        runCurrent()
+        assertEquals(EnrollmentState.Approved, polling.await().getOrThrow())
+        assertEquals(listOf(0L, 10_000L, 30_000L, 70_000L, 72_000L), pollTimesMs)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun pollRetries401PreservesHttpCancellationAndKeepsSignedInRevocation() = runTest {
+        val validCred = "rhc_" + "u".repeat(43)
+        // 1. Poll HTTP 401 (outside explicit terminal-only list) backs off and recovers on next poll.
+        var pollCalls = 0
+        val http401ThenApprove = RecordingHttpClient { url, _, _ ->
+            when {
+                url.endsWith("StartEnrollment") -> Result.success(
+                    HttpJsonResponse(
+                        200,
+                        """{"deviceCode":"pV8m2Qy1nX0bJk3sTq7wE5rLc9aZ4hUd6gFiYoN1MjA","userCode":"BCDF-GHJK","verificationUri":"https://runner.example/hosts/add","expiresIn":600,"interval":5}""",
+                    ),
+                )
+                url.endsWith("PollEnrollment") -> {
+                    pollCalls++
+                    if (pollCalls == 1) {
+                        Result.success(HttpJsonResponse(401, """{"code":"unauthenticated","message":"proxy 401"}"""))
+                    } else {
+                        Result.success(
+                            HttpJsonResponse(
+                                200,
+                                """{"state":"ENROLLMENT_STATE_APPROVED","clientId":"501","credential":"$validCred","account":{"username":"jason"}}""",
+                            ),
+                        )
+                    }
+                }
+                url.endsWith("ListAccountHosts") -> {
+                    // Signed-in 401 MUST still revoke the account immediately!
+                    Result.success(HttpJsonResponse(401, """{"code":"unauthenticated","message":"revoked"}"""))
+                }
+                else -> Result.success(HttpJsonResponse(200, "{}"))
+            }
+        }
+        val secrets = InMemorySecretStore()
+        val store = AccountStore(secrets, AccountService(http401ThenApprove), clockMs = { testScheduler.currentTime })
+        store.startEnrollment(ClientEnrollmentInfo("Pixel", osVersion = "Android 16"), "https://runner.example").getOrThrow()
+        assertEquals(EnrollmentState.Approved, store.pollUntilFinished().getOrThrow())
+        assertEquals(2, pollCalls)
+        assertTrue(store.state.value is AccountState.SignedIn)
+        assertNotNull(secrets.getAccountCredential())
+
+        // Signed-in 401 on ListAccountHosts still signs out and deletes credential.
+        assertTrue(store.refreshHosts().isFailure)
+        assertTrue(store.state.value is AccountState.SignedOut)
+        assertNull(secrets.getAccountCredential())
+
+        // 2. JsonHttpClient returning Result.failure(CancellationException) is preserved and NOT wrapped as network/retried!
+        var cancelClientPolls = 0
+        val cancellingHttp = RecordingHttpClient { url, _, _ ->
+            if (url.endsWith("StartEnrollment")) {
+                Result.success(
+                    HttpJsonResponse(
+                        200,
+                        """{"deviceCode":"pV8m2Qy1nX0bJk3sTq7wE5rLc9aZ4hUd6gFiYoN1MjA","userCode":"BCDF-GHJK","verificationUri":"https://runner.example/hosts/add","expiresIn":600,"interval":5}""",
+                    ),
+                )
+            } else {
+                cancelClientPolls++
+                Result.failure(CancellationException("http call cancelled"))
+            }
+        }
+        val cancelStore = AccountStore(InMemorySecretStore(), AccountService(cancellingHttp), clockMs = { testScheduler.currentTime })
+        cancelStore.startEnrollment(ClientEnrollmentInfo("Pixel", osVersion = "Android 16"), "https://runner.example").getOrThrow()
+        val cancelRes = cancelStore.pollUntilFinished()
+        assertTrue(cancelRes.exceptionOrNull() is CancellationException)
+        assertEquals("CancellationException from JsonHttpClient must fail immediately without retry", 1, cancelClientPolls)
     }
 }

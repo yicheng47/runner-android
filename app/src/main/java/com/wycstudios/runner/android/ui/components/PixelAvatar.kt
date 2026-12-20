@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -88,6 +89,7 @@ fun RoleAvatar(
     seed: String,
     modifier: Modifier = Modifier,
     size: Dp = 20.dp,
+    stopped: Boolean = false,
 ) {
     val colors = RunnerThemeTokens.colors
     val cellColor = Color(PixelAvatarSpec.resolveColorHex(seed, colors.spec.avatar))
@@ -97,6 +99,7 @@ fun RoleAvatar(
     Canvas(
         modifier = modifier
             .size(size)
+            .alpha(if (stopped) STOPPED_MARK_ALPHA else 1f)
             .clip(RoundedCornerShape(corner))
             .background(colors.avatarTileBg),
     ) {

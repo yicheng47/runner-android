@@ -19,7 +19,7 @@ import kotlinx.coroutines.launch
  * tracking across [Hosts] and [PreferencesStore].
  */
 class KeepAliveController(
-    private val context: Context,
+    private val context: Context?,
     private val scope: CoroutineScope,
     private val hosts: Hosts,
     private val preferencesStore: PreferencesStore,
@@ -41,6 +41,12 @@ class KeepAliveController(
     private var userDisconnected: Boolean = false
 
     @Volatile
+    private var awaitingDisconnectSettle: Boolean = false
+
+    @Volatile
+    private var disconnectedAtGeneration: Long = 0L
+
+    @Volatile
     private var sleptByIdle: Boolean = false
 
     @Volatile
@@ -50,29 +56,45 @@ class KeepAliveController(
     private var idleTimerJob: Job? = null
 
     val allowNetworkAutoReconnect: Boolean
-        get() = !userDisconnected && !sleptByIdle
+        get() = allowForegroundAutoReconnect && !sleptByIdle
+
+    val allowForegroundAutoReconnect: Boolean
+        get() = synchronized(stateLock) {
+            !userDisconnected || hosts.connectAttemptGeneration.value > disconnectedAtGeneration
+        }
 
     fun start() {
-        NotificationChannels.ensureCreated(context)
+        context?.let { NotificationChannels.ensureCreated(it) }
         scope.launch {
             combine(
                 preferencesStore.preferences,
                 hosts.openSessionsHost,
                 hosts.activeConnectionState,
                 hosts.computers,
-                combine(_appInForeground, reconcileTrigger) { fg, trig -> fg to trig },
-            ) { prefs, openFp, activeConn, computers, (inFg, _) ->
+                combine(_appInForeground, reconcileTrigger, hosts.connectAttemptGeneration) { fg, trig, gen ->
+                    Triple(fg, trig, gen)
+                },
+            ) { prefs, openFp, activeConn, computers, (inFg, _, connectGen) ->
                 val activeComp = openFp?.let { fp -> computers.firstOrNull { it.fingerprint == fp } }
                 val connState = if (openFp != null && activeConn.first == openFp) {
                     activeConn.second
                 } else {
                     HostConnectionState.Disconnected
                 }
-                if ((connState is HostConnectionState.Connected || connState is HostConnectionState.Connecting) &&
+                val isUserDisconnected = synchronized(stateLock) {
+                    if (userDisconnected) {
+                        if (connState !is HostConnectionState.Connected && connState !is HostConnectionState.Connecting) {
+                            awaitingDisconnectSettle = false
+                        }
+                        val explicitUserConnect = connectGen > disconnectedAtGeneration
+                        val freshConnectionAfterSettle = !awaitingDisconnectSettle &&
+                            (connState is HostConnectionState.Connected || connState is HostConnectionState.Connecting)
+                        if (explicitUserConnect || freshConnectionAfterSettle) {
+                            userDisconnected = false
+                            awaitingDisconnectSettle = false
+                        }
+                    }
                     userDisconnected
-                ) {
-                    // User reconnected manually via UI/host switch.
-                    userDisconnected = false
                 }
                 KeepAliveSnapshot(
                     keepAliveEnabled = prefs.keepAliveEnabled,
@@ -82,7 +104,7 @@ class KeepAliveController(
                     openHostTurnedOff = activeComp?.routeOverride?.turnedOff == true,
                     connectionState = connState,
                     appInForeground = inFg,
-                    userDisconnected = userDisconnected,
+                    userDisconnected = isUserDisconnected,
                     sleptByIdle = sleptByIdle,
                     serviceCurrentlyRunning = serviceRunning,
                     lastActivityAtMs = lastActivityAtMs,
@@ -95,15 +117,24 @@ class KeepAliveController(
     }
 
     fun onForegroundChanged(inForeground: Boolean) {
-        val wasSlept = sleptByIdle
         _appInForeground.value = inForeground
         lastActivityAtMs = clockMs()
-        if (inForeground && wasSlept) {
-            sleptByIdle = false
-            val fp = hosts.openSessionsHost.value
-            if (fp != null && !userDisconnected) {
-                hosts.requestOpenHost(fp)
+        hosts.setForeground(inForeground)
+        val shouldRecover = if (inForeground) {
+            synchronized(stateLock) {
+                val allowed = !userDisconnected || hosts.connectAttemptGeneration.value > disconnectedAtGeneration
+                if (allowed) {
+                    userDisconnected = false
+                    awaitingDisconnectSettle = false
+                    sleptByIdle = false
+                }
+                allowed
             }
+        } else {
+            false
+        }
+        if (shouldRecover) {
+            hosts.requestHandleNetworkTransition(forceReconnect = false)
         }
         bumpReconcile()
     }
@@ -116,16 +147,22 @@ class KeepAliveController(
     }
 
     fun onUserInitiatedConnect() {
-        userDisconnected = false
-        sleptByIdle = false
+        synchronized(stateLock) {
+            userDisconnected = false
+            awaitingDisconnectSettle = false
+            sleptByIdle = false
+        }
         lastActivityAtMs = clockMs()
         bumpReconcile()
     }
 
     fun onKeepAliveToggled(enabled: Boolean) {
         if (enabled) {
-            userDisconnected = false
-            sleptByIdle = false
+            synchronized(stateLock) {
+                userDisconnected = false
+                awaitingDisconnectSettle = false
+                sleptByIdle = false
+            }
             lastActivityAtMs = clockMs()
         }
         preferencesStore.setKeepAliveEnabled(enabled)
@@ -133,9 +170,12 @@ class KeepAliveController(
     }
 
     fun onNotificationDisconnect() {
-        userDisconnected = true
-        sleptByIdle = false
         synchronized(stateLock) {
+            disconnectedAtGeneration = hosts.connectAttemptGeneration.value
+            val cur = hosts.activeConnectionState.value.second
+            awaitingDisconnectSettle = cur is HostConnectionState.Connected || cur is HostConnectionState.Connecting
+            userDisconnected = true
+            sleptByIdle = false
             idleTimerJob?.cancel()
             idleTimerJob = null
         }
@@ -172,10 +212,11 @@ class KeepAliveController(
 
         if (decision.shouldRunService) {
             val content = decision.notificationTitle to decision.notificationBody
+            val appContext = context
             if (!serviceRunning) {
-                if (snapshot.appInForeground) {
+                if (snapshot.appInForeground && appContext != null) {
                     val started = ConnectionForegroundService.startForeground(
-                        context = context,
+                        context = appContext,
                         title = decision.notificationTitle,
                         body = decision.notificationBody,
                     )
@@ -184,11 +225,11 @@ class KeepAliveController(
                         lastNotificationContent = content
                     }
                 }
-            } else if (lastNotificationContent != content) {
+            } else if (lastNotificationContent != content && appContext != null) {
                 // Update the already-running FGS notification in place without re-calling
                 // startForegroundService() from the background on every 30s ping RTT update.
                 if (ConnectionForegroundService.updateNotificationInPlace(
-                        context = context,
+                        context = appContext,
                         title = decision.notificationTitle,
                         body = decision.notificationBody,
                     )
@@ -208,7 +249,7 @@ class KeepAliveController(
         if (serviceRunning || lastNotificationContent != null) {
             serviceRunning = false
             lastNotificationContent = null
-            ConnectionForegroundService.stop(context)
+            context?.let { ConnectionForegroundService.stop(it) }
         }
     }
 
