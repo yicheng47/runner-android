@@ -170,11 +170,11 @@ fun SettingsIndexScreen(
                     RunnerDivider()
                     SettingsNavRow(
                         icon = RunnerIcons.Bell,
-                        title = "Background & Notifications",
+                        title = "Background & Alerts",
                         subtitle = bgSubtitle,
                         iconBg = colors.accentTint,
                         iconTint = colors.accent,
-                        onClick = { onNavigate(Destination.SettingsBackgroundPreview) },
+                        onClick = { onNavigate(Destination.SettingsBackground) },
                     )
                 }
             }

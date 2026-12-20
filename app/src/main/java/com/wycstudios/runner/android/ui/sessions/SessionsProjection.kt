@@ -16,6 +16,7 @@ import com.wycstudios.runner.android.models.companion.SessionKind
 import com.wycstudios.runner.android.models.companion.SidebarNodeKind
 import com.wycstudios.runner.android.models.companion.Status
 import com.wycstudios.runner.android.models.companion.Tab
+import com.wycstudios.runner.android.ui.missions.MissionPresentation
 
 enum class RollupTone { NeedsYou, Working, Neutral }
 
@@ -537,7 +538,7 @@ object SessionsProjector {
             status = derivedStatus,
             unread = unread,
             pinned = pinned,
-            running = state.effective() == MissionState.Running,
+            running = MissionPresentation.isMissionRunning(this, sessions),
             askCount = asks.size,
             memberCount = members.size,
             linkedChatSessionId = linkedChat?.takeIf { !it.archived }?.sessionId,

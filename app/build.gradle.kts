@@ -1,8 +1,36 @@
+import java.io.File
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.compose.compiler)
     alias(libs.plugins.kotlin.serialization)
 }
+
+val keystorePropertiesFile = rootProject.file("keystore.properties")
+val keystoreProperties = Properties().apply {
+    if (keystorePropertiesFile.isFile) {
+        keystorePropertiesFile.inputStream().use(::load)
+    }
+}
+
+fun releaseSigningValue(envKey: String, propKey: String): String? =
+    System.getenv(envKey)?.trim()?.takeIf { it.isNotEmpty() }
+        ?: keystoreProperties.getProperty(propKey)?.trim()?.takeIf { it.isNotEmpty() }
+
+val releaseStorePath = releaseSigningValue("RUNNER_KEYSTORE_PATH", "storeFile")
+val releaseStorePassword = releaseSigningValue("RUNNER_KEYSTORE_PASSWORD", "storePassword")
+val releaseKeyAlias = releaseSigningValue("RUNNER_KEY_ALIAS", "keyAlias")
+val releaseKeyPassword = releaseSigningValue("RUNNER_KEY_PASSWORD", "keyPassword")
+val releaseStoreFile = releaseStorePath?.let { path ->
+    val candidate = File(path)
+    if (candidate.isAbsolute) candidate else rootProject.file(path)
+}
+val hasReleaseSigning = releaseStoreFile != null &&
+    releaseStoreFile.isFile &&
+    !releaseStorePassword.isNullOrBlank() &&
+    !releaseKeyAlias.isNullOrBlank() &&
+    !releaseKeyPassword.isNullOrBlank()
 
 android {
     namespace = "com.wycstudios.runner.android"
@@ -12,19 +40,34 @@ android {
         applicationId = "com.wycstudios.runner.android"
         minSdk = 31
         targetSdk = 37
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = System.getenv("RUNNER_VERSION_CODE")?.trim()?.toIntOrNull() ?: 1
+        versionName = System.getenv("RUNNER_VERSION_NAME")?.trim()?.takeIf { it.isNotEmpty() } ?: "0.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = releaseStoreFile
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
 

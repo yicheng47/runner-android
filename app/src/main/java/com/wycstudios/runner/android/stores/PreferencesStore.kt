@@ -72,7 +72,7 @@ data class AppPreferences(
         terminalLineHeight = normalizeLineHeight(terminalLineHeight),
         agentKeyRow = normalizeKeyRow(agentKeyRow, DEFAULT_AGENT_KEY_ROW),
         shellKeyRow = normalizeKeyRow(shellKeyRow, DEFAULT_SHELL_KEY_ROW),
-        idleAutoSleepMinutes = idleAutoSleepMinutes.coerceIn(5, 240),
+        idleAutoSleepMinutes = normalizeIdleAutoSleepMinutes(idleAutoSleepMinutes),
     )
 
     companion object {
@@ -88,7 +88,15 @@ data class AppPreferences(
         const val DEFAULT_TERMINAL_LINE_HEIGHT: Float = 1.2f
         const val MAX_TERMINAL_LINE_HEIGHT: Float = 1.6f
 
+        const val IDLE_AUTO_SLEEP_NEVER: Int = 0
         const val DEFAULT_IDLE_AUTO_SLEEP_MINUTES: Int = 30
+        val IDLE_AUTO_SLEEP_OPTIONS_MINUTES: List<Int> = listOf(15, 30, 60, IDLE_AUTO_SLEEP_NEVER)
+
+        fun normalizeIdleAutoSleepMinutes(raw: Int): Int =
+            if (raw <= 0) IDLE_AUTO_SLEEP_NEVER else raw.coerceIn(5, 240)
+
+        fun formatIdleAutoSleepLabel(minutes: Int): String =
+            if (minutes <= 0) "Never" else "$minutes min"
         const val DEFAULT_TERMINAL_FONT: String = "JetBrains Mono"
         val SUPPORTED_TERMINAL_FONTS: List<String> = listOf("JetBrains Mono", "System Monospace")
 
@@ -234,7 +242,7 @@ class PreferencesStore(
     }
 
     fun setIdleAutoSleepMinutes(minutes: Int) = update {
-        it.copy(idleAutoSleepMinutes = minutes.coerceIn(5, 240))
+        it.copy(idleAutoSleepMinutes = AppPreferences.normalizeIdleAutoSleepMinutes(minutes))
     }
 
     fun setNotifyNeedsYou(enabled: Boolean) = update {

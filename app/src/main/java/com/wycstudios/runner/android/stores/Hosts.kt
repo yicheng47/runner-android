@@ -52,6 +52,7 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.time.Instant
 import kotlin.coroutines.EmptyCoroutineContext
 
@@ -95,6 +96,7 @@ class Hosts(
     val relayCooldown: RelayCooldownTracker = RelayCooldownTracker(clockMs),
     private val canUseLan: () -> Boolean = { true },
     private val ioDispatcher: CoroutineDispatcher? = null,
+    private val onHostActivity: (() -> Unit)? = null,
 ) {
     private val reconcileMutex = Mutex()
     private val standbyProbeSemaphore = Semaphore(STANDBY_PROBE_CONCURRENCY)
@@ -111,6 +113,8 @@ class Hosts(
         data class ReorderRoutes(val fingerprint: String) : HostIntent()
         data class ResetPolicy(val fingerprint: String) : HostIntent()
         class OnLanPermissionGranted : HostIntent()
+        class DisconnectActive : HostIntent()
+        data class NetworkTransition(val forceReconnect: Boolean) : HostIntent()
     }
 
     private val policyWriteChannel = Channel<Pair<() -> Unit, HostIntent>>(capacity = Channel.UNLIMITED)
@@ -183,7 +187,13 @@ class Hosts(
     )
 
     fun hostStoreFor(fingerprint: String): HostStore = synchronized(storesLock) {
-        hostStores.getOrPut(fingerprint) { HostStore(fingerprint = fingerprint, scope = scope) }
+        hostStores.getOrPut(fingerprint) {
+            HostStore(
+                fingerprint = fingerprint,
+                scope = scope,
+                onActivity = onHostActivity,
+            )
+        }
     }
 
     fun activeHostClient(): HostClient? = activeClient
@@ -253,6 +263,64 @@ class Hosts(
 
     fun requestOnLocalNetworkPermissionGranted(): Job =
         enqueuePolicyWrite(HostIntent.OnLanPermissionGranted()) {}
+
+    fun requestDisconnectActiveHost(): Job {
+        cancelInFlightDial()
+        return enqueuePolicyWrite(HostIntent.DisconnectActive()) {}
+    }
+
+    fun requestHandleNetworkTransition(forceReconnect: Boolean = false): Job =
+        enqueuePolicyWrite(HostIntent.NetworkTransition(forceReconnect)) {}
+
+    suspend fun disconnectActiveHost() = reconcileMutex.withLock {
+        closeActiveClientLocked()
+    }
+
+    suspend fun handleNetworkTransition(forceReconnect: Boolean = false) = reconcileMutex.withLock {
+        val fp = _openSessionsHost.value ?: return@withLock
+        val local = localStore.get(fp) ?: return@withLock
+        if (local.isTurnedOff) return@withLock
+        val current = activeClient
+        if (current == null || current.fingerprint != fp) {
+            val curState = _activeConnection.value.takeIf { it.first == fp }?.second
+            if (curState is HostConnectionState.Revoked ||
+                curState is HostConnectionState.Paused ||
+                curState is HostConnectionState.RelaySignedOut
+            ) {
+                return@withLock
+            }
+            openHostLocked(fp)
+            return@withLock
+        }
+        when (current.state.value) {
+            is HostConnectionState.Connected -> {
+                if (forceReconnect) {
+                    closeActiveClientLocked()
+                    openHostLocked(fp)
+                } else {
+                    val alive = withTimeoutOrNull(NETWORK_HANDOFF_PING_TIMEOUT_MS) { current.ping() }?.isSuccess == true
+                    if (!alive) {
+                        closeActiveClientLocked()
+                        openHostLocked(fp)
+                    } else {
+                        val keys = runCatching { secretStore.getHostKeys(fp) }.getOrNull()
+                        if (keys != null) {
+                            val ordered = buildOrderedTargets(fp, local)
+                            current.probeHigherPriorityRoutes(
+                                orderedRoutes = ordered,
+                                keys = keys,
+                                isRouteStillAllowed = { target -> isRouteCurrentlyAllowed(fp, target) },
+                            )
+                        }
+                    }
+                }
+            }
+            is HostConnectionState.Disconnected, is HostConnectionState.Error -> {
+                openHostLocked(fp)
+            }
+            else -> Unit
+        }
+    }
 
     fun requestProbeStandbyHosts(): Job = scope.launch {
         probeStandbyHosts()
@@ -391,6 +459,17 @@ class Hosts(
                             }
                         }
                         requestProbeStandbyHosts()
+                    }
+                    is HostIntent.DisconnectActive -> {
+                        disconnectActiveHost()
+                    }
+                    is HostIntent.NetworkTransition -> {
+                        val fp = _openSessionsHost.value
+                        if (fp != null && !localStore.isTurnedOff(fp)) {
+                            runTrackableDial(fp) {
+                                handleNetworkTransition(forceReconnect = intent.forceReconnect)
+                            }
+                        }
                     }
                 }
             } finally {
@@ -1309,5 +1388,6 @@ class Hosts(
 
     companion object {
         const val STANDBY_PROBE_CONCURRENCY: Int = 4
+        const val NETWORK_HANDOFF_PING_TIMEOUT_MS: Long = 2_500L
     }
 }

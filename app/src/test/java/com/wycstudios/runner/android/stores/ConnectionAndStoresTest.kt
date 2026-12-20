@@ -15,11 +15,14 @@ import com.wycstudios.runner.android.models.companion.Closed
 import com.wycstudios.runner.android.models.companion.ClosedReason
 import com.wycstudios.runner.android.models.companion.Closing
 import com.wycstudios.runner.android.models.companion.ClosingReason
+import com.wycstudios.runner.android.models.companion.CompanionJson
 import com.wycstudios.runner.android.models.companion.Controller
 import com.wycstudios.runner.android.models.companion.FeedAppended
 import com.wycstudios.runner.android.models.companion.FeedContent
 import com.wycstudios.runner.android.models.companion.FeedEntry
+import com.wycstudios.runner.android.models.companion.FeedPage
 import com.wycstudios.runner.android.models.companion.HostMessage
+import com.wycstudios.runner.android.models.companion.ResultMessage
 import com.wycstudios.runner.android.models.companion.NeedsYouReason
 import com.wycstudios.runner.android.models.companion.Output
 import com.wycstudios.runner.android.models.companion.Overview
@@ -62,7 +65,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.encodeToJsonElement
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -696,6 +702,237 @@ class ConnectionAndStoresTest {
 
             client.disconnect()
             client.close()
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun hostStoreLoadOlderFeedAnswerPostAndHostsNetworkHandoffPreserveDrafts(): Unit = runBlocking {
+        val scope = testScope()
+        try {
+            val host = FakeRunnerHost()
+            host.onClientMessage = { msg, reply ->
+                when (msg) {
+                    is ClientMessage.Feed -> {
+                        val page = if (msg.request.before == null) {
+                            FeedPage(
+                                entries = listOf(
+                                    FeedEntry("e4", "2026-10-20T09:04:00Z", "reviewer", emptyList(), FeedContent.Message("newest")),
+                                    FeedEntry("e3", "2026-10-20T09:03:00Z", "coder", emptyList(), FeedContent.Message("third")),
+                                ),
+                                before = "e3",
+                            )
+                        } else {
+                            FeedPage(
+                                entries = listOf(
+                                    FeedEntry("e2", "2026-10-20T09:02:00Z", "coder", emptyList(), FeedContent.Message("second")),
+                                    FeedEntry("e1", "2026-10-20T09:01:00Z", "human", emptyList(), FeedContent.Message("oldest")),
+                                ),
+                                before = null,
+                            )
+                        }
+                        reply(HostMessage.Result(ResultMessage(msg.request.id, CompanionJson.encodeToJsonElement(page))))
+                    }
+                    is ClientMessage.Answer, is ClientMessage.Post, is ClientMessage.Follow -> {
+                        reply(HostMessage.Result(ResultMessage(msg.requestId()!!, JsonNull)))
+                    }
+                    else -> Unit
+                }
+            }
+            val keys = pairKeysFor(host)
+            val secrets = InMemorySecretStore()
+            secrets.putHostKeys(keys)
+            val dataDir = tempFolder.newFolder("handoff-hosts")
+            val localStore = LocalComputerStore(dataDir)
+            localStore.upsertPaired(
+                fingerprint = host.fingerprint,
+                name = "Mac Studio",
+                pairedAt = "2026-12-20T00:00:00Z",
+                lan = DirectEndpoint("192.168.1.50", 41920),
+            )
+            val prefs = PreferencesStore(dataDir)
+            val account = AccountStore(secrets, AccountService(unusedHttp))
+            val dialCount = AtomicInteger(0)
+            val dialer = object : WebSocketDialer {
+                override suspend fun connect(request: WebSocketDialRequest): WebSocketDialResult {
+                    dialCount.incrementAndGet()
+                    return WebSocketDialResult.Connected(host.acceptConnection(scope))
+                }
+            }
+            val activityHits = AtomicInteger(0)
+            val hosts = Hosts(
+                secretStore = secrets,
+                localStore = localStore,
+                accountStore = account,
+                preferencesStore = prefs,
+                dialer = dialer,
+                scope = scope,
+                onHostActivity = { activityHits.incrementAndGet() },
+            )
+
+            assertTrue(hosts.openHost(host.fingerprint).isSuccess)
+            val store = hosts.hostStoreFor(host.fingerprint)
+            assertTrue(store.loadFeedPage("m1").isSuccess)
+            assertEquals(listOf("e3", "e4"), store.feeds.value["m1"]?.entries?.map { it.id })
+            assertEquals("e3", store.feeds.value["m1"]?.beforeCursor)
+
+            val older = store.loadOlderFeed("m1").getOrThrow()
+            assertNotNull(older)
+            assertEquals(listOf("e1", "e2", "e3", "e4"), store.feeds.value["m1"]?.entries?.map { it.id })
+            assertEquals(null, store.feeds.value["m1"]?.beforeCursor)
+            // No more history returns null cleanly without another wire request.
+            assertEquals(null, store.loadOlderFeed("m1").getOrThrow())
+
+            // Answer ask and post targeted message touch activity and send expected wire messages.
+            assertTrue(store.answerMission("m1", "q-1", "Enable it").isSuccess)
+            assertTrue(store.postMissionMessage("m1", listOf("coder"), "Please benchmark").isSuccess)
+            assertTrue(activityHits.get() >= 2)
+            assertTrue(host.receivedClientMessages.any { it is ClientMessage.Answer && it.request.question == "q-1" && it.request.text == "Enable it" })
+            assertTrue(host.receivedClientMessages.any { it is ClientMessage.Post && it.request.to == listOf("coder") && it.request.text == "Please benchmark" })
+
+            // Retain both terminal draft and mission draft across disconnect and network handoff reconnect.
+            store.updateDraft("s1", "unsent terminal draft")
+            store.updateMissionDraft("m1", "unsent mission reply", listOf("reviewer"))
+
+            hosts.disconnectActiveHost()
+            assertEquals(HostConnectionState.Disconnected, hosts.activeConnectionState.value.second)
+            assertEquals(host.fingerprint, hosts.openSessionsHost.value)
+
+            val beforeHandoffDials = dialCount.get()
+            hosts.handleNetworkTransition(forceReconnect = true)
+            assertTrue(dialCount.get() > beforeHandoffDials)
+            assertTrue(hosts.activeConnectionState.value.second is HostConnectionState.Connected)
+            assertEquals("unsent terminal draft", store.terminals.value["s1"]?.draftText)
+            assertEquals("unsent mission reply", store.missionDrafts.value["m1"]?.text)
+            assertEquals(listOf("reviewer"), store.missionDrafts.value["m1"]?.recipients)
+
+            hosts.disconnectActiveHost()
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun hostStoreFeedReopenReconnectBackfillOfflineUnfollowAndLargeGapRefresh(): Unit = runBlocking {
+        val scope = testScope()
+        try {
+            val host = FakeRunnerHost()
+            val allEntries = CopyOnWriteArrayList<FeedEntry>(
+                listOf(
+                    FeedEntry("e1", "2026-10-20T09:01:00Z", "human", emptyList(), FeedContent.Message("first")),
+                    FeedEntry("e2", "2026-10-20T09:02:00Z", "coder", emptyList(), FeedContent.Message("second")),
+                ),
+            )
+            var feedDelayMs = 0L
+            var onFeedRequested: (() -> Unit)? = null
+            host.onClientMessage = { msg, reply ->
+                when (msg) {
+                    is ClientMessage.Feed -> {
+                        onFeedRequested?.invoke()
+                        val limit = msg.request.limit.toInt()
+                        val snapshot = allEntries.toList()
+                        val slice = snapshot.takeLast(limit)
+                        val beforeCursor = if (snapshot.size > slice.size) slice.first().id else null
+                        val page = FeedPage(entries = slice.asReversed(), before = beforeCursor)
+                        val delayMs = feedDelayMs
+                        if (delayMs > 0L) {
+                            scope.launch {
+                                delay(delayMs)
+                                reply(HostMessage.Result(ResultMessage(msg.request.id, CompanionJson.encodeToJsonElement(page))))
+                            }
+                        } else {
+                            reply(HostMessage.Result(ResultMessage(msg.request.id, CompanionJson.encodeToJsonElement(page))))
+                        }
+                    }
+                    is ClientMessage.Follow, is ClientMessage.Unfollow -> {
+                        reply(HostMessage.Result(ResultMessage(msg.requestId()!!, JsonNull)))
+                    }
+                    else -> Unit
+                }
+            }
+
+            val keys = pairKeysFor(host)
+            val dialer = object : WebSocketDialer {
+                override suspend fun connect(request: WebSocketDialRequest): WebSocketDialResult =
+                    WebSocketDialResult.Connected(host.acceptConnection(scope))
+            }
+            val target = listOf(RouteTarget.Direct(RouteKind.Lan, DirectEndpoint("192.168.1.50", 41920)))
+
+            val client1 = HostClient(host.fingerprint, dialer, scope, closeSettleTimeoutMs = 50L)
+            val store = HostStore(host.fingerprint, scope)
+            store.bindClient(client1)
+            client1.connect(target, keys).getOrThrow()
+
+            // 1. Initial open: follow + loadFeedPage -> [e1, e2]
+            store.followMission("m1").getOrThrow()
+            store.loadFeedPage("m1", limit = 2L).getOrThrow()
+            assertEquals(listOf("e1", "e2"), store.feeds.value["m1"]?.entries?.map { it.id })
+            assertEquals(null, store.feeds.value["m1"]?.beforeCursor)
+
+            // 2. Reopen backfill: unfollow, post e3 while closed, follow + loadFeedPage backfills e3.
+            store.unfollowMission("m1").getOrThrow()
+            allEntries.add(FeedEntry("e3", "2026-10-20T09:03:00Z", "reviewer", emptyList(), FeedContent.Message("while closed")))
+            store.followMission("m1").getOrThrow()
+            store.loadFeedPage("m1", limit = 50L).getOrThrow()
+            assertEquals(listOf("e1", "e2", "e3"), store.feeds.value["m1"]?.entries?.map { it.id })
+
+            // 3. Reconnect backfill: disconnect, post e4 while offline, reconnect restores Follow AND loads e4!
+            client1.disconnect()
+            client1.close()
+            allEntries.add(FeedEntry("e4", "2026-10-20T09:04:00Z", "coder", emptyList(), FeedContent.Message("while disconnected")))
+
+            val client2 = HostClient(host.fingerprint, dialer, scope, closeSettleTimeoutMs = 50L)
+            store.bindClient(client2)
+            client2.connect(target, keys).getOrThrow()
+            waitUntil { store.feeds.value["m1"]?.entries?.map { it.id } == listOf("e1", "e2", "e3", "e4") }
+            assertTrue(store.feeds.value["m1"]!!.following)
+
+            // 4. Discontinuous >1-page gap refresh drops stale entries, keeps in-flight live append, and adopts page.before.
+            for (i in 5..10) {
+                allEntries.add(FeedEntry("e$i", "2026-10-20T09:%02d:00Z".format(i), "coder", emptyList(), FeedContent.Message("msg $i")))
+            }
+            val server2 = host.activeServerSessions.last()
+            feedDelayMs = 60L
+            onFeedRequested = {
+                scope.launch {
+                    server2.sendMessage(
+                        HostMessage.Feed(
+                            FeedAppended(
+                                "m1",
+                                listOf(FeedEntry("e11", "2026-10-20T09:11:00Z", "reviewer", emptyList(), FeedContent.Message("in-flight live"))),
+                            ),
+                        ),
+                    )
+                }
+            }
+            store.loadFeedPage("m1", before = null, limit = 3L).getOrThrow()
+            feedDelayMs = 0L
+            onFeedRequested = null
+            // Stale [e1..e4] dropped (no silent gap between e4 and e8), new page [e8, e9, e10] + in-flight e11 kept, cursor = e8!
+            assertEquals(listOf("e8", "e9", "e10", "e11"), store.feeds.value["m1"]?.entries?.map { it.id })
+            assertEquals("e8", store.feeds.value["m1"]?.beforeCursor)
+
+            // 5. Offline unfollowMission clears desiredFollows so later reconnect does NOT re-follow m1.
+            client2.disconnect()
+            client2.close()
+            store.unbindClient(preserveState = true)
+            assertTrue(store.unfollowMission("m1").isFailure)
+            assertFalse(store.feeds.value["m1"]!!.following)
+
+            val followCountBeforeReconnect = host.receivedClientMessages.count { it is ClientMessage.Follow && it.request.mission == "m1" }
+            val client3 = HostClient(host.fingerprint, dialer, scope, closeSettleTimeoutMs = 50L)
+            store.bindClient(client3)
+            client3.connect(target, keys).getOrThrow()
+            delay(80)
+            assertEquals(
+                followCountBeforeReconnect,
+                host.receivedClientMessages.count { it is ClientMessage.Follow && it.request.mission == "m1" },
+            )
+            assertFalse(store.feeds.value["m1"]!!.following)
+
+            client3.disconnect()
+            client3.close()
         } finally {
             scope.cancel()
         }

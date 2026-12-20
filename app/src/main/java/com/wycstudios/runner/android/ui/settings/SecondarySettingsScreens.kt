@@ -33,16 +33,11 @@ import com.wycstudios.runner.android.BuildConfig
 import com.wycstudios.runner.android.stores.AccountState
 import com.wycstudios.runner.android.stores.AccountStore
 import com.wycstudios.runner.android.stores.Hosts
-import com.wycstudios.runner.android.stores.PreferencesStore
-import com.wycstudios.runner.android.ui.components.BannerTone
 import com.wycstudios.runner.android.ui.components.RunnerCard
 import com.wycstudios.runner.android.ui.components.RunnerDivider
 import com.wycstudios.runner.android.ui.components.RunnerIcons
 import com.wycstudios.runner.android.ui.components.RunnerPrimaryButton
 import com.wycstudios.runner.android.ui.components.RunnerSecondaryButton
-import com.wycstudios.runner.android.ui.components.RunnerSectionLabel
-import com.wycstudios.runner.android.ui.components.RunnerStatusBanner
-import com.wycstudios.runner.android.ui.components.RunnerSwitch
 import com.wycstudios.runner.android.ui.components.RunnerTopBar
 import com.wycstudios.runner.android.ui.onboarding.ExternalLinks
 import com.wycstudios.runner.android.ui.theme.RunnerThemeTokens
@@ -202,79 +197,6 @@ fun SettingsAccountScreen(
 }
 
 @Composable
-fun SettingsBackgroundPreviewScreen(
-    preferencesStore: PreferencesStore,
-    onBack: () -> Unit,
-) {
-    val colors = RunnerThemeTokens.colors
-    val prefs by preferencesStore.preferences.collectAsState()
-
-    Column(modifier = Modifier.fillMaxSize()) {
-        RunnerTopBar(title = "Background & Alerts", onBack = onBack)
-
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(horizontal = 18.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
-        ) {
-            item {
-                RunnerStatusBanner(
-                    title = "Preview preferences for M4",
-                    body = "Your keep-alive and alert preferences are saved now. Android Foreground Service keep-alive and local notification channels activate in M4.",
-                    tone = BannerTone.Neutral,
-                    icon = RunnerIcons.Bell,
-                )
-            }
-
-            item {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    RunnerSectionLabel(text = "Keep-alive")
-                    RunnerCard {
-                        ToggleRow(
-                            title = "Background keep-alive",
-                            subtitle = "Posts a silent ongoing notification so Android won't suspend your active host.",
-                            checked = prefs.keepAliveEnabled,
-                            onCheckedChange = { preferencesStore.setKeepAliveEnabled(it) },
-                        )
-                        RunnerDivider()
-                        InfoRow("Idle auto-sleep", "${prefs.idleAutoSleepMinutes} min")
-                    }
-                }
-            }
-
-            item {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    RunnerSectionLabel(text = "Local notifications")
-                    RunnerCard {
-                        ToggleRow(
-                            title = "Agent needs approval",
-                            subtitle = "Alert immediately when a chat or mission agent waits for confirmation.",
-                            checked = prefs.notifyNeedsYou,
-                            onCheckedChange = { preferencesStore.setNotifyNeedsYou(it) },
-                        )
-                        RunnerDivider()
-                        ToggleRow(
-                            title = "Mission ask & reply",
-                            subtitle = "Notify when a crew posts an ask card or mentions you.",
-                            checked = prefs.notifyMissionAsk,
-                            onCheckedChange = { preferencesStore.setNotifyMissionAsk(it) },
-                        )
-                        RunnerDivider()
-                        ToggleRow(
-                            title = "Mission finished",
-                            subtitle = "Notify when all mission agents reach idle or complete.",
-                            checked = prefs.notifyMissionFinished,
-                            onCheckedChange = { preferencesStore.setNotifyMissionFinished(it) },
-                        )
-                    }
-                }
-            }
-            item { Spacer(modifier = Modifier.height(12.dp)) }
-        }
-    }
-}
-
-@Composable
 fun SettingsAboutScreen(onBack: () -> Unit) {
     val context = LocalContext.current
     Column(modifier = Modifier.fillMaxSize()) {
@@ -369,33 +291,6 @@ private fun InfoRow(label: String, value: String) {
     ) {
         Text(label, style = MaterialTheme.typography.bodyMedium, color = colors.fg2)
         Text(value, style = MaterialTheme.typography.bodyMedium, color = colors.fg)
-    }
-}
-
-@Composable
-private fun ToggleRow(
-    title: String,
-    subtitle: String,
-    checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit,
-) {
-    val colors = RunnerThemeTokens.colors
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 13.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Medium),
-                color = colors.fg,
-            )
-            Text(text = subtitle, style = MaterialTheme.typography.bodySmall, color = colors.fg2)
-        }
-        RunnerSwitch(checked = checked, onCheckedChange = onCheckedChange)
     }
 }
 

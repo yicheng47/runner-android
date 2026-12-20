@@ -49,8 +49,11 @@ import com.wycstudios.runner.android.terminal.TerminalController
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -63,6 +66,11 @@ data class MissionFeedState(
     val beforeCursor: String? = null,
     val following: Boolean = false,
     val hasLoadedPage: Boolean = false,
+)
+
+data class MissionComposeDraft(
+    val text: String = "",
+    val recipients: List<String> = emptyList(),
 )
 
 /**
@@ -160,6 +168,7 @@ class HostStore(
     private val scope: CoroutineScope,
     private val viewportDebounceMs: Long = DEFAULT_VIEWPORT_DEBOUNCE_MS,
     private val maxReplayBytes: Int = DEFAULT_MAX_REPLAY_BYTES,
+    private val onActivity: (() -> Unit)? = null,
 ) {
     private data class DesiredAttachment(
         val cols: Int,
@@ -189,6 +198,12 @@ class HostStore(
 
     private val _feeds = MutableStateFlow<Map<String, MissionFeedState>>(emptyMap())
     val feeds: StateFlow<Map<String, MissionFeedState>> = _feeds.asStateFlow()
+
+    private val _feedEvents = MutableSharedFlow<FeedAppended>(extraBufferCapacity = 64)
+    val feedEvents: SharedFlow<FeedAppended> = _feedEvents.asSharedFlow()
+
+    private val _missionDrafts = MutableStateFlow<Map<String, MissionComposeDraft>>(emptyMap())
+    val missionDrafts: StateFlow<Map<String, MissionComposeDraft>> = _missionDrafts.asStateFlow()
 
     private val _terminals = MutableStateFlow<Map<String, TerminalSessionState>>(emptyMap())
     val terminals: StateFlow<Map<String, TerminalSessionState>> = _terminals.asStateFlow()
@@ -285,6 +300,7 @@ class HostStore(
             _overview.value = null
             _catalog.value = null
             _feeds.value = emptyMap()
+            _missionDrafts.value = emptyMap()
         } else {
             resetTransportAttachmentsOnDisconnect()
         }
@@ -367,6 +383,28 @@ class HostStore(
 
     fun clearDraft(sessionId: String) {
         updateDraft(sessionId, "")
+    }
+
+    fun updateMissionDraft(missionId: String, text: String, recipients: List<String>) {
+        val cleanedRecipients = recipients.map { it.trim().removePrefix("@") }.filter { it.isNotEmpty() }.distinct()
+        _missionDrafts.update { map ->
+            if (text.isEmpty() && cleanedRecipients.isEmpty()) {
+                map - missionId
+            } else {
+                map + (missionId to MissionComposeDraft(text = text, recipients = cleanedRecipients))
+            }
+        }
+    }
+
+    fun clearMissionDraftText(missionId: String) {
+        _missionDrafts.update { map ->
+            val current = map[missionId] ?: return@update map
+            if (current.recipients.isEmpty()) {
+                map - missionId
+            } else {
+                map + (missionId to current.copy(text = ""))
+            }
+        }
     }
 
     suspend fun refreshOverview(): Result<Overview> {
@@ -565,6 +603,11 @@ class HostStore(
      */
     suspend fun loadFeedPage(missionId: String, before: String? = null, limit: Long = 50L): Result<FeedPage> {
         val client = boundClient ?: return Result.failure(IllegalStateException("Host is not connected."))
+        val preRequestIds = if (before == null) {
+            _feeds.value[missionId]?.entries?.mapTo(HashSet()) { it.id }.orEmpty()
+        } else {
+            emptySet()
+        }
         return client.request { id ->
             ClientMessage.Feed(FeedRequest(id = id, mission = missionId, before = before, limit = limit))
         }.mapCatching { element ->
@@ -583,14 +626,13 @@ class HostStore(
                         mergeChronological(older = pageChronological, newer = existing.entries) to page.before
                     }
                     else -> {
-                        // Latest-page refresh: keep older already-paginated entries ahead of refreshed
-                        // latest page, retain live entries newer than the page tail, and keep the
-                        // older beforeCursor whenever older history is already loaded.
-                        val pageIds = pageChronological.mapTo(HashSet()) { it.id }
-                        val existingHasOlder = existing.entries.isNotEmpty() && existing.entries.first().id !in pageIds
-                        val mergedEntries = mergeLatestPageRefresh(existing.entries, pageChronological)
-                        val cursor = if (existingHasOlder) existing.beforeCursor else page.before
-                        mergedEntries to cursor
+                        mergeLatestPageRefresh(
+                            existing = existing.entries,
+                            existingBeforeCursor = existing.beforeCursor,
+                            pageChronological = pageChronological,
+                            pageBeforeCursor = page.before,
+                            preRequestIds = preRequestIds,
+                        )
                     }
                 }
                 current + (missionId to existing.copy(
@@ -601,6 +643,11 @@ class HostStore(
             }
             page
         }
+    }
+
+    suspend fun loadOlderFeed(missionId: String, limit: Long = 50L): Result<FeedPage?> {
+        val cursor = _feeds.value[missionId]?.beforeCursor ?: return Result.success(null)
+        return loadFeedPage(missionId = missionId, before = cursor, limit = limit).map { it }
     }
 
     suspend fun followMission(missionId: String): Result<Unit> {
@@ -616,24 +663,27 @@ class HostStore(
     }
 
     suspend fun unfollowMission(missionId: String): Result<Unit> {
-        val client = boundClient ?: return Result.failure(IllegalStateException("Host is not connected."))
         synchronized(subscriptionLock) { desiredFollows.remove(missionId) }
-        return client.request { id -> ClientMessage.Unfollow(MissionRequest(id, missionId)) }
-            .map {
-                _feeds.update { current ->
-                    val existing = current[missionId] ?: return@update current
-                    current + (missionId to existing.copy(following = false))
-                }
-            }
+        _feeds.update { current ->
+            val existing = current[missionId] ?: return@update current
+            current + (missionId to existing.copy(following = false))
+        }
+        val client = boundClient ?: return Result.failure(IllegalStateException("Host is not connected."))
+        return client.request { id -> ClientMessage.Unfollow(MissionRequest(id, missionId)) }.map { }
     }
 
     suspend fun postMissionMessage(missionId: String, to: List<String>, text: String): Result<Unit> {
         val client = boundClient ?: return Result.failure(IllegalStateException("Host is not connected."))
+        onActivity?.invoke()
         return client.request { id -> ClientMessage.Post(PostRequest(id, missionId, to, text)) }.map { }
     }
 
+    suspend fun answerMission(missionId: String, questionId: String, text: String): Result<Unit> =
+        answerMissionAsk(missionId = missionId, questionId = questionId, text = text)
+
     suspend fun answerMissionAsk(missionId: String, questionId: String, text: String): Result<Unit> {
         val client = boundClient ?: return Result.failure(IllegalStateException("Host is not connected."))
+        onActivity?.invoke()
         return client.request { id -> ClientMessage.Answer(AnswerRequest(id, missionId, questionId, text)) }.map { }
     }
 
@@ -718,6 +768,7 @@ class HostStore(
 
     suspend fun sendTerminalInput(sessionId: String, bytes: ByteArray): Result<Unit> {
         val client = boundClient ?: return Result.failure(IllegalStateException("Host is not connected."))
+        onActivity?.invoke()
         for (chunk in terminalChunks(bytes)) {
             val res = client.request { id ->
                 ClientMessage.Input(InputRequest(id = id, session = sessionId, data = TerminalBytes(chunk)))
@@ -842,6 +893,9 @@ class HostStore(
                             val existing = current[missionId] ?: MissionFeedState(missionId = missionId)
                             current + (missionId to existing.copy(following = true))
                         }
+                        if (boundClient === client && synchronized(subscriptionLock) { missionId in desiredFollows }) {
+                            launch { loadFeedPage(missionId) }
+                        }
                     }
             }
             for (sessionId in attachmentIds) {
@@ -928,11 +982,13 @@ class HostStore(
     }
 
     private fun applyFeedAppended(appended: FeedAppended) {
+        onActivity?.invoke()
         _feeds.update { current ->
             val existing = current[appended.mission] ?: MissionFeedState(missionId = appended.mission)
             val merged = mergeChronological(older = existing.entries, newer = appended.entries)
             current + (appended.mission to existing.copy(entries = merged))
         }
+        _feedEvents.tryEmit(appended)
     }
 
     private fun applySnapshot(snapshot: Snapshot, client: HostClient?, receipt: ReceiptToken?) {
@@ -985,6 +1041,7 @@ class HostStore(
     }
 
     private fun applyOutput(output: Output, client: HostClient?, receipt: ReceiptToken?) {
+        onActivity?.invoke()
         val bytes = output.data.bytes.copyOf()
         val currentBefore = _terminals.value[output.session]
         if (currentBefore != null && output.seq <= currentBefore.lastSeq && currentBefore.lastSeq > 0L) {
@@ -1114,14 +1171,20 @@ class HostStore(
 
     private fun mergeLatestPageRefresh(
         existing: List<FeedEntry>,
+        existingBeforeCursor: String?,
         pageChronological: List<FeedEntry>,
-    ): List<FeedEntry> {
-        if (pageChronological.isEmpty()) return existing
+        pageBeforeCursor: String?,
+        preRequestIds: Set<String>,
+    ): Pair<List<FeedEntry>, String?> {
+        if (pageChronological.isEmpty()) return existing to existingBeforeCursor
         val pageIds = pageChronological.mapTo(HashSet()) { it.id }
         val firstOverlap = existing.indexOfFirst { it.id in pageIds }
         val lastOverlap = existing.indexOfLast { it.id in pageIds }
         if (firstOverlap == -1) {
-            return mergeChronological(older = existing, newer = pageChronological)
+            // Discontinuous gap larger than one page: discard stale pre-request slice so no silent
+            // middle gap is created, retain only live entries appended during the RPC, and adopt page.before.
+            val appendedDuringRequest = existing.filter { it.id !in preRequestIds }
+            return mergeChronological(older = pageChronological, newer = appendedDuringRequest) to pageBeforeCursor
         }
         val prefixOlder = existing.subList(0, firstOverlap)
         val suffixNewer = existing.subList(lastOverlap + 1, existing.size)
@@ -1129,7 +1192,8 @@ class HostStore(
         for (entry in prefixOlder) merged[entry.id] = entry
         for (entry in pageChronological) merged[entry.id] = entry
         for (entry in suffixNewer) merged[entry.id] = entry
-        return merged.values.toList()
+        val cursor = if (prefixOlder.isNotEmpty()) existingBeforeCursor else pageBeforeCursor
+        return merged.values.toList() to cursor
     }
 
     /**

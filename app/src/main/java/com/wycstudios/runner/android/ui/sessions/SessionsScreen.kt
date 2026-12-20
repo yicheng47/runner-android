@@ -196,7 +196,7 @@ fun SessionsScreen(
                     },
                     onOpenMission = { mission ->
                         val fp = activeComputer?.fingerprint ?: return@SearchResultsList
-                        router.navigate(Destination.MissionStub(fp, mission.id))
+                        router.navigate(Destination.Mission(fp, mission.id))
                     },
                     onJumpToProject = { projectId -> router.expandProject(projectId) },
                     modifier = Modifier.weight(1f),
@@ -386,7 +386,7 @@ fun SessionsScreen(
                                             },
                                             onOpenMission = { mission ->
                                                 val fp = activeComputer?.fingerprint ?: return@SessionRowBlock
-                                                router.navigate(Destination.MissionStub(fp, mission.id))
+                                                router.navigate(Destination.Mission(fp, mission.id))
                                             },
                                             onLongPress = { contextTarget = it },
                                         )
@@ -419,7 +419,7 @@ fun SessionsScreen(
                                                         },
                                                         onOpenMission = { mission ->
                                                             val fp = activeComputer?.fingerprint ?: return@SessionRowBlock
-                                                            router.navigate(Destination.MissionStub(fp, mission.id))
+                                                            router.navigate(Destination.Mission(fp, mission.id))
                                                         },
                                                         onLongPress = { contextTarget = it },
                                                     )
@@ -446,7 +446,7 @@ fun SessionsScreen(
                                             },
                                             onOpenMission = { mission ->
                                                 val fp = activeComputer?.fingerprint ?: return@SessionRowBlock
-                                                router.navigate(Destination.MissionStub(fp, mission.id))
+                                                router.navigate(Destination.Mission(fp, mission.id))
                                             },
                                             onLongPress = { contextTarget = it },
                                         )
@@ -497,7 +497,7 @@ fun SessionsScreen(
                                             },
                                             onOpenMission = { mission ->
                                                 val fp = activeComputer?.fingerprint ?: return@SessionRowBlock
-                                                router.navigate(Destination.MissionStub(fp, mission.id))
+                                                router.navigate(Destination.Mission(fp, mission.id))
                                             },
                                             onLongPress = { contextTarget = it },
                                         )
@@ -520,7 +520,7 @@ fun SessionsScreen(
                                             },
                                             onOpenMission = { mission ->
                                                 val fp = activeComputer?.fingerprint ?: return@SessionRowBlock
-                                                router.navigate(Destination.MissionStub(fp, mission.id))
+                                                router.navigate(Destination.Mission(fp, mission.id))
                                             },
                                             onLongPress = { contextTarget = it },
                                         )
@@ -710,7 +710,7 @@ fun SessionsScreen(
                 onCreated = { missionId ->
                     router.closeCreateSheet()
                     scope.launch { draftStore.refreshOverview() }
-                    router.navigate(Destination.MissionStub(draftHostFp, missionId))
+                    router.navigate(Destination.Mission(draftHostFp, missionId))
                 },
             )
             is CreateSheetDraft.NewTerminal -> NewTerminalSheet(

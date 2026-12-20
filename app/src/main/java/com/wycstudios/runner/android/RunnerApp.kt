@@ -1,11 +1,17 @@
 package com.wycstudios.runner.android
 
+import android.app.Activity
 import android.app.Application
 import android.os.Build
+import android.os.Bundle
 import com.wycstudios.runner.android.services.account.AccountService
 import com.wycstudios.runner.android.services.account.OkHttpJsonHttpClient
 import com.wycstudios.runner.android.services.connection.HostConnectionState
 import com.wycstudios.runner.android.services.connection.OkHttpWebSocketDialer
+import com.wycstudios.runner.android.services.keepalive.KeepAliveController
+import com.wycstudios.runner.android.services.keepalive.NetworkMonitor
+import com.wycstudios.runner.android.services.keepalive.NotificationChannels
+import com.wycstudios.runner.android.services.keepalive.NotificationDispatcher
 import com.wycstudios.runner.android.services.keystore.AndroidKeystoreSecretStore
 import com.wycstudios.runner.android.services.keystore.LocalComputerStore
 import com.wycstudios.runner.android.services.keystore.SecretStore
@@ -24,6 +30,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Application-scoped dependency container retained above [MainActivity] so fold/unfold transitions
@@ -38,6 +45,9 @@ class RunnerContainer(
     val accountStore: AccountStore,
     val hosts: Hosts,
     val router: AppRouter,
+    val keepAliveController: KeepAliveController,
+    val networkMonitor: NetworkMonitor,
+    val notificationDispatcher: NotificationDispatcher,
 )
 
 class RunnerApp : Application() {
@@ -46,6 +56,8 @@ class RunnerApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        NotificationChannels.ensureCreated(this)
+
         val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val dataDir = File(filesDir, "runner")
         val secretStore = AndroidKeystoreSecretStore(this)
@@ -55,6 +67,8 @@ class RunnerApp : Application() {
         val accountService = AccountService(OkHttpJsonHttpClient())
         val accountStore = AccountStore(secretStore = secretStore, service = accountService)
         val dialer = OkHttpWebSocketDialer()
+
+        var keepAliveRef: KeepAliveController? = null
         val hosts = Hosts(
             secretStore = secretStore,
             localStore = localComputerStore,
@@ -64,11 +78,36 @@ class RunnerApp : Application() {
             scope = appScope,
             canUseLan = { LocalNetworkPermission.hasGrant(this) },
             ioDispatcher = Dispatchers.IO,
+            onHostActivity = { keepAliveRef?.touchActivity() },
         )
         val router = AppRouter(
             hasPairedComputers = localComputerStore.current.computers.isNotEmpty(),
             hasSkippedOnboarding = preferencesStore.current.hasSkippedOnboarding,
         )
+        val keepAliveController = KeepAliveController(
+            context = this,
+            scope = appScope,
+            hosts = hosts,
+            preferencesStore = preferencesStore,
+        ).also { keepAliveRef = it }
+
+        val networkMonitor = NetworkMonitor(
+            context = this,
+            scope = appScope,
+            onReconnectNeeded = { forceReconnect ->
+                if (keepAliveController.allowNetworkAutoReconnect) {
+                    hosts.requestHandleNetworkTransition(forceReconnect = forceReconnect)
+                }
+            },
+        )
+        val notificationDispatcher = NotificationDispatcher(
+            context = this,
+            scope = appScope,
+            hosts = hosts,
+            preferencesStore = preferencesStore,
+            router = router,
+        )
+
         container = RunnerContainer(
             appScope = appScope,
             secretStore = secretStore,
@@ -77,14 +116,61 @@ class RunnerApp : Application() {
             accountStore = accountStore,
             hosts = hosts,
             router = router,
+            keepAliveController = keepAliveController,
+            networkMonitor = networkMonitor,
+            notificationDispatcher = notificationDispatcher,
         )
 
-        startAppObservers(appScope, localComputerStore, accountStore, hosts)
+        registerForegroundTracker(keepAliveController, notificationDispatcher)
+        keepAliveController.start()
+        notificationDispatcher.start()
+        networkMonitor.start()
+        startAppObservers(appScope, accountStore, hosts)
+    }
+
+    private fun registerForegroundTracker(
+        keepAliveController: KeepAliveController,
+        notificationDispatcher: NotificationDispatcher,
+    ) {
+        val startedActivities = AtomicInteger(0)
+        val resumedActivities = AtomicInteger(0)
+        registerActivityLifecycleCallbacks(
+            object : ActivityLifecycleCallbacks {
+                override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
+                override fun onActivityStarted(activity: Activity) {
+                    if (startedActivities.incrementAndGet() == 1) {
+                        keepAliveController.onForegroundChanged(true)
+                    }
+                }
+
+                override fun onActivityResumed(activity: Activity) {
+                    if (resumedActivities.incrementAndGet() == 1) {
+                        notificationDispatcher.setActivityResumed(true)
+                    }
+                    keepAliveController.touchActivity()
+                }
+
+                override fun onActivityPaused(activity: Activity) {
+                    if (resumedActivities.decrementAndGet().coerceAtLeast(0) == 0) {
+                        notificationDispatcher.setActivityResumed(false)
+                    }
+                }
+
+                override fun onActivityStopped(activity: Activity) {
+                    val remaining = startedActivities.decrementAndGet().coerceAtLeast(0)
+                    if (remaining == 0 && !activity.isChangingConfigurations) {
+                        keepAliveController.onForegroundChanged(false)
+                    }
+                }
+
+                override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
+                override fun onActivityDestroyed(activity: Activity) = Unit
+            },
+        )
     }
 
     private fun startAppObservers(
         appScope: CoroutineScope,
-        localComputerStore: LocalComputerStore,
         accountStore: AccountStore,
         hosts: Hosts,
     ) {

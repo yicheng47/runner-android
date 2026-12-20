@@ -14,22 +14,22 @@ import com.wycstudios.runner.android.RunnerContainer
 import com.wycstudios.runner.android.stores.AccountState
 import com.wycstudios.runner.android.ui.computers.ComputerDetailScreen
 import com.wycstudios.runner.android.ui.computers.ComputersScreen
+import com.wycstudios.runner.android.ui.missions.MissionScreen
 import com.wycstudios.runner.android.ui.navigation.Destination
 import com.wycstudios.runner.android.ui.onboarding.ConfirmPairingScreen
 import com.wycstudios.runner.android.ui.onboarding.FirstLaunchScreen
 import com.wycstudios.runner.android.ui.onboarding.HubSignInScreen
 import com.wycstudios.runner.android.ui.onboarding.PairWithPinScreen
 import com.wycstudios.runner.android.ui.onboarding.QrScannerScreen
-import com.wycstudios.runner.android.ui.sessions.MissionStubScreen
-import com.wycstudios.runner.android.ui.terminal.TerminalScreen
 import com.wycstudios.runner.android.ui.sessions.SessionsScreen
 import com.wycstudios.runner.android.ui.settings.AppearanceScreen
+import com.wycstudios.runner.android.ui.settings.BackgroundAlertsScreen
 import com.wycstudios.runner.android.ui.settings.SettingsAboutScreen
 import com.wycstudios.runner.android.ui.settings.SettingsAccountScreen
-import com.wycstudios.runner.android.ui.settings.SettingsBackgroundPreviewScreen
 import com.wycstudios.runner.android.ui.settings.SettingsHelpScreen
 import com.wycstudios.runner.android.ui.settings.SettingsIndexScreen
 import com.wycstudios.runner.android.ui.settings.TerminalSettingsScreen
+import com.wycstudios.runner.android.ui.terminal.TerminalScreen
 import com.wycstudios.runner.android.ui.theme.RunnerThemeTokens
 
 @Composable
@@ -150,22 +150,31 @@ fun RunnerShell(container: RunnerContainer) {
                 is Destination.Terminal -> key(dest.hostFingerprint, dest.sessionId) {
                     TerminalScreen(
                         host = container.hosts.hostStoreFor(dest.hostFingerprint),
-                        onReconnect = { container.hosts.requestOpenHost(dest.hostFingerprint) },
+                        onReconnect = {
+                            container.keepAliveController.onUserInitiatedConnect()
+                            container.hosts.requestOpenHost(dest.hostFingerprint)
+                        },
                         destination = dest,
                         router = router,
                         prefs = prefs,
                     )
                 }
 
-                is Destination.MissionStub -> {
+                is Destination.Mission -> key(dest.hostFingerprint, dest.missionId) {
                     val hostName = computers.firstOrNull { it.fingerprint == dest.hostFingerprint }?.name ?: "Computer"
-                    MissionStubScreen(
+                    MissionScreen(
                         hostName = hostName,
                         hostStore = container.hosts.hostStoreFor(dest.hostFingerprint),
-                        missionId = dest.missionId,
-                        onBack = { router.popBack() },
-                        onOpenAgentSession = { sessionId ->
-                            router.navigate(Destination.Terminal(dest.hostFingerprint, sessionId, null))
+                        appScope = container.appScope,
+                        destination = dest,
+                        router = router,
+                        prefs = prefs,
+                        onReconnect = {
+                            container.keepAliveController.onUserInitiatedConnect()
+                            container.hosts.requestOpenHost(dest.hostFingerprint)
+                        },
+                        onActiveAgentChanged = { sessionId ->
+                            container.notificationDispatcher.setActiveMissionAgentSessionId(sessionId)
                         },
                     )
                 }
@@ -242,8 +251,11 @@ fun RunnerShell(container: RunnerContainer) {
                     onBack = { router.popBack() },
                 )
 
-                Destination.SettingsBackgroundPreview -> SettingsBackgroundPreviewScreen(
+                Destination.SettingsBackground -> BackgroundAlertsScreen(
                     preferencesStore = container.preferencesStore,
+                    hosts = container.hosts,
+                    keepAliveController = container.keepAliveController,
+                    notificationDispatcher = container.notificationDispatcher,
                     onBack = { router.popBack() },
                 )
 

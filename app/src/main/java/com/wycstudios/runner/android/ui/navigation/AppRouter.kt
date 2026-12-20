@@ -2,6 +2,7 @@ package com.wycstudios.runner.android.ui.navigation
 
 import com.wycstudios.runner.android.models.PairingLink
 import com.wycstudios.runner.android.models.SecretRedactor
+import com.wycstudios.runner.android.services.keepalive.NotificationDeepLink
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -84,10 +85,15 @@ sealed interface Destination {
             hostFingerprint == other.hostFingerprint && sessionId == other.sessionId
     }
 
-    data class MissionStub(
+    data class Mission(
         val hostFingerprint: String,
         val missionId: String,
-    ) : Destination
+        val initialAgentSessionId: String? = null,
+        val requestId: Long = 0L,
+    ) : Destination {
+        fun isSameMission(other: Destination): Boolean =
+            other is Mission && hostFingerprint == other.hostFingerprint && missionId == other.missionId
+    }
 
     data object SettingsIndex : Destination
     data object SettingsAccount : Destination
@@ -95,7 +101,7 @@ sealed interface Destination {
     data class ComputerDetail(val fingerprint: String) : Destination
     data object SettingsAppearance : Destination
     data object SettingsTerminal : Destination
-    data object SettingsBackgroundPreview : Destination
+    data object SettingsBackground : Destination
     data object SettingsAbout : Destination
     data object SettingsHelp : Destination
 }
@@ -135,6 +141,7 @@ class AppRouter(
 
     private val consumedIntentKeys = LinkedHashSet<String>()
     private val nextPairingRequestId = AtomicLong(1L)
+    private val nextDeepLinkRequestId = AtomicLong(1L)
 
     val current: Destination
         get() = _state.value.current
@@ -250,6 +257,68 @@ class AppRouter(
             },
         )
         return parsed
+    }
+
+    fun handleNotificationDeepLink(
+        target: NotificationDeepLink,
+        intentKey: String? = null,
+    ): Boolean {
+        if (intentKey != null) {
+            synchronized(consumedIntentKeys) {
+                if (!consumedIntentKeys.add(intentKey)) {
+                    return false
+                }
+            }
+        }
+        when (target) {
+            NotificationDeepLink.Sessions -> {
+                _state.update { cur ->
+                    if (cur.current == Destination.FirstLaunch) {
+                        cur.copy(backStack = listOf(Destination.Sessions), deepLinkError = null)
+                    } else {
+                        cur
+                    }
+                }
+            }
+            is NotificationDeepLink.Terminal -> {
+                val dest = Destination.Terminal(
+                    hostFingerprint = target.hostFingerprint,
+                    sessionId = target.sessionId,
+                    tabId = target.tabId,
+                )
+                _state.update { cur ->
+                    val top = cur.backStack.lastOrNull()
+                    if (top is Destination.Terminal && dest.isSameSession(top)) {
+                        cur.copy(deepLinkError = null)
+                    } else {
+                        cur.copy(
+                            backStack = listOf(Destination.Sessions, dest),
+                            searchActive = false,
+                            searchQuery = "",
+                            deepLinkError = null,
+                        )
+                    }
+                }
+            }
+            is NotificationDeepLink.Mission -> {
+                val reqId = nextDeepLinkRequestId.getAndIncrement()
+                val dest = Destination.Mission(
+                    hostFingerprint = target.hostFingerprint,
+                    missionId = target.missionId,
+                    initialAgentSessionId = target.agentSessionId,
+                    requestId = reqId,
+                )
+                _state.update { cur ->
+                    cur.copy(
+                        backStack = listOf(Destination.Sessions, dest),
+                        searchActive = false,
+                        searchQuery = "",
+                        deepLinkError = null,
+                    )
+                }
+            }
+        }
+        return true
     }
 
     fun clearDeepLinkError() {
