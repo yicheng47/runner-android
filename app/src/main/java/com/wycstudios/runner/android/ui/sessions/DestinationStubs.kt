@@ -38,19 +38,121 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.wycstudios.runner.android.models.companion.Checkout
+import com.wycstudios.runner.android.models.companion.Mission
 import com.wycstudios.runner.android.models.companion.MissionState
+import com.wycstudios.runner.android.models.companion.Session
 import com.wycstudios.runner.android.models.companion.SessionKind
 import com.wycstudios.runner.android.models.companion.Status
+import com.wycstudios.runner.android.models.companion.Tab
 import com.wycstudios.runner.android.stores.HostStore
 import com.wycstudios.runner.android.ui.components.RoleAvatar
 import com.wycstudios.runner.android.ui.components.RunnerCard
 import com.wycstudios.runner.android.ui.components.RunnerDivider
 import com.wycstudios.runner.android.ui.components.RunnerIcons
+import com.wycstudios.runner.android.ui.components.RunnerSecondaryButton
 import com.wycstudios.runner.android.ui.components.RunnerSectionLabel
 import com.wycstudios.runner.android.ui.components.RuntimeMark
 import com.wycstudios.runner.android.ui.components.StatusGlyph
 import com.wycstudios.runner.android.ui.theme.RunnerThemeTokens
 import kotlinx.coroutines.launch
+
+internal data class SessionStubPresentation(
+    val title: String,
+    val kindLabel: String?,
+    val status: Status,
+    val statusLabel: String,
+    val unread: Boolean,
+    val isEnded: Boolean,
+    val isStopped: Boolean,
+    val canToggleRunning: Boolean,
+    val roleHandle: String?,
+    val runtime: String?,
+    val model: String?,
+    val kind: SessionKind?,
+    val branch: String?,
+    val cwd: String?,
+) {
+    companion object {
+        fun project(
+            overviewLoaded: Boolean,
+            sessionId: String,
+            session: Session?,
+            tab: Tab?,
+            lastKnownSession: Session? = null,
+            lastKnownTabName: String? = null,
+        ): SessionStubPresentation {
+            val isEnded = overviewLoaded && session == null
+            val effective = session ?: lastKnownSession
+            val title = tab?.name?.ifBlank { null }
+                ?: session?.title?.ifBlank { null }
+                ?: lastKnownTabName?.ifBlank { null }
+                ?: lastKnownSession?.title?.ifBlank { null }
+                ?: if (isEnded) "Ended session" else sessionId
+            val status = when {
+                isEnded -> Status.Stopped
+                session != null -> session.status.status
+                else -> Status.Idle
+            }
+            val statusLabel = when {
+                isEnded -> "ended"
+                !overviewLoaded -> "loading"
+                else -> status.wireValue
+            }
+            return SessionStubPresentation(
+                title = title,
+                kindLabel = effective?.kind?.wireValue,
+                status = status,
+                statusLabel = statusLabel,
+                unread = if (isEnded) false else (session?.status?.unread ?: false),
+                isEnded = isEnded,
+                isStopped = status.effective() == Status.Stopped,
+                canToggleRunning = session != null,
+                roleHandle = effective?.roleHandle?.ifBlank { null },
+                runtime = effective?.runtime?.ifBlank { null },
+                model = effective?.model?.ifBlank { null },
+                kind = effective?.kind,
+                branch = (effective?.checkout as? Checkout.Git)?.branch?.ifBlank { null },
+                cwd = effective?.cwd?.ifBlank { null },
+            )
+        }
+    }
+}
+
+internal data class MissionStubPresentation(
+    val title: String,
+    val isEnded: Boolean,
+    val isRunning: Boolean,
+    val canToggleRunning: Boolean,
+) {
+    companion object {
+        fun project(
+            overviewLoaded: Boolean,
+            missionId: String,
+            mission: Mission?,
+            lastKnownMission: Mission? = null,
+        ): MissionStubPresentation {
+            val isEnded = overviewLoaded && mission == null
+            val title = mission?.title?.ifBlank { null }
+                ?: lastKnownMission?.title?.ifBlank { null }
+                ?: if (isEnded) "Ended mission" else missionId
+            return MissionStubPresentation(
+                title = title,
+                isEnded = isEnded,
+                isRunning = mission?.state?.effective() == MissionState.Running,
+                canToggleRunning = mission != null,
+            )
+        }
+    }
+}
+
+private class SessionStubMetadataCache {
+    var session: Session? = null
+    var tabName: String? = null
+}
+
+private class MissionStubMetadataCache {
+    var mission: Mission? = null
+}
 
 @Composable
 fun SessionStubScreen(
@@ -67,12 +169,23 @@ fun SessionStubScreen(
     val session = overview?.sessions?.get(sessionId)
     val tab = tabId?.let { id -> overview?.tabs?.firstOrNull { it.id == id } }
     val terminalState = terminals[sessionId]
-    var actionError by remember { mutableStateOf<String?>(null) }
+    var actionError by remember(sessionId) { mutableStateOf<String?>(null) }
+    var actionPending by remember(sessionId) { mutableStateOf(false) }
 
-    val title = tab?.name?.ifBlank { null } ?: session?.title ?: sessionId
-    val status = session?.status?.status ?: Status.Idle
-    val unread = session?.status?.unread ?: false
-    val stopped = status.effective() == Status.Stopped
+    val cache = remember(sessionId, tabId) { SessionStubMetadataCache() }
+    if (session != null) {
+        cache.session = session
+    }
+    tab?.name?.ifBlank { null }?.let { cache.tabName = it }
+
+    val presentation = SessionStubPresentation.project(
+        overviewLoaded = overview != null,
+        sessionId = sessionId,
+        session = session,
+        tab = tab,
+        lastKnownSession = cache.session,
+        lastKnownTabName = cache.tabName,
+    )
 
     Column(modifier = Modifier.fillMaxSize()) {
         // Compact 50 dp single-row header aligned with mobile terminal design.
@@ -94,44 +207,56 @@ fun SessionStubScreen(
                 Icon(RunnerIcons.ArrowLeft, "Back", tint = colors.fg, modifier = Modifier.size(20.dp))
             }
             when {
-                !session?.roleHandle.isNullOrBlank() -> RoleAvatar(seed = session!!.roleHandle!!, size = 22.dp)
-                session?.kind?.effective() == SessionKind.Shell -> Icon(
+                !presentation.roleHandle.isNullOrBlank() -> RoleAvatar(seed = presentation.roleHandle, size = 22.dp)
+                presentation.kind?.effective() == SessionKind.Shell -> Icon(
                     RunnerIcons.Terminal,
                     null,
-                    tint = colors.accent,
+                    tint = if (presentation.isEnded) colors.fg3 else colors.accent,
                     modifier = Modifier.size(18.dp),
                 )
-                else -> RuntimeMark(runtime = session?.runtime, size = 18.dp)
+                else -> RuntimeMark(runtime = presentation.runtime, size = 18.dp)
             }
             Text(
-                text = title,
+                text = presentation.title,
                 style = MaterialTheme.typography.titleMedium,
                 color = colors.fg,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            StatusGlyph(status = status, unread = unread, size = 18.dp)
-            Box(
-                modifier = Modifier
-                    .size(34.dp)
-                    .clip(CircleShape)
-                    .background(colors.raised)
-                    .clickable {
-                        scope.launch {
-                            val res = if (stopped) hostStore.resumeSession(sessionId) else hostStore.stopSession(sessionId)
-                            res.onFailure { actionError = it.message }
-                            res.onSuccess { hostStore.refreshOverview() }
-                        }
-                    },
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = if (stopped) RunnerIcons.Play else RunnerIcons.StopSquare,
-                    contentDescription = if (stopped) "Resume session" else "Stop session",
-                    tint = if (stopped) colors.accent else colors.fg2,
-                    modifier = Modifier.size(15.dp),
-                )
+            StatusGlyph(status = presentation.status, unread = presentation.unread, size = 18.dp)
+            if (presentation.canToggleRunning) {
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(colors.raised)
+                        .clickable(enabled = !actionPending) {
+                            actionPending = true
+                            actionError = null
+                            scope.launch {
+                                try {
+                                    val res = if (presentation.isStopped) {
+                                        hostStore.resumeSession(sessionId)
+                                    } else {
+                                        hostStore.stopSession(sessionId)
+                                    }
+                                    res.onFailure { actionError = it.message }
+                                    res.onSuccess { hostStore.refreshOverview() }
+                                } finally {
+                                    actionPending = false
+                                }
+                            }
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = if (presentation.isStopped) RunnerIcons.Play else RunnerIcons.StopSquare,
+                        contentDescription = if (presentation.isStopped) "Resume session" else "Stop session",
+                        tint = if (presentation.isStopped) colors.accent else colors.fg2,
+                        modifier = Modifier.size(15.dp),
+                    )
+                }
             }
         }
         HorizontalDivider(thickness = 1.dp, color = colors.line)
@@ -143,69 +268,98 @@ fun SessionStubScreen(
                 .padding(horizontal = 20.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            RunnerSectionLabel(text = "Live session metadata")
+            if (presentation.isEnded) {
+                RunnerCard {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text(
+                            text = "Session ended",
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = colors.fg,
+                        )
+                        Text(
+                            text = "This session is no longer running on $hostName.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.fg2,
+                        )
+                        RunnerSecondaryButton(
+                            text = "Back to Sessions",
+                            onClick = onBack,
+                        )
+                    }
+                }
+            }
+
+            RunnerSectionLabel(text = if (presentation.isEnded) "Session metadata" else "Live session metadata")
             RunnerCard {
                 MetadataRow("Computer", hostName)
                 RunnerDivider()
                 MetadataRow("Session ID", sessionId, mono = true)
+                if (presentation.kindLabel != null) {
+                    RunnerDivider()
+                    MetadataRow("Kind", presentation.kindLabel)
+                }
+                if (!presentation.runtime.isNullOrBlank()) {
+                    RunnerDivider()
+                    MetadataRow("Runtime", presentation.runtime)
+                }
+                if (!presentation.model.isNullOrBlank()) {
+                    RunnerDivider()
+                    MetadataRow("Model", presentation.model)
+                }
                 RunnerDivider()
-                MetadataRow("Kind", session?.kind?.wireValue ?: "unknown")
-                if (!session?.runtime.isNullOrBlank()) {
+                MetadataRow("Status", presentation.statusLabel)
+                if (!presentation.branch.isNullOrBlank()) {
                     RunnerDivider()
-                    MetadataRow("Runtime", session!!.runtime!!)
+                    MetadataRow("Branch", presentation.branch, mono = true)
                 }
-                if (!session?.model.isNullOrBlank()) {
+                if (!presentation.cwd.isNullOrBlank()) {
                     RunnerDivider()
-                    MetadataRow("Model", session!!.model!!)
-                }
-                RunnerDivider()
-                MetadataRow("Status", status.wireValue)
-                val branch = (session?.checkout as? Checkout.Git)?.branch
-                if (!branch.isNullOrBlank()) {
-                    RunnerDivider()
-                    MetadataRow("Branch", branch, mono = true)
-                }
-                if (!session?.cwd.isNullOrBlank()) {
-                    RunnerDivider()
-                    MetadataRow("Folder", session!!.cwd!!, mono = true)
+                    MetadataRow("Folder", presentation.cwd, mono = true)
                 }
             }
 
-            RunnerSectionLabel(text = "Draft continuity (retained in HostStore)")
-            RunnerCard {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    OutlinedTextField(
-                        value = terminalState?.draftText.orEmpty(),
-                        onValueChange = { hostStore.updateDraft(sessionId, it) },
-                        placeholder = {
-                            Text(
-                                text = "Unsent draft stays intact across rotation & host switches…",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = colors.fg3,
-                            )
-                        },
-                        textStyle = MaterialTheme.typography.bodySmall.copy(color = colors.fg),
-                        minLines = 2,
-                        maxLines = 4,
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = colors.accent,
-                            unfocusedBorderColor = colors.lineStrong,
-                            focusedContainerColor = colors.raised,
-                            unfocusedContainerColor = colors.raised,
-                        ),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Text(
-                        text = "Live Ghostty VT terminal rendering and key-bar input land in M3.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.fg3,
-                    )
+            if (!presentation.isEnded) {
+                RunnerSectionLabel(text = "Draft continuity (retained in HostStore)")
+                RunnerCard {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedTextField(
+                            value = terminalState?.draftText.orEmpty(),
+                            onValueChange = { hostStore.updateDraft(sessionId, it) },
+                            placeholder = {
+                                Text(
+                                    text = "Unsent draft stays intact across rotation & host switches…",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.fg3,
+                                )
+                            },
+                            textStyle = MaterialTheme.typography.bodySmall.copy(color = colors.fg),
+                            minLines = 2,
+                            maxLines = 4,
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = colors.accent,
+                                unfocusedBorderColor = colors.lineStrong,
+                                focusedContainerColor = colors.raised,
+                                unfocusedContainerColor = colors.raised,
+                            ),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Text(
+                            text = "Live Ghostty VT terminal rendering and key-bar input land in M3.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.fg3,
+                        )
+                    }
                 }
             }
 
@@ -228,9 +382,19 @@ fun MissionStubScreen(
     val scope = rememberCoroutineScope()
     val overview by hostStore.overview.collectAsState()
     val mission = overview?.missions?.firstOrNull { it.id == missionId }
-    var actionError by remember { mutableStateOf<String?>(null) }
+    var actionError by remember(missionId) { mutableStateOf<String?>(null) }
+    var actionPending by remember(missionId) { mutableStateOf(false) }
 
-    val running = mission?.state?.effective() == MissionState.Running
+    val cache = remember(missionId) { MissionStubMetadataCache() }
+    if (mission != null) {
+        cache.mission = mission
+    }
+    val presentation = MissionStubPresentation.project(
+        overviewLoaded = overview != null,
+        missionId = missionId,
+        mission = mission,
+        lastKnownMission = cache.mission,
+    )
 
     Column(modifier = Modifier.fillMaxSize()) {
         Row(
@@ -250,34 +414,49 @@ fun MissionStubScreen(
             ) {
                 Icon(RunnerIcons.ArrowLeft, "Back", tint = colors.fg, modifier = Modifier.size(20.dp))
             }
-            Icon(RunnerIcons.Flag, null, tint = colors.accent, modifier = Modifier.size(18.dp))
+            Icon(
+                RunnerIcons.Flag,
+                null,
+                tint = if (presentation.isEnded) colors.fg3 else colors.accent,
+                modifier = Modifier.size(18.dp),
+            )
             Text(
-                text = mission?.title ?: missionId,
+                text = presentation.title,
                 style = MaterialTheme.typography.titleMedium,
                 color = colors.fg,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            if (mission != null) {
+            if (presentation.canToggleRunning) {
                 Box(
                     modifier = Modifier
                         .size(34.dp)
                         .clip(CircleShape)
                         .background(colors.raised)
-                        .clickable {
+                        .clickable(enabled = !actionPending) {
+                            actionPending = true
+                            actionError = null
                             scope.launch {
-                                val res = if (running) hostStore.stopMission(missionId) else hostStore.resumeMission(missionId).map { }
-                                res.onFailure { actionError = it.message }
-                                res.onSuccess { hostStore.refreshOverview() }
+                                try {
+                                    val res = if (presentation.isRunning) {
+                                        hostStore.stopMission(missionId)
+                                    } else {
+                                        hostStore.resumeMission(missionId).map { }
+                                    }
+                                    res.onFailure { actionError = it.message }
+                                    res.onSuccess { hostStore.refreshOverview() }
+                                } finally {
+                                    actionPending = false
+                                }
                             }
                         },
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
-                        imageVector = if (running) RunnerIcons.StopSquare else RunnerIcons.Play,
-                        contentDescription = if (running) "Stop mission" else "Resume mission",
-                        tint = if (running) colors.fg2 else colors.accent,
+                        imageVector = if (presentation.isRunning) RunnerIcons.StopSquare else RunnerIcons.Play,
+                        contentDescription = if (presentation.isRunning) "Stop mission" else "Resume mission",
+                        tint = if (presentation.isRunning) colors.fg2 else colors.accent,
                         modifier = Modifier.size(15.dp),
                     )
                 }
@@ -292,12 +471,41 @@ fun MissionStubScreen(
                 .padding(horizontal = 20.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
+            if (presentation.isEnded) {
+                RunnerCard {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text(
+                            text = "Mission ended",
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = colors.fg,
+                        )
+                        Text(
+                            text = "This mission is no longer present on $hostName.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.fg2,
+                        )
+                        RunnerSecondaryButton(
+                            text = "Back to Sessions",
+                            onClick = onBack,
+                        )
+                    }
+                }
+            }
+
             RunnerSectionLabel(text = "Mission overview")
             RunnerCard {
                 MetadataRow("Computer", hostName)
                 RunnerDivider()
                 MetadataRow("Mission ID", missionId, mono = true)
-                if (mission != null) {
+                if (presentation.isEnded) {
+                    RunnerDivider()
+                    MetadataRow("State", "ended")
+                } else if (mission != null) {
                     RunnerDivider()
                     MetadataRow("Crew", mission.crew)
                     RunnerDivider()
