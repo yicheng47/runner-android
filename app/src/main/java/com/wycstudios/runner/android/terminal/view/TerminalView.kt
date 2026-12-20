@@ -175,7 +175,9 @@ internal class TerminalView(context: Context, private val controller: TerminalCo
     override fun onDraw(canvas: Canvas) {
         updateRows()
         if (rows.isEmpty()) return
-        canvas.drawColor(header[1])
+        // AndroidView can share its Canvas clip with the Compose header.
+        paint.color = header[1]
+        canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), paint)
         scale = min(1f, min((width - margin * 2) / (cols * cellWidth), height / (rows.size * cellHeight)))
         if (scale <= 0f) return
         canvas.withTranslation(x = margin) {

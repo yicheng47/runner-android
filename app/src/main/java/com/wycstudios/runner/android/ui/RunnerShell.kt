@@ -150,6 +150,7 @@ fun RunnerShell(container: RunnerContainer) {
                 is Destination.Terminal -> key(dest.hostFingerprint, dest.sessionId) {
                     TerminalScreen(
                         host = container.hosts.hostStoreFor(dest.hostFingerprint),
+                        onReconnect = { container.hosts.requestOpenHost(dest.hostFingerprint) },
                         destination = dest,
                         router = router,
                         prefs = prefs,

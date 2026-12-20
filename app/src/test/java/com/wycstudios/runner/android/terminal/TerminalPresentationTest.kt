@@ -1,6 +1,8 @@
 package com.wycstudios.runner.android.terminal
 
+import com.wycstudios.runner.android.models.RouteKind
 import com.wycstudios.runner.android.models.companion.*
+import com.wycstudios.runner.android.services.connection.HostConnectionState
 import com.wycstudios.runner.android.ui.navigation.AppRouter
 import com.wycstudios.runner.android.ui.navigation.Destination
 import com.wycstudios.runner.android.ui.terminal.*
@@ -8,6 +10,17 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class TerminalPresentationTest {
+    @Test
+    fun reconnectOnlyAfterTransportLoss() {
+        val healthy = HostConnectionState.Connected(RouteKind.Lan, Welcome(1, "Host", "1", "macos"))
+        assertFalse(healthy.canReconnectTerminal())
+        assertFalse(HostConnectionState.Connecting.canReconnectTerminal())
+        assertFalse(HostConnectionState.Paused(ClosingReason.Paused).canReconnectTerminal())
+        assertFalse(HostConnectionState.Revoked().canReconnectTerminal())
+        assertTrue(HostConnectionState.Disconnected.canReconnectTerminal())
+        assertTrue(HostConnectionState.Error("Connection aborted").canReconnectTerminal())
+    }
+
     @Test
     fun resolvingTabAfterLaunchKeepsTheSameTerminalDuringRecreation() {
         val opened = Destination.Terminal("host", "shell")

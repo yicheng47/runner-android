@@ -40,36 +40,45 @@ internal fun DraftPanel(
     val colors = RunnerThemeTokens.colors
     val focus = remember { FocusRequester() }
     val ime = LocalSoftwareKeyboardController.current
-    LaunchedEffect(showKeyboard) {
-        if (showKeyboard) {
-            focus.requestFocus()
-            ime?.show()
+    BoxWithConstraints(Modifier.fillMaxWidth().background(colors.panel)) {
+        LaunchedEffect(showKeyboard) {
+            if (showKeyboard) {
+                focus.requestFocus()
+                ime?.show()
+            }
         }
-    }
-    Column(Modifier.fillMaxWidth().background(colors.panel).padding(horizontal = 12.dp, vertical = 6.dp)) {
-        BasicTextField(
-            value = text, onValueChange = onChange, minLines = 2, maxLines = 4,
-            textStyle = TextStyle(color = colors.fg, fontSize = 15.sp, lineHeight = 20.sp),
-            cursorBrush = SolidColor(colors.accent),
-            modifier = Modifier.fillMaxWidth().focusRequester(focus)
-                .background(colors.raised, RoundedCornerShape(14.dp)).padding(12.dp),
-            decorationBox = { inner ->
-                Box {
-                    if (text.isEmpty()) Text("Draft", fontSize = 15.sp, color = colors.fg3)
-                    inner()
-                }
-            },
-        )
-        Row(Modifier.fillMaxWidth().height(48.dp), verticalAlignment = Alignment.CenterVertically) {
+        val compact = maxHeight < 164.dp
+        val actions: @Composable RowScope.() -> Unit = {
             Text("Cancel", color = colors.fg2, fontSize = 14.sp, modifier = Modifier.clickable(onClick = onCancel)
-                .padding(vertical = 10.dp))
-            Text("Pastes as one block, then Return", color = colors.fg3, fontSize = 11.sp,
+                .padding(horizontal = if (compact) 12.dp else 0.dp, vertical = 10.dp))
+            if (!compact) Text("Pastes as one block, then Return", color = colors.fg3, fontSize = 11.sp,
                 lineHeight = 13.sp, modifier = Modifier.weight(1f).padding(horizontal = 9.dp))
             Button(onClick = onSend, enabled = enabled && text.isNotEmpty(),
                 contentPadding = PaddingValues(horizontal = 18.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.accentInk)) {
                 Text("Send")
             }
+        }
+        Column(Modifier.padding(horizontal = 12.dp, vertical = if (compact) 2.dp else 6.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                BasicTextField(
+                    value = text, onValueChange = onChange, minLines = 2, maxLines = if (compact) 2 else 4,
+                    textStyle = TextStyle(color = colors.fg, fontSize = 15.sp, lineHeight = 20.sp),
+                    cursorBrush = SolidColor(colors.accent),
+                    modifier = Modifier.weight(1f).focusRequester(focus)
+                        .background(colors.raised, RoundedCornerShape(14.dp))
+                        .padding(horizontal = 12.dp, vertical = if (compact) 3.dp else 12.dp),
+                    decorationBox = { inner ->
+                        Box {
+                            if (text.isEmpty()) Text("Draft", fontSize = 15.sp, color = colors.fg3)
+                            inner()
+                        }
+                    },
+                )
+                if (compact) actions()
+            }
+            if (!compact) Row(Modifier.fillMaxWidth().height(48.dp),
+                verticalAlignment = Alignment.CenterVertically, content = actions)
         }
     }
 }

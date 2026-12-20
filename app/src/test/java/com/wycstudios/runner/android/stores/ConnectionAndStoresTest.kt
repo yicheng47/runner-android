@@ -509,8 +509,9 @@ class ConnectionAndStoresTest {
         val store = HostStore(host.fingerprint, scope, viewportDebounceMs = 50)
         try {
             store.bindClient(client)
-            client.connect(listOf(RouteTarget.Direct(RouteKind.Lan, DirectEndpoint("192.168.1.42", 41920))),
-                pairKeysFor(host)).getOrThrow()
+            val routes = listOf(RouteTarget.Direct(RouteKind.Lan, DirectEndpoint("192.168.1.42", 41920)))
+            val keys = pairKeysFor(host)
+            client.connect(routes, keys).getOrThrow()
             waitUntil { store.connectionState.value is HostConnectionState.Connected }
             val terminal = store.openTerminal("s1")
             val original = Grid(40, 30, 10, 20)
@@ -547,7 +548,15 @@ class ConnectionAndStoresTest {
             assertEquals(24, host.receivedClientMessages.filterIsInstance<ClientMessage.Viewport>().single().request.rows)
             assertEquals(1, host.receivedClientMessages.filterIsInstance<ClientMessage.Attach>().size)
             assertTrue(host.receivedClientMessages.none { it is ClientMessage.Input })
-            server.sendMessage(HostMessage.ResizedPush(Resized("s1", 4, 40, 24, 10, 20, Controller.You)))
+            client.disconnect()
+            waitUntil { store.terminals.value["s1"]?.attached == false }
+            client.connect(routes, keys).getOrThrow()
+            waitUntil { store.terminals.value["s1"]?.attached == true }
+            assertTrue(terminal === store.openTerminal("s1"))
+            assertEquals("你好\nsecond", store.terminals.value["s1"]?.draftText)
+            assertEquals(2, host.receivedClientMessages.filterIsInstance<ClientMessage.Attach>().size)
+            host.activeServerSessions.last().sendMessage(
+                HostMessage.ResizedPush(Resized("s1", 4, 40, 24, 10, 20, Controller.You)))
             waitUntil { terminal.interactive }
             val draft = store.terminals.value.getValue("s1").draftText
             terminal.send(terminal.engine.paste(draft) + terminal.engine.key(TerminalKey.Enter), draft)

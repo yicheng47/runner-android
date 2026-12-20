@@ -5,7 +5,7 @@
 #define JNI(name) Java_com_wycstudios_runner_android_terminal_Ghostty_##name
 #define VT ((Engine *)(intptr_t)handle)
 
-extern void runner_preceding_char(GhosttyTerminal terminal, int32_t codepoint);
+extern void runner_restore_snapshot(GhosttyTerminal terminal, int32_t codepoint);
 
 typedef struct {
     GhosttyTerminal term;
@@ -72,7 +72,7 @@ JNIEXPORT void JNICALL JNI(write)(JNIEnv *env, jobject self, jlong handle,
     int split = suffix < 0 ? len : (suffix > len ? 0 : len - suffix);
     ghostty_terminal_vt_write(VT->term, (uint8_t *)data, split);
     if (suffix >= 0) {
-        runner_preceding_char(VT->term, preceding);
+        runner_restore_snapshot(VT->term, preceding);
         ghostty_terminal_vt_write(VT->term, (uint8_t *)data + split, len - split);
     }
     (*env)->ReleaseByteArrayElements(env, bytes, data, JNI_ABORT);

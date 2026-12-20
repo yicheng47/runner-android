@@ -88,6 +88,23 @@ class TerminalEngineTest {
     }
 
     @Test
+    fun snapshotPaletteDoesNotReplaceLocalAnsiColorsOrBreakLiveOsc() = TerminalEngine().use { vt ->
+        val theme = RunnerThemes.RunnerLight
+        vt.theme(theme, TerminalCursorStyle.Block, false)
+        val host = "\u001b]4;7;rgb:dc/dc/e0\u001b\\\u001b]4;0;rgb:1c/1d/23\u001b\\"
+        val snapshot = host + "\u001b[37mW\u001b[40mB\u001b[0;37"
+        vt.snapshot(Snapshot("s", 1, 32, 4, data = TerminalBytes(snapshot.encodeToByteArray()),
+            more = false, unfinishedLen = 6))
+        vt.write("mL")
+        val row = TerminalRow(vt.frame(true)!![1]!!, 32)
+        assertEquals("WBL", row.glyphs.take(3).joinToString(""))
+        for (x in 0..2) assertEquals(theme.terminal.foreground.toInt(), row.foreground(x))
+        assertEquals(theme.terminal.selection.toInt(), row.background(1))
+        vt.write("\u001b]4;7;rgb:01/02/03\u0007X")
+        assertEquals(0xff010203.toInt(), TerminalRow(vt.frame()!![1]!!, 32).foreground(3))
+    }
+
+    @Test
     fun malformedGridAndLateFramesLeaveEngineUsableUntilClosed() {
         val vt = TerminalEngine()
         val snapshot = Snapshot("s", 1, 0, 0, data = TerminalBytes(), more = false, precedingChar = "")

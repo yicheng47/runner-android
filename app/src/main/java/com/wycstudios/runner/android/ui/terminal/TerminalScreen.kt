@@ -24,6 +24,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.getSystemService
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import com.wycstudios.runner.android.models.companion.*
 import com.wycstudios.runner.android.services.connection.HostConnectionState
 import com.wycstudios.runner.android.stores.AppPreferences
@@ -38,12 +39,14 @@ import com.wycstudios.runner.android.ui.navigation.AppRouter
 import com.wycstudios.runner.android.ui.navigation.Destination
 import com.wycstudios.runner.android.ui.theme.RunnerThemeTokens
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 @Composable
 internal fun TerminalScreen(
     host: HostStore,
+    onReconnect: () -> Unit,
     destination: Destination.Terminal,
     router: AppRouter,
     prefs: AppPreferences,
@@ -72,6 +75,16 @@ internal fun TerminalScreen(
         }
     }.collectAsState(initial = null)
     val connection by host.connectionState.collectAsState()
+    LifecycleResumeEffect(host) {
+        // A background socket abort can arrive just after resume. Retry once per foreground visit.
+        val retry = scope.launch {
+            val lost = host.connectionState.first { it !is HostConnectionState.Connected }
+            if (lost.canReconnectTerminal() && (lost as? HostConnectionState.Error)?.retryAfterSeconds == null) {
+                onReconnect()
+            }
+        }
+        onPauseOrDispose { retry.cancel() }
+    }
     val failure by controller.error.collectAsState()
     val session = overview?.sessions?.get(id)
     val tab = overview?.tabs?.firstOrNull { it.id == destination.tabId && id in it.panes.sessionIds() }
@@ -235,10 +248,16 @@ internal fun TerminalScreen(
                     is Controller.Browser -> "${owner.name} has control"
                     else -> "Read only"
                 }
-                Text(failure ?: if (online) label else "Disconnected", Modifier.weight(1f).padding(vertical = 8.dp),
+                val message = when {
+                    connection is HostConnectionState.Connecting -> "Connecting…"
+                    !online -> "Disconnected"
+                    else -> failure ?: label
+                }
+                Text(message, Modifier.weight(1f).padding(vertical = 8.dp),
                     color = colors.warn, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                if (connection.canReconnectTerminal()) TextButton(onClick = onReconnect) { Text("Reconnect") }
                 if (readOnly) TextButton(onClick = { action { controller.takeControl() } }) { Text("Take control") }
-                if (failure != null) TextButton(onClick = {
+                if (online && failure != null) TextButton(onClick = {
                     controller.error.value = null
                     if (overlay == null) controller.attach()
                 }) { Text(if (state?.attached == true) "Dismiss" else "Retry") }

@@ -9,6 +9,7 @@ import com.wycstudios.runner.android.models.companion.SessionKind
 import com.wycstudios.runner.android.models.companion.SplitDirection
 import com.wycstudios.runner.android.models.companion.Status
 import com.wycstudios.runner.android.models.companion.Tab
+import com.wycstudios.runner.android.services.connection.HostConnectionState
 
 internal data class TerminalPresentation(
     val title: String,
@@ -84,6 +85,9 @@ internal data class TerminalPresentation(
 }
 
 internal enum class TerminalOverlay { Stopped, Ended }
+
+internal fun HostConnectionState.canReconnectTerminal() =
+    this is HostConnectionState.Disconnected || this is HostConnectionState.Error
 
 internal fun TerminalPresentation.overlay(reason: ClosedReason?): TerminalOverlay? = when {
     isEnded || reason == ClosedReason.Archived -> TerminalOverlay.Ended
