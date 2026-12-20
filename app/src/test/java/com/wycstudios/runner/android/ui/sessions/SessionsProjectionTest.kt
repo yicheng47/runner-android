@@ -1,5 +1,6 @@
 package com.wycstudios.runner.android.ui.sessions
 
+import com.wycstudios.runner.android.ui.terminal.TerminalPresentation
 import com.wycstudios.runner.android.models.companion.Ask
 import com.wycstudios.runner.android.models.companion.Catalog
 import com.wycstudios.runner.android.models.companion.CatalogCrew
@@ -371,7 +372,7 @@ class SessionsProjectionTest {
         )
 
         // 1. Stale loaded overview right after creating a shell must stay neutral (not "Session ended").
-        val staleAfterCreate = SessionStubPresentation.project(
+        val staleAfterCreate = TerminalPresentation.project(
             overviewLoaded = true,
             sessionId = shellId,
             session = null,
@@ -387,7 +388,7 @@ class SessionsProjectionTest {
         assertEquals(false, staleAfterCreate.canToggleRunning)
 
         // 2. Created shell appears in the refreshed overview.
-        val livePres = SessionStubPresentation.project(
+        val livePres = TerminalPresentation.project(
             overviewLoaded = true,
             sessionId = shellId,
             session = liveShell,
@@ -402,7 +403,7 @@ class SessionsProjectionTest {
         assertTrue(livePres.canToggleRunning)
 
         // 3. When a previously live shell disappears after Stop, retain known metadata and render ended.
-        val endedWithCache = SessionStubPresentation.project(
+        val endedWithCache = TerminalPresentation.project(
             overviewLoaded = true,
             sessionId = shellId,
             session = null,
@@ -417,7 +418,7 @@ class SessionsProjectionTest {
         assertEquals(false, endedWithCache.canToggleRunning)
 
         // 4. Cold unseen ID confirmed absent after destination refresh renders ended without raw ID / unknown / idle.
-        val endedCold = SessionStubPresentation.project(
+        val endedCold = TerminalPresentation.project(
             overviewLoaded = true,
             sessionId = "s-ended-cold-1",
             session = null,
@@ -433,7 +434,7 @@ class SessionsProjectionTest {
         assertEquals(false, endedCold.canToggleRunning)
 
         // 5. Cold unseen ID when destination refresh fails stays neutral (does not falsely declare ended).
-        val refreshErr = SessionStubPresentation.project(
+        val refreshErr = TerminalPresentation.project(
             overviewLoaded = true,
             sessionId = "s-offline-1",
             session = null,
@@ -454,7 +455,7 @@ class SessionsProjectionTest {
             title = "Frontman",
             status = SessionStatus(status = Status.Stopped, unread = false),
         )
-        val stoppedChatPres = SessionStubPresentation.project(
+        val stoppedChatPres = TerminalPresentation.project(
             overviewLoaded = true,
             sessionId = "s-chat-1",
             session = stoppedChat,
