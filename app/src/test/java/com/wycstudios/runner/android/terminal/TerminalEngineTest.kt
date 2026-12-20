@@ -8,12 +8,22 @@ import com.wycstudios.runner.android.stores.TerminalCursorStyle
 import com.wycstudios.runner.android.terminal.view.TerminalRow
 import com.wycstudios.runner.android.terminal.view.linkAt
 import com.wycstudios.runner.android.terminal.view.selectedText
+import com.wycstudios.runner.android.terminal.view.visibleTerminalRows
 import com.wycstudios.runner.android.ui.theme.RunnerThemes
 import org.junit.Assert.*
 import org.junit.Test
 
 class TerminalEngineTest {
     private fun TerminalEngine.write(text: String) = output(text.encodeToByteArray())
+
+    @Test
+    fun shortLandscapeViewportFollowsCursorWithoutChangingHostGrid() {
+        assertEquals(7..7, visibleTerminalRows(rows = 8, cursor = 7, capacity = 0))
+        assertEquals(2..4, visibleTerminalRows(rows = 8, cursor = 4, capacity = 3))
+        assertEquals(0..2, visibleTerminalRows(rows = 8, cursor = 0, capacity = 3))
+        assertEquals(0..7, visibleTerminalRows(rows = 8, cursor = -1, capacity = 3))
+        assertEquals(0..7, visibleTerminalRows(rows = 8, cursor = 7, capacity = 8))
+    }
 
     @Test
     fun terminalModesDriveKeysAndPaste() = TerminalEngine().use { vt ->

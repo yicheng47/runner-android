@@ -677,16 +677,16 @@ class ConnectionAndStoresTest {
             assertEquals(120, store.terminals.value["s1"]?.cols)
             assertEquals(Controller.You, store.terminals.value["s1"]?.controller)
 
-            // Debounced viewport resize sends only the final settled size!
+            // Rotation can lay out the new width once before the IME returns.
             store.scheduleViewportResize("s1", 80, 24)
-            store.scheduleViewportResize("s1", 90, 28)
-            store.scheduleViewportResize("s1", 110, 36)
-            waitUntil { host.receivedClientMessages.any { it is ClientMessage.Viewport } }
-            delay(80)
+            store.scheduleViewportResize("s1", 112, 13)
+            delay(120) // Longer than the 60 ms keyboard debounce.
+            store.scheduleViewportResize("s1", 112, 8)
+            waitUntil { host.receivedClientMessages.any { it is ClientMessage.Viewport && it.request.rows == 8 } }
             val viewports = host.receivedClientMessages.filterIsInstance<ClientMessage.Viewport>()
             assertEquals(1, viewports.size)
-            assertEquals(110, viewports.single().request.cols)
-            assertEquals(36, viewports.single().request.rows)
+            assertEquals(112, viewports.single().request.cols)
+            assertEquals(8, viewports.single().request.rows)
 
             // Closed preserves draftText & replay buffer
             serverSession.sendMessage(HostMessage.ClosedPush(Closed("s1", ClosedReason.Stopped)))

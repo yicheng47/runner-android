@@ -1,5 +1,13 @@
 package com.wycstudios.runner.android.terminal.view
 
+// In landscape the IME can leave less than one line for the host's eight-row minimum.
+internal fun visibleTerminalRows(rows: Int, cursor: Int, capacity: Int): IntRange {
+    if (cursor !in 0 until rows || capacity * 2 >= rows) return 0 until rows
+    val count = capacity.coerceAtLeast(1)
+    val first = (cursor - count + 1).coerceAtLeast(0)
+    return first until first + count
+}
+
 internal class TerminalRow(private val data: IntArray, cols: Int) {
     val wrapped = data[0] != 0
     private val offsets = IntArray(cols)

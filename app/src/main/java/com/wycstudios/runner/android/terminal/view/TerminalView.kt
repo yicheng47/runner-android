@@ -43,6 +43,7 @@ internal class TerminalView(context: Context, private val controller: TerminalCo
     private var cellHeight = 1f
     private var baseline = 0f
     private var scale = 1f
+    private var visibleRows = IntRange.EMPTY
     private var cols = 0
     private var rows = arrayOfNulls<TerminalRow>(0)
     private var nodes = emptyArray<RenderNode>()
@@ -104,7 +105,7 @@ internal class TerminalView(context: Context, private val controller: TerminalCo
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) = viewport()
 
     fun viewport() {
-        if (width <= margin * 2 || height < cellHeight || prefs == null) return
+        if (width <= margin * 2 || height <= 0 || prefs == null) return
         controller.viewport(Grid(
             cols = ((width - margin * 2) / cellWidth).toInt().coerceIn(20, 512),
             rows = (height / cellHeight).toInt().coerceIn(8, 256),
@@ -178,13 +179,15 @@ internal class TerminalView(context: Context, private val controller: TerminalCo
         // AndroidView can share its Canvas clip with the Compose header.
         paint.color = header[1]
         canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), paint)
-        scale = min(1f, min((width - margin * 2) / (cols * cellWidth), height / (rows.size * cellHeight)))
+        visibleRows = visibleTerminalRows(rows.size, header[3], (height / cellHeight).toInt())
+        val rowCount = visibleRows.last - visibleRows.first + 1
+        scale = min(1f, min((width - margin * 2) / (cols * cellWidth), height / (rowCount * cellHeight)))
         if (scale <= 0f) return
         canvas.withTranslation(x = margin) {
             canvas.scale(scale, scale)
-            for (y in rows.indices) {
+            for (y in visibleRows) {
                 val row = rows[y] ?: continue
-                canvas.withTranslation(y = y * cellHeight) {
+                canvas.withTranslation(y = (y - visibleRows.first) * cellHeight) {
                     if (canvas.isHardwareAccelerated && nodes[y].hasDisplayList()) canvas.drawRenderNode(nodes[y])
                     else drawRow(canvas, row)
                     selection?.let { range ->
@@ -261,7 +264,8 @@ internal class TerminalView(context: Context, private val controller: TerminalCo
     }
 
     private fun MotionEvent.col() = ((x - margin) / scale / cellWidth).coerceIn(0f, cols - .01f)
-    private fun MotionEvent.row() = (y / scale / cellHeight).coerceIn(0f, rows.size - .01f)
+    private fun MotionEvent.row() = (visibleRows.first + y / scale / cellHeight)
+        .coerceIn(visibleRows.first.toFloat(), visibleRows.last + .99f)
     private fun MotionEvent.cell() = row().toInt() * cols + col().toInt()
 
     private fun scrollByPixels(distance: Float, col: Float, row: Float, fling: Boolean = false) {

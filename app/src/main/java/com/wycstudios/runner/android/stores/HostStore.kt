@@ -763,10 +763,13 @@ class HostStore(
         cellHeight: Int? = null,
     ) {
         rememberDesiredViewport(sessionId, cols, rows, cellWidth, cellHeight)
+        // Rotation can report a keyboard-down grid before the IME relayout starts.
+        val current = _terminals.value[sessionId]
+        val changingWidth = current?.controller == Controller.You && current.cols != cols
         synchronized(viewportDebounceJobs) {
             viewportDebounceJobs.remove(sessionId)?.cancel()
             viewportDebounceJobs[sessionId] = scope.launch {
-                delay(viewportDebounceMs)
+                delay(viewportDebounceMs + if (changingWidth) IME_RELAYOUT_GRACE_MS else 0L)
                 val client = boundClient ?: return@launch
                 client.request { id ->
                     ClientMessage.Viewport(
@@ -1142,6 +1145,7 @@ class HostStore(
 
     companion object {
         const val DEFAULT_VIEWPORT_DEBOUNCE_MS: Long = 200L
+        private const val IME_RELAYOUT_GRACE_MS = 350L
         const val DEFAULT_MAX_REPLAY_BYTES: Int = 2 * 1024 * 1024
         const val MAX_CLIPBOARD_BYTES: Long = 1L shl 20
     }
