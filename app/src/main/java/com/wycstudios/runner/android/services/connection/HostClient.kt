@@ -460,9 +460,10 @@ class HostClient(
             _state.value = HostConnectionState.Disconnected
             return
         }
-        if (handle.job.isActive) {
+        if (!handle.job.isCompleted) {
             val ack = CompletableDeferred<Unit>()
             if (handle.commands.trySend(ActorCmd.Disconnect(ack)).isSuccess) {
+                handle.job.start()
                 withTimeoutOrNull(closeSettleTimeoutMs + 500L) { ack.await() }
             }
             handle.job.join()
@@ -486,20 +487,6 @@ class HostClient(
     private fun startActor(initialSession: LiveSession) {
         val cmdChannel = Channel<ActorCmd>(capacity = Channel.UNLIMITED)
         lateinit var handle: ActorHandle
-
-        currentRoute = initialSession.route
-        _state.value = HostConnectionState.Connected(
-            route = initialSession.route,
-            welcome = initialSession.welcome,
-            rttMs = initialSession.rttMs,
-        )
-        _eventChannel.trySend(
-            HostEvent.Connected(
-                connectionId = initialSession.connectionId,
-                route = initialSession.route,
-                welcome = initialSession.welcome,
-            ),
-        )
 
         val job = scope.launch(start = CoroutineStart.LAZY) {
             var session = initialSession
@@ -591,21 +578,30 @@ class HostClient(
                                         currentRoute = session.route
                                         pendingReceipt = null
                                         failAllPending("Upgraded route from ${old.route} to ${session.route}.")
-                                        settleClose(old.connection, old.channel)
+                                        // Publish the adopted route BEFORE awaiting old-socket close so
+                                        // concurrent reconciliation sees the new route immediately.
                                         _state.value = HostConnectionState.Connected(
                                             route = session.route,
                                             welcome = session.welcome,
                                             rttMs = session.rttMs,
                                         )
-                                        _eventChannel.trySend(
-                                            HostEvent.RouteUpgraded(
-                                                connectionId = session.connectionId,
-                                                from = old.route,
-                                                to = session.route,
-                                                welcome = session.welcome,
-                                            ),
-                                        )
-                                        cmd.ack.complete(true)
+                                        settleClose(old.connection, old.channel)
+                                        if (!cmd.isStillAllowed()) {
+                                            closeSessionQuietly(session)
+                                            terminalState = HostConnectionState.Disconnected
+                                            cmd.ack.complete(false)
+                                            running = false
+                                        } else {
+                                            _eventChannel.trySend(
+                                                HostEvent.RouteUpgraded(
+                                                    connectionId = session.connectionId,
+                                                    from = old.route,
+                                                    to = session.route,
+                                                    welcome = session.welcome,
+                                                ),
+                                            )
+                                            cmd.ack.complete(true)
+                                        }
                                     }
                                 }
                                 is ActorCmd.Disconnect -> {
@@ -797,6 +793,19 @@ class HostClient(
         synchronized(actorLock) {
             activeActor = handle
         }
+        currentRoute = initialSession.route
+        _state.value = HostConnectionState.Connected(
+            route = initialSession.route,
+            welcome = initialSession.welcome,
+            rttMs = initialSession.rttMs,
+        )
+        _eventChannel.trySend(
+            HostEvent.Connected(
+                connectionId = initialSession.connectionId,
+                route = initialSession.route,
+                welcome = initialSession.welcome,
+            ),
+        )
         job.start()
     }
 

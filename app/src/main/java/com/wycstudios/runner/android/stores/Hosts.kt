@@ -163,6 +163,7 @@ class Hosts(
         val shouldReset = when (st) {
             is HostConnectionState.Connected -> st.route !in allowedKinds
             is HostConnectionState.RelaySignedOut -> true
+            is HostConnectionState.Disconnected -> true
             else -> false
         }
         if (shouldReset) {
@@ -438,11 +439,15 @@ class Hosts(
         val local = localStore.get(fp) ?: return null
         val keys = runCatching { secretStore.getHostKeys(fp) }.getOrNull() ?: return null
         val ordered = buildOrderedTargets(fp, local)
-        return client.probeHigherPriorityRoutes(
+        val upgraded = client.probeHigherPriorityRoutes(
             orderedRoutes = ordered,
             keys = keys,
             isRouteStillAllowed = { target -> isRouteCurrentlyAllowed(fp, target) },
         )
+        if (upgraded == null && activeClient === client && client.state.value is HostConnectionState.Disconnected) {
+            reconcileActiveHost()
+        }
+        return upgraded
     }
 
     /**

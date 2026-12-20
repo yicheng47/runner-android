@@ -41,6 +41,8 @@ import com.wycstudios.runner.android.services.connection.HostConnectionState
 import com.wycstudios.runner.android.services.connection.OkHttpWebSocketDialer
 import com.wycstudios.runner.android.services.connection.RelayCooldownTracker
 import com.wycstudios.runner.android.services.connection.RouteTarget
+import com.wycstudios.runner.android.services.connection.TransportFrame
+import com.wycstudios.runner.android.services.connection.WebSocketConnection
 import com.wycstudios.runner.android.services.connection.WebSocketDialRequest
 import com.wycstudios.runner.android.services.connection.WebSocketDialResult
 import com.wycstudios.runner.android.services.connection.WebSocketDialer
@@ -57,7 +59,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.encodeToJsonElement
@@ -1001,6 +1006,246 @@ class ReviewRegressionTest {
             client.close()
         } finally {
             scope.cancel()
+        }
+    }
+
+    @Test
+    fun round3Finding1_policyChangeDuringDelayedOldSocketCloseCannotAdoptDisallowedRoute(): Unit = runBlocking {
+        val scope = testScope()
+        try {
+            class GatedCloseConnection(
+                private val delegate: WebSocketConnection,
+                val closeCalled: CompletableDeferred<Unit> = CompletableDeferred(),
+                val allowCloseReply: CompletableDeferred<Unit> = CompletableDeferred(),
+            ) : WebSocketConnection {
+                private val gatedIncoming = Channel<TransportFrame>(Channel.UNLIMITED)
+
+                init {
+                    scope.launch {
+                        for (frame in delegate.incoming) {
+                            if (frame is TransportFrame.Closed) {
+                                allowCloseReply.await()
+                            }
+                            gatedIncoming.trySend(frame)
+                        }
+                        allowCloseReply.await()
+                        gatedIncoming.close()
+                    }
+                }
+
+                override val incoming: ReceiveChannel<TransportFrame> = gatedIncoming
+                override suspend fun send(bytes: ByteArray): Boolean = delegate.send(bytes)
+                override fun close(code: Int, reason: String) {
+                    closeCalled.complete(Unit)
+                    delegate.close(code, reason)
+                }
+
+                override fun cancel() {
+                    allowCloseReply.complete(Unit)
+                    delegate.cancel()
+                }
+            }
+
+            val lanHost = FakeRunnerHost()
+            val tsHost = FakeRunnerHost(hostKeyPair = lanHost.hostKeyPair)
+            val relayHost = FakeRunnerHost(hostKeyPair = lanHost.hostKeyPair)
+            val keys = pairKeysFor(lanHost)
+            tsHost.allowedClientKeys.addAll(lanHost.allowedClientKeys)
+            relayHost.allowedClientKeys.addAll(lanHost.allowedClientKeys)
+
+            val cred = Secret("rhc_" + "w".repeat(43))
+            val secretStore = InMemorySecretStore().apply {
+                putHostKeys(keys)
+                putAccountCredential(AccountCredential("https://runner.example", "1", cred, Account("jason", "Jason")))
+            }
+            val localStore = LocalComputerStore(tempFolder.newFolder("r3f1-local")).apply {
+                upsertPaired(
+                    fingerprint = lanHost.fingerprint,
+                    name = "Studio",
+                    pairedAt = "2026-12-20T00:00:00Z",
+                    relay = RelayRef("42", "https://runner.example"),
+                    lan = DirectEndpoint("192.168.1.42", 41920),
+                    tailscale = DirectEndpoint("100.64.0.9", 41920),
+                )
+            }
+            val prefs = PreferencesStore(tempFolder.newFolder("r3f1-prefs"))
+            val okHttp = object : JsonHttpClient {
+                override suspend fun postJson(url: String, bodyJson: String, bearerToken: Secret?) =
+                    Result.success(HttpJsonResponse(200, "{}"))
+            }
+            val accountStore = AccountStore(secretStore, AccountService(okHttp))
+
+            var lanDown = true
+            var currentGatedTs: GatedCloseConnection? = null
+            var gateNextTsClose = true
+            val dialer = object : WebSocketDialer {
+                override suspend fun connect(request: WebSocketDialRequest): WebSocketDialResult {
+                    return when {
+                        request.url.contains("192.168.1.42") -> {
+                            if (lanDown) {
+                                WebSocketDialResult.Failed(ConnectException("down"), com.wycstudios.runner.android.models.DirectProbeFailureKind.ConnectionRefused)
+                            } else {
+                                WebSocketDialResult.Connected(lanHost.acceptConnection(scope))
+                            }
+                        }
+                        request.url.contains("100.64.0.9") -> {
+                            val raw = tsHost.acceptConnection(scope)
+                            val conn = if (gateNextTsClose) {
+                                gateNextTsClose = false
+                                GatedCloseConnection(raw).also { currentGatedTs = it }
+                            } else {
+                                raw
+                            }
+                            WebSocketDialResult.Connected(conn)
+                        }
+                        else -> WebSocketDialResult.Connected(relayHost.acceptConnection(scope), RELAY_CLIENT_SUBPROTOCOL)
+                    }
+                }
+            }
+            val hosts = Hosts(
+                secretStore,
+                localStore,
+                accountStore,
+                prefs,
+                dialer,
+                scope,
+                closeSettleTimeoutMs = 1_500L,
+            )
+
+            // Part A: Connect on Tailscale, start LAN upgrade, pause inside settleClose(old Tailscale),
+            // disable LAN during that wait -> adopted LAN route MUST be visible & reconciled back to Tailscale!
+            localStore.setRouteEnabled(lanHost.fingerprint, RouteKind.Relay, enabled = false)
+            hosts.openHost(lanHost.fingerprint).getOrThrow()
+            assertEquals(RouteKind.Tailscale, (hosts.activeHostClient()?.state?.value as HostConnectionState.Connected).route)
+            val gatedTs1 = currentGatedTs!!
+
+            lanDown = false
+            val lanProbe = async { hosts.probeHigherRouteForActiveHost() }
+            gatedTs1.closeCalled.await()
+            assertEquals(
+                "Adopted route must be visible to reconciliation before settleClose completes",
+                RouteKind.Lan,
+                (hosts.activeHostClient()?.state?.value as HostConnectionState.Connected).route,
+            )
+
+            // Disable LAN while old Tailscale socket is still awaiting close reply!
+            val disableLan = async { hosts.setRouteEnabled(lanHost.fingerprint, RouteKind.Lan, enabled = false) }
+            delay(20)
+            gatedTs1.allowCloseReply.complete(Unit)
+
+            assertNull("Upgrade must not succeed when disabled during settleClose", lanProbe.await())
+            disableLan.await()
+            waitUntil {
+                (hosts.activeHostClient()?.state?.value as? HostConnectionState.Connected)?.route == RouteKind.Tailscale &&
+                    lanHost.activeServerSessions.isEmpty()
+            }
+
+            // Part B: Sign out of newly adopted Relay during delayed settleClose(old Tailscale)!
+            gateNextTsClose = true
+            hosts.openHost(null)
+            localStore.setRouteEnabled(lanHost.fingerprint, RouteKind.Relay, enabled = false)
+            hosts.openHost(lanHost.fingerprint).getOrThrow()
+            assertEquals(RouteKind.Tailscale, (hosts.activeHostClient()?.state?.value as HostConnectionState.Connected).route)
+            val gatedTs2 = currentGatedTs!!
+
+            localStore.setRouteEnabled(lanHost.fingerprint, RouteKind.Relay, enabled = true)
+            hosts.setRouteOrder(lanHost.fingerprint, listOf(RouteKind.Relay, RouteKind.Tailscale, RouteKind.Lan))
+            val relayProbe = async { hosts.probeHigherRouteForActiveHost() }
+            gatedTs2.closeCalled.await()
+            assertEquals(
+                "Adopted Relay route must be visible before settleClose completes",
+                RouteKind.Relay,
+                (hosts.activeHostClient()?.state?.value as HostConnectionState.Connected).route,
+            )
+
+            // Sign out while settleClose(old Tailscale) is suspended!
+            accountStore.signOut().getOrThrow()
+            delay(20)
+            gatedTs2.allowCloseReply.complete(Unit)
+
+            assertNull("Relay upgrade must not succeed when signed out during settleClose", relayProbe.await())
+            waitUntil {
+                (hosts.activeHostClient()?.state?.value as? HostConnectionState.Connected)?.route == RouteKind.Tailscale &&
+                    relayHost.activeServerSessions.isEmpty()
+            }
+            hosts.openHost(null)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun round3Finding2_eagerUnconfinedCollectorSendsRequestsImmediatelyOnConnectedReplacement(): Unit = runBlocking {
+        val bgScope = testScope()
+        val eagerScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val host1 = FakeRunnerHost()
+            val host2 = FakeRunnerHost(hostKeyPair = host1.hostKeyPair)
+            val keys = pairKeysFor(host1)
+            host2.allowedClientKeys.addAll(host1.allowedClientKeys)
+
+            val dialer1 = object : WebSocketDialer {
+                override suspend fun connect(request: WebSocketDialRequest) =
+                    WebSocketDialResult.Connected(host1.acceptConnection(bgScope))
+            }
+            val dialer2 = object : WebSocketDialer {
+                override suspend fun connect(request: WebSocketDialRequest) =
+                    WebSocketDialResult.Connected(host2.acceptConnection(bgScope))
+            }
+            val lanTarget = listOf(RouteTarget.Direct(RouteKind.Lan, DirectEndpoint("192.168.1.42", 41920)))
+
+            // Use Dispatchers.Unconfined on HostStore so its eventChannel collector runs synchronously
+            // inside startActor's _eventChannel.trySend(HostEvent.Connected(...))!
+            val store = HostStore(host1.fingerprint, eagerScope)
+            val client1 = HostClient(host1.fingerprint, dialer1, bgScope, closeSettleTimeoutMs = 50L)
+            store.bindClient(client1)
+            client1.connect(lanTarget, keys).getOrThrow()
+            store.followMission("m1").getOrThrow()
+            store.attachTerminal("s1", 90, 30, control = ControlMode.Take).getOrThrow()
+            host1.activeServerSessions.single().sendMessage(
+                HostMessage.SnapshotPush(
+                    Snapshot("s1", seq = 5L, cols = 90, rows = 30, data = TerminalBytes("ok".toByteArray()), more = false),
+                ),
+            )
+            waitUntil { store.terminals.value["s1"]?.hasCompleteSnapshot == true }
+
+            // Replace with a brand-new HostClient; also attach an eager Unconfined state observer
+            // that immediately fires ping() the instant Connected is published!
+            client1.disconnect()
+            client1.close()
+            val client2 = HostClient(host1.fingerprint, dialer2, bgScope, closeSettleTimeoutMs = 50L)
+            val eagerPingResult = CompletableDeferred<Result<Int>>()
+            val pingObserver = eagerScope.launch {
+                client2.state.collect { st ->
+                    if (st is HostConnectionState.Connected && !eagerPingResult.isCompleted) {
+                        eagerScope.launch {
+                            eagerPingResult.complete(client2.ping())
+                        }
+                    }
+                }
+            }
+            store.bindClient(client2)
+            client2.connect(lanTarget, keys).getOrThrow()
+
+            assertTrue("Eager ping on Connected must succeed", eagerPingResult.await().isSuccess)
+            waitUntil {
+                store.feeds.value["m1"]?.following == true &&
+                    store.terminals.value["s1"]?.attached == true
+            }
+            assertEquals(1, host2.receivedClientMessages.count { it is ClientMessage.Follow && it.request.mission == "m1" })
+            val attach = host2.receivedClientMessages.filterIsInstance<ClientMessage.Attach>().single()
+            assertEquals("s1", attach.request.session)
+            assertEquals(90, attach.request.cols)
+            assertEquals(30, attach.request.rows)
+            assertEquals(ControlMode.IfFree, attach.request.control)
+            assertEquals(5L, attach.request.resume)
+
+            pingObserver.cancel()
+            client2.disconnect()
+            client2.close()
+        } finally {
+            eagerScope.cancel()
+            bgScope.cancel()
         }
     }
 
