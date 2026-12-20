@@ -238,27 +238,59 @@ class ReviewRegressionTest {
             val expectedText = (1..50).joinToString(",") + ","
             assertEquals(expectedText, store.terminals.value["s1"]!!.flattenedReplayBytes().toString(Charsets.UTF_8))
 
-            // 2. Manual receipt mode through Hosts: stale/wrong-session ack must NOT release s1's frame,
-            // and duplicate OutputPush (seq <= lastSeq) must settle immediately so seq 52 still arrives!
+            // 2. Manual receipt mode through Hosts: opaque receipt identity prevents a duplicate
+            // ack for A from releasing B while B waits, settles duplicate seq <= lastSeq, and
+            // ignores stale same-session callbacks after switching to a replacement HostClient!
             store.setManualReceiptMode("s1", enabled = true)
             server.sendMessage(HostMessage.OutputPush(Output("s1", 51L, TerminalBytes("A".toByteArray()))))
             server.sendMessage(HostMessage.OutputPush(Output("s1", 51L, TerminalBytes("DUP".toByteArray()))))
             server.sendMessage(HostMessage.OutputPush(Output("s1", 52L, TerminalBytes("B".toByteArray()))))
+            server.sendMessage(HostMessage.OutputPush(Output("s1", 53L, TerminalBytes("C".toByteArray()))))
 
             waitUntil { store.terminals.value["s1"]?.lastSeq == 51L }
-            // Wrong-session ack must NOT unblock s1!
-            store.acknowledgeTerminalParsed("other-session", 1)
+            val receiptA = store.terminals.value["s1"]!!.pendingReceipts.single()
+            assertEquals(receiptA, store.terminals.value["s1"]!!.replayChunks.last().receipt)
+
+            // Acking receiptA releases seq 51 -> duplicate seq 51 settles automatically -> seq 52 (B) arrives!
+            assertTrue(store.acknowledgeTerminalParsed(receiptA, 1))
+            waitUntil { store.terminals.value["s1"]?.lastSeq == 52L }
+            val receiptB = store.terminals.value["s1"]!!.pendingReceipts.single()
+            assertTrue(receiptA != receiptB)
+
+            // Duplicate ack for receiptA WHILE receiptB is waiting MUST NOT release receiptB or unblock C (seq 53)!
+            assertFalse(store.acknowledgeTerminalParsed(receiptA, 1))
             delay(40)
-            assertEquals(51L, store.terminals.value["s1"]?.lastSeq)
+            assertEquals(52L, store.terminals.value["s1"]?.lastSeq)
+            assertEquals(listOf(receiptB), store.terminals.value["s1"]?.pendingReceipts)
             assertEquals(1, store.terminals.value["s1"]?.unackedReceipts)
 
-            // Acking s1 releases seq 51 -> duplicate seq 51 settles automatically -> seq 52 arrives!
-            store.acknowledgeTerminalParsed("s1", 1)
-            waitUntil { store.terminals.value["s1"]?.lastSeq == 52L }
-            // Stale extra ack after s1 is acked is ignored safely.
-            store.acknowledgeTerminalParsed("s1", 1)
-            store.acknowledgeTerminalParsed("s1", 99)
-            assertEquals(expectedText + "AB", store.terminals.value["s1"]!!.flattenedReplayBytes().toString(Charsets.UTF_8))
+            // Acking receiptB unblocks seq 53 (C).
+            assertTrue(store.acknowledgeTerminalParsed(receiptB, 1))
+            waitUntil { store.terminals.value["s1"]?.lastSeq == 53L }
+            val staleReceiptC = store.terminals.value["s1"]!!.pendingReceipts.single()
+
+            // Switch to a brand-new replacement HostClient (new socket), receive pending frame D (seq 54)
+            // + queued frame E (seq 55) on the SAME session s1!
+            hosts.openHost(null)
+            hosts.openHost(host.fingerprint).getOrThrow()
+            val server2 = host.activeServerSessions.last()
+            server2.sendMessage(HostMessage.OutputPush(Output("s1", 54L, TerminalBytes("D".toByteArray()))))
+            server2.sendMessage(HostMessage.OutputPush(Output("s1", 55L, TerminalBytes("E".toByteArray()))))
+            waitUntil { store.terminals.value["s1"]?.lastSeq == 54L }
+            val freshReceiptD = store.terminals.value["s1"]!!.pendingReceipts.single()
+            assertTrue("Receipts must be unique across replacement HostClients", staleReceiptC != freshReceiptD)
+
+            // Stale same-session callback from previous socket MUST NOT release freshReceiptD!
+            assertFalse(store.acknowledgeTerminalParsed(staleReceiptC, 1))
+            delay(40)
+            assertEquals(54L, store.terminals.value["s1"]?.lastSeq)
+            assertEquals(listOf(freshReceiptD), store.terminals.value["s1"]?.pendingReceipts)
+
+            assertTrue(store.acknowledgeTerminalParsed(freshReceiptD, 1))
+            waitUntil { store.terminals.value["s1"]?.lastSeq == 55L }
+            val freshReceiptE = store.terminals.value["s1"]!!.pendingReceipts.single()
+            assertTrue(store.acknowledgeTerminalParsed(freshReceiptE, 1))
+            assertEquals(expectedText + "ABCDE", store.terminals.value["s1"]!!.flattenedReplayBytes().toString(Charsets.UTF_8))
 
             hosts.openHost(null)
         } finally {
@@ -323,8 +355,13 @@ class ReviewRegressionTest {
     fun finding6_disablingActiveRouteFailsOverAndSignOutClosesRelayWhileKeepingLan(): Unit = runBlocking {
         val scope = testScope()
         try {
-            val host = FakeRunnerHost()
-            val keys = pairKeysFor(host)
+            val lanHost = FakeRunnerHost()
+            val tsHost = FakeRunnerHost(hostKeyPair = lanHost.hostKeyPair)
+            val relayHost = FakeRunnerHost(hostKeyPair = lanHost.hostKeyPair)
+            val keys = pairKeysFor(lanHost)
+            tsHost.allowedClientKeys.addAll(lanHost.allowedClientKeys)
+            relayHost.allowedClientKeys.addAll(lanHost.allowedClientKeys)
+
             val cred = Secret("rhc_" + "n".repeat(43))
             val secretStore = InMemorySecretStore().apply {
                 putHostKeys(keys)
@@ -332,7 +369,7 @@ class ReviewRegressionTest {
             }
             val localStore = LocalComputerStore(tempFolder.newFolder("f6-local")).apply {
                 upsertPaired(
-                    fingerprint = host.fingerprint,
+                    fingerprint = lanHost.fingerprint,
                     name = "Studio",
                     pairedAt = "2026-12-20T00:00:00Z",
                     relay = RelayRef("42", "https://runner.example"),
@@ -349,37 +386,84 @@ class ReviewRegressionTest {
             val accountStore = AccountStore(secretStore, AccountService(failingSignOutHttp))
             val dialer = object : WebSocketDialer {
                 override suspend fun connect(request: WebSocketDialRequest): WebSocketDialResult {
-                    if (request.url.contains("100.64.0.9")) delay(30)
-                    if (request.url.contains("/relay/client")) delay(60)
-                    return WebSocketDialResult.Connected(
-                        host.acceptConnection(scope),
-                        if (request.url.contains("/relay/client")) RELAY_CLIENT_SUBPROTOCOL else null,
-                    )
+                    return when {
+                        request.url.contains("192.168.1.42") -> WebSocketDialResult.Connected(lanHost.acceptConnection(scope))
+                        request.url.contains("100.64.0.9") -> {
+                            delay(30)
+                            WebSocketDialResult.Connected(tsHost.acceptConnection(scope))
+                        }
+                        else -> {
+                            delay(60)
+                            WebSocketDialResult.Connected(relayHost.acceptConnection(scope), RELAY_CLIENT_SUBPROTOCOL)
+                        }
+                    }
                 }
             }
             val hosts = Hosts(secretStore, localStore, accountStore, prefs, dialer, scope, closeSettleTimeoutMs = 50L)
+            val store = hosts.hostStoreFor(lanHost.fingerprint)
 
-            // 1. Connect on LAN -> disable LAN -> must fail over to Tailscale!
-            hosts.openHost(host.fingerprint).getOrThrow()
+            // 1. Connect on LAN, follow mission m1, attach s1 (80x24 Take), receive complete snapshot seq=7,
+            // and schedule a resize to 120x48 (9x18) BEFORE disabling LAN!
+            hosts.openHost(lanHost.fingerprint).getOrThrow()
             assertEquals(RouteKind.Lan, (hosts.activeHostClient()?.state?.value as HostConnectionState.Connected).route)
-            hosts.setRouteEnabled(host.fingerprint, RouteKind.Lan, enabled = false)
+            store.followMission("m1").getOrThrow()
+            store.attachTerminal("s1", 80, 24, cellWidth = 8, cellHeight = 16, control = ControlMode.Take).getOrThrow()
+            lanHost.activeServerSessions.single().sendMessage(
+                HostMessage.SnapshotPush(
+                    Snapshot("s1", seq = 7L, cols = 80, rows = 24, data = TerminalBytes("lan:".toByteArray()), more = false),
+                ),
+            )
+            waitUntil { store.terminals.value["s1"]?.hasCompleteSnapshot == true }
+            // Unsent debounced resize is remembered immediately for automatic reattach on replacement HostClient!
+            store.scheduleViewportResize("s1", cols = 120, rows = 48, cellWidth = 9, cellHeight = 18)
+
+            // Disable LAN -> Hosts replaces HostClient with Tailscale -> subscriptions auto-restore ONCE with IfFree + 120x48!
+            hosts.setRouteEnabled(lanHost.fingerprint, RouteKind.Lan, enabled = false)
             assertEquals(RouteKind.Tailscale, (hosts.activeHostClient()?.state?.value as HostConnectionState.Connected).route)
+            waitUntil {
+                tsHost.receivedClientMessages.any { it is ClientMessage.Follow && it.request.mission == "m1" } &&
+                    tsHost.receivedClientMessages.any { it is ClientMessage.Attach && it.request.session == "s1" }
+            }
+            delay(40)
+            assertEquals(1, tsHost.receivedClientMessages.count { it is ClientMessage.Follow })
+            val tsAttach = tsHost.receivedClientMessages.filterIsInstance<ClientMessage.Attach>().single()
+            assertEquals(120, tsAttach.request.cols)
+            assertEquals(48, tsAttach.request.rows)
+            assertEquals(9, tsAttach.request.cellWidth)
+            assertEquals(18, tsAttach.request.cellHeight)
+            assertEquals(ControlMode.IfFree, tsAttach.request.control)
+            assertNull(tsAttach.request.history)
+            assertEquals(7L, tsAttach.request.resume)
+
+            // Verify live pushes arrive on the replacement Tailscale socket!
+            val tsServer = tsHost.activeServerSessions.single()
+            tsServer.sendMessage(HostMessage.OutputPush(Output("s1", 8L, TerminalBytes("ts".toByteArray()))))
+            tsServer.sendMessage(
+                HostMessage.Feed(
+                    FeedAppended("m1", listOf(FeedEntry("e1", "2026-12-20T00:00:00Z", "coder", emptyList(), FeedContent.Message("via-ts")))),
+                ),
+            )
+            waitUntil {
+                store.terminals.value["s1"]?.lastSeq == 8L &&
+                    store.feeds.value["m1"]?.entries?.map { it.id } == listOf("e1")
+            }
+            assertEquals("lan:ts", store.terminals.value["s1"]!!.flattenedReplayBytes().toString(Charsets.UTF_8))
 
             // 2. Disable Tailscale -> fails over to Relay!
-            hosts.setRouteEnabled(host.fingerprint, RouteKind.Tailscale, enabled = false)
+            hosts.setRouteEnabled(lanHost.fingerprint, RouteKind.Tailscale, enabled = false)
             assertEquals(RouteKind.Relay, (hosts.activeHostClient()?.state?.value as HostConnectionState.Connected).route)
 
             // 3. Sign out while connected on Relay (even though SignOutClient RPC fails!) -> active Relay MUST close!
             assertTrue(accountStore.signOut().isFailure)
             waitUntil { hosts.activeHostClient() == null }
-            assertNotNull("Direct paired keys must remain intact", secretStore.getHostKeys(host.fingerprint))
+            assertNotNull("Direct paired keys must remain intact", secretStore.getHostKeys(lanHost.fingerprint))
 
             // 4. Re-enable LAN, sign back in, connect on LAN -> sign out keeps LAN open!
             secretStore.putAccountCredential(AccountCredential("https://runner.example", "2", cred, Account("jason", "Jason")))
             val accountStore2 = AccountStore(secretStore, AccountService(failingSignOutHttp))
-            localStore.setRouteEnabled(host.fingerprint, RouteKind.Lan, enabled = true)
+            localStore.setRouteEnabled(lanHost.fingerprint, RouteKind.Lan, enabled = true)
             val hosts2 = Hosts(secretStore, localStore, accountStore2, prefs, dialer, scope, closeSettleTimeoutMs = 50L)
-            hosts2.openHost(host.fingerprint).getOrThrow()
+            hosts2.openHost(lanHost.fingerprint).getOrThrow()
             assertEquals(RouteKind.Lan, (hosts2.activeHostClient()?.state?.value as HostConnectionState.Connected).route)
             accountStore2.signOut()
             delay(50)
@@ -390,13 +474,157 @@ class ReviewRegressionTest {
             val cred3 = Secret("rhc_" + "p".repeat(43))
             secretStore.putAccountCredential(AccountCredential("https://runner.example", "3", cred3, Account("jason", "Jason")))
             val accountStore3 = AccountStore(secretStore, AccountService(failingSignOutHttp))
-            localStore.setRouteEnabled(host.fingerprint, RouteKind.Lan, enabled = false)
-            localStore.setRouteEnabled(host.fingerprint, RouteKind.Tailscale, enabled = false)
+            localStore.setRouteEnabled(lanHost.fingerprint, RouteKind.Lan, enabled = false)
+            localStore.setRouteEnabled(lanHost.fingerprint, RouteKind.Tailscale, enabled = false)
             val hosts3 = Hosts(secretStore, localStore, accountStore3, prefs, dialer, scope, closeSettleTimeoutMs = 50L)
-            hosts3.openHost(host.fingerprint).getOrThrow()
-            host.activeServerSessions.last().closeWithCode(4401, "unauthenticated")
+            hosts3.openHost(lanHost.fingerprint).getOrThrow()
+            relayHost.activeServerSessions.last().closeWithCode(4401, "unauthenticated")
             waitUntil { accountStore3.state.value is AccountState.SignedOut }
             waitUntil { hosts3.activeHostClient() == null }
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun round2Finding2_delayedDisabledProbeClosedAndSignOutMidLinkStopsRelayDial(): Unit = runBlocking {
+        val scope = testScope()
+        try {
+            val lanHost = FakeRunnerHost()
+            val tsHost = FakeRunnerHost(hostKeyPair = lanHost.hostKeyPair)
+            val relayHost = FakeRunnerHost(hostKeyPair = lanHost.hostKeyPair)
+            val keys = pairKeysFor(lanHost)
+            tsHost.allowedClientKeys.addAll(lanHost.allowedClientKeys)
+            relayHost.allowedClientKeys.addAll(lanHost.allowedClientKeys)
+
+            val cred = Secret("rhc_" + "z".repeat(43))
+            val secretStore = InMemorySecretStore().apply {
+                putHostKeys(keys)
+                putAccountCredential(AccountCredential("https://runner.example", "1", cred, Account("jason", "Jason")))
+            }
+            val localStore = LocalComputerStore(tempFolder.newFolder("r2f2-local")).apply {
+                upsertPaired(
+                    fingerprint = lanHost.fingerprint,
+                    name = "Studio",
+                    pairedAt = "2026-12-20T00:00:00Z",
+                    relay = RelayRef("42", "https://runner.example"),
+                    lan = DirectEndpoint("192.168.1.42", 41920),
+                    tailscale = DirectEndpoint("100.64.0.9", 41920),
+                )
+            }
+            val prefs = PreferencesStore(tempFolder.newFolder("r2f2-prefs"))
+            val okHttp = object : JsonHttpClient {
+                override suspend fun postJson(url: String, bodyJson: String, bearerToken: Secret?) =
+                    Result.success(HttpJsonResponse(200, "{}"))
+            }
+            val accountStore = AccountStore(secretStore, AccountService(okHttp))
+
+            // Part A: Connect on Tailscale (LAN initially down), hold higher LAN probe, disable LAN,
+            // release LAN probe -> MUST reject upgrade, stay on Tailscale, and close stale LAN socket!
+            var lanInitiallyDown = true
+            val lanProbeStarted = CompletableDeferred<Unit>()
+            val lanProbeRelease = CompletableDeferred<Unit>()
+            val relayProbeStarted = CompletableDeferred<Unit>()
+            val relayProbeRelease = CompletableDeferred<Unit>()
+
+            val dialer = object : WebSocketDialer {
+                override suspend fun connect(request: WebSocketDialRequest): WebSocketDialResult {
+                    return when {
+                        request.url.contains("192.168.1.42") -> {
+                            if (lanInitiallyDown) {
+                                WebSocketDialResult.Failed(ConnectException("down"), com.wycstudios.runner.android.models.DirectProbeFailureKind.ConnectionRefused)
+                            } else {
+                                lanProbeStarted.complete(Unit)
+                                lanProbeRelease.await()
+                                WebSocketDialResult.Connected(lanHost.acceptConnection(scope))
+                            }
+                        }
+                        request.url.contains("100.64.0.9") -> WebSocketDialResult.Connected(tsHost.acceptConnection(scope))
+                        else -> {
+                            relayProbeStarted.complete(Unit)
+                            relayProbeRelease.await()
+                            WebSocketDialResult.Connected(relayHost.acceptConnection(scope), RELAY_CLIENT_SUBPROTOCOL)
+                        }
+                    }
+                }
+            }
+            val hosts = Hosts(secretStore, localStore, accountStore, prefs, dialer, scope, closeSettleTimeoutMs = 50L)
+            localStore.setRouteEnabled(lanHost.fingerprint, RouteKind.Relay, enabled = false)
+            hosts.openHost(lanHost.fingerprint).getOrThrow()
+            assertEquals(RouteKind.Tailscale, (hosts.activeHostClient()?.state?.value as HostConnectionState.Connected).route)
+
+            lanInitiallyDown = false
+            val lanProbe = async { hosts.probeHigherRouteForActiveHost() }
+            lanProbeStarted.await()
+            hosts.setRouteEnabled(lanHost.fingerprint, RouteKind.Lan, enabled = false)
+            assertEquals(RouteKind.Tailscale, (hosts.activeHostClient()?.state?.value as HostConnectionState.Connected).route)
+
+            lanProbeRelease.complete(Unit)
+            assertNull("Disabled LAN probe must not be adopted", lanProbe.await())
+            assertEquals(RouteKind.Tailscale, (hosts.activeHostClient()?.state?.value as HostConnectionState.Connected).route)
+            waitUntil { lanHost.activeServerSessions.isEmpty() }
+
+            // Part B: Relay higher priority than Tailscale -> hold Relay probe, sign out, release probe
+            // -> MUST reject Relay upgrade, keep Tailscale, and close stale Relay socket!
+            localStore.setRouteEnabled(lanHost.fingerprint, RouteKind.Relay, enabled = true)
+            hosts.setRouteOrder(lanHost.fingerprint, listOf(RouteKind.Relay, RouteKind.Tailscale, RouteKind.Lan))
+            val relayProbe = async { hosts.probeHigherRouteForActiveHost() }
+            relayProbeStarted.await()
+            accountStore.signOut().getOrThrow()
+            assertEquals(RouteKind.Tailscale, (hosts.activeHostClient()?.state?.value as HostConnectionState.Connected).route)
+
+            relayProbeRelease.complete(Unit)
+            assertNull("Relay probe after sign-out must not be adopted", relayProbe.await())
+            assertEquals(RouteKind.Tailscale, (hosts.activeHostClient()?.state?.value as HostConnectionState.Connected).route)
+            waitUntil { relayHost.activeServerSessions.isEmpty() }
+            hosts.openHost(null)
+
+            // Part C: Pairing link with [LAN, Relay] -> sign out during slow failed LAN attempt
+            // -> ZERO Relay dials occur!
+            val pairSecret = makePairingSecret()
+            val pairHost = FakeRunnerHost(pairingSecret = pairSecret.value)
+            val pairCred = Secret("rhc_" + "y".repeat(43))
+            val pairSecrets = InMemorySecretStore().apply {
+                putAccountCredential(AccountCredential("https://runner.example", "2", pairCred, Account("jason", "Jason")))
+            }
+            val pairAccount = AccountStore(pairSecrets, AccountService(okHttp))
+            val pairLanStarted = CompletableDeferred<Unit>()
+            val pairLanRelease = CompletableDeferred<Unit>()
+            val relayDialCount = AtomicInteger(0)
+            val linkDialer = object : WebSocketDialer {
+                override suspend fun connect(request: WebSocketDialRequest): WebSocketDialResult {
+                    return if (request.url.contains("/relay/client")) {
+                        relayDialCount.incrementAndGet()
+                        WebSocketDialResult.Connected(pairHost.acceptConnection(scope), RELAY_CLIENT_SUBPROTOCOL)
+                    } else {
+                        pairLanStarted.complete(Unit)
+                        pairLanRelease.await()
+                        WebSocketDialResult.Failed(ConnectException("refused"), com.wycstudios.runner.android.models.DirectProbeFailureKind.ConnectionRefused)
+                    }
+                }
+            }
+            val pairHosts = Hosts(
+                pairSecrets,
+                LocalComputerStore(tempFolder.newFolder("r2f2-pair-local")),
+                pairAccount,
+                PreferencesStore(tempFolder.newFolder("r2f2-pair-prefs")),
+                linkDialer,
+                scope,
+                closeSettleTimeoutMs = 50L,
+            )
+            val link = PairingLink(
+                fingerprint = pairHost.fingerprint,
+                secret = pairSecret,
+                lan = "192.168.1.99",
+                relayHostId = "77",
+                origin = "https://runner.example",
+            )
+            val pairDeferred = async { pairHosts.pairWithLink(link) }
+            pairLanStarted.await()
+            pairAccount.signOut().getOrThrow()
+            pairLanRelease.complete(Unit)
+            assertTrue(pairDeferred.await().isFailure)
+            assertEquals("Signing out during LAN dial must prevent Relay dial with stale Bearer token", 0, relayDialCount.get())
         } finally {
             scope.cancel()
         }
@@ -462,7 +690,9 @@ class ReviewRegressionTest {
             val attaches = lanHost.receivedClientMessages.filterIsInstance<ClientMessage.Attach>()
             val completeAttach = attaches.single { it.request.session == "sComplete" }
             val midSnapAttach = attaches.single { it.request.session == "sMidSnap" }
+            assertEquals(ControlMode.IfFree, completeAttach.request.control)
             assertEquals(10L, completeAttach.request.resume)
+            assertEquals(ControlMode.IfFree, midSnapAttach.request.control)
             assertNull("Mid-snapshot terminal must fall back to fresh snapshot (resume=null)", midSnapAttach.request.resume)
 
             // Deliver live output and feed push on the NEW LAN socket!
@@ -713,6 +943,22 @@ class ReviewRegressionTest {
             store.loadFeedPage("m1", before = null, limit = 3L).getOrThrow()
             assertEquals(listOf("e2", "e3", "e4", "e5", "e6"), store.feeds.value["m1"]?.entries?.map { it.id })
             assertEquals("c0", store.feeds.value["m1"]?.beforeCursor)
+
+            // Live FeedAppended BEFORE first page completes (no overlap AND with overlap):
+            // initial page merges AHEAD of live-only entries and preserves page.before cursor!
+            server.sendMessage(HostMessage.Feed(FeedAppended("mEarly", listOf(entry("e6", "six")))))
+            waitUntil { store.feeds.value["mEarly"]?.entries?.map { it.id } == listOf("e6") }
+            assertFalse(store.feeds.value["mEarly"]!!.hasLoadedPage)
+            store.loadFeedPage("mEarly", before = null, limit = 2L).getOrThrow()
+            assertEquals(listOf("e4", "e5", "e6"), store.feeds.value["mEarly"]?.entries?.map { it.id })
+            assertEquals("c1", store.feeds.value["mEarly"]?.beforeCursor)
+            assertTrue(store.feeds.value["mEarly"]!!.hasLoadedPage)
+
+            server.sendMessage(HostMessage.Feed(FeedAppended("mEarlyOverlap", listOf(entry("e5", "five"), entry("e6", "six")))))
+            waitUntil { store.feeds.value["mEarlyOverlap"]?.entries?.map { it.id } == listOf("e5", "e6") }
+            store.loadFeedPage("mEarlyOverlap", before = null, limit = 2L).getOrThrow()
+            assertEquals(listOf("e4", "e5", "e6"), store.feeds.value["mEarlyOverlap"]?.entries?.map { it.id })
+            assertEquals("c1", store.feeds.value["mEarlyOverlap"]?.beforeCursor)
 
             // Finding 12: Multi-byte UTF-8 byte-offset clipboard validation + 1 MiB cap + drop across disconnect.
             // "你好" is 6 UTF-8 bytes (2 UTF-16 chars). Wrong offset (2) drops write; right offset (6) succeeds!

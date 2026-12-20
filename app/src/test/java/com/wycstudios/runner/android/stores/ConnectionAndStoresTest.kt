@@ -577,13 +577,16 @@ class ConnectionAndStoresTest {
             )
             waitUntil { store.terminals.value["s1"]?.lastSeq == 10L }
             assertEquals(1, store.terminals.value["s1"]?.unackedReceipts)
+            val snapReceipt = store.terminals.value["s1"]!!.pendingReceipts.single()
+            assertEquals(snapReceipt, store.terminals.value["s1"]!!.replayChunks.last().receipt)
             // Because deferTerminalHandled=true paused incoming reads, seq 11 waits until seq 10 is parsed!
             delay(40)
             assertEquals(10L, store.terminals.value["s1"]?.lastSeq)
-            store.acknowledgeTerminalParsed("s1", 6)
+            assertTrue(store.acknowledgeTerminalParsed(snapReceipt, 6))
 
             waitUntil { store.terminals.value["s1"]?.lastSeq == 11L }
-            store.acknowledgeTerminalParsed("s1", 5)
+            val outReceipt = store.terminals.value["s1"]!!.pendingReceipts.single()
+            assertTrue(store.acknowledgeTerminalParsed(outReceipt, 5))
             val term = store.terminals.value["s1"]!!
             assertEquals("hello world", term.flattenedReplayBytes().toString(Charsets.UTF_8))
             assertEquals(11L, term.ackedCreditBytes)

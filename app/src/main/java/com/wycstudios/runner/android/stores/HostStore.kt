@@ -51,20 +51,49 @@ data class MissionFeedState(
     val entries: List<FeedEntry> = emptyList(),
     val beforeCursor: String? = null,
     val following: Boolean = false,
+    val hasLoadedPage: Boolean = false,
 )
+
+/**
+ * Opaque identity of a single deferred terminal frame on a specific live connection.
+ * Parsers must return this exact receipt to [HostStore.acknowledgeTerminalParsed] when processing
+ * finishes; duplicates, wrong-session, or previous-socket receipts are ignored.
+ */
+class TerminalFrameReceipt internal constructor(
+    internal val token: ReceiptToken,
+) {
+    val sessionId: String get() = token.sessionId
+    val seq: Long get() = token.seq
+
+    override fun equals(other: Any?): Boolean =
+        other is TerminalFrameReceipt && token == other.token
+
+    override fun hashCode(): Int = token.hashCode()
+
+    override fun toString(): String =
+        "TerminalFrameReceipt(sessionId=${token.sessionId}, seq=${token.seq}, frameId=${token.frameId})"
+}
 
 data class TerminalChunk(
     val seq: Long,
     val bytes: ByteArray,
     val isSnapshot: Boolean,
+    val receipt: TerminalFrameReceipt? = null,
 ) {
     override fun equals(other: Any?): Boolean =
         this === other || (other is TerminalChunk &&
             seq == other.seq &&
             isSnapshot == other.isSnapshot &&
+            receipt == other.receipt &&
             bytes.contentEquals(other.bytes))
 
-    override fun hashCode(): Int = 31 * (31 * seq.hashCode() + isSnapshot.hashCode()) + bytes.contentHashCode()
+    override fun hashCode(): Int {
+        var result = seq.hashCode()
+        result = 31 * result + isSnapshot.hashCode()
+        result = 31 * result + (receipt?.hashCode() ?: 0)
+        result = 31 * result + bytes.contentHashCode()
+        return result
+    }
 
     override fun toString(): String = "TerminalChunk(seq=$seq, size=${bytes.size}, isSnapshot=$isSnapshot)"
 }
@@ -88,6 +117,7 @@ data class TerminalSessionState(
     val hasCompleteSnapshot: Boolean = false,
     val precedingChar: String? = null,
     val unfinishedLen: Int = 0,
+    val pendingReceipts: List<TerminalFrameReceipt> = emptyList(),
     val unackedReceipts: Int = 0,
     val ackedCreditBytes: Long = 0L,
     val draftText: String = "",
@@ -125,8 +155,11 @@ class HostStore(
         val rows: Int,
         val cellWidth: Int?,
         val cellHeight: Int?,
-        val control: ControlMode,
-        val history: Long?,
+    )
+
+    private data class PendingReceiptEntry(
+        val client: HostClient,
+        val byteCount: Int,
     )
 
     private data class PartialClipboard(
@@ -158,11 +191,12 @@ class HostStore(
 
     private val receiptLock = Any()
     private val manualReceiptSessions = HashSet<String>()
-    private val pendingReceiptsBySession = LinkedHashMap<String, ArrayDeque<Pair<ReceiptToken, Int>>>()
+    private val pendingReceiptsByToken = LinkedHashMap<ReceiptToken, PendingReceiptEntry>()
 
     private val subscriptionLock = Any()
     private val desiredFollows = LinkedHashSet<String>()
     private val desiredAttachments = LinkedHashMap<String, DesiredAttachment>()
+    private var lastRestoredConnectionId: Long = 0L
 
     private val clipboardLock = Any()
     private val clipboardBuffers = LinkedHashMap<String, PartialClipboard>()
@@ -178,8 +212,9 @@ class HostStore(
         eventCollectorJob = scope.launch {
             for (event in client.eventChannel) {
                 when (event) {
+                    is HostEvent.Connected -> restoreSubscriptionsIfNeeded(client, event.connectionId, event.welcome)
                     is HostEvent.Message -> applyHostMessage(event.message, client, event.receipt)
-                    is HostEvent.RouteUpgraded -> handleRouteUpgraded(client, event.welcome)
+                    is HostEvent.RouteUpgraded -> handleRouteUpgraded(client, event.connectionId, event.welcome)
                     is HostEvent.ClosingReceived -> Unit
                     is HostEvent.Disconnected -> handleDisconnected()
                 }
@@ -200,6 +235,7 @@ class HostStore(
             synchronized(subscriptionLock) {
                 desiredFollows.clear()
                 desiredAttachments.clear()
+                lastRestoredConnectionId = 0L
             }
             _overview.value = null
             _catalog.value = null
@@ -212,54 +248,70 @@ class HostStore(
     }
 
     fun setManualReceiptMode(sessionId: String, enabled: Boolean) {
+        val toAck = ArrayList<Pair<HostClient, ReceiptToken>>()
+        var ackedBytes = 0L
         synchronized(receiptLock) {
             if (enabled) {
                 manualReceiptSessions.add(sessionId)
             } else {
                 manualReceiptSessions.remove(sessionId)
-                // Flush any queued receipts for this session if manual mode is turned off.
-                val queue = pendingReceiptsBySession.remove(sessionId)
                 val client = boundClient
-                if (queue != null && client != null) {
-                    var ackedBytes = 0L
-                    while (queue.isNotEmpty()) {
-                        val (token, size) = queue.removeFirst()
-                        ackedBytes += size
-                        client.acknowledgeReceipt(token)
-                    }
-                    _terminals.update { map ->
-                        val cur = map[sessionId] ?: return@update map
-                        map + (sessionId to cur.copy(
-                            unackedReceipts = 0,
-                            ackedCreditBytes = cur.ackedCreditBytes + ackedBytes,
-                        ))
+                val iterator = pendingReceiptsByToken.entries.iterator()
+                while (iterator.hasNext()) {
+                    val (token, entry) = iterator.next()
+                    if (token.sessionId == sessionId) {
+                        iterator.remove()
+                        if (client != null && entry.client === client) {
+                            toAck.add(client to token)
+                            ackedBytes += entry.byteCount
+                        }
                     }
                 }
+            }
+        }
+        if (toAck.isNotEmpty()) {
+            _terminals.update { map ->
+                val cur = map[sessionId] ?: return@update map
+                map + (sessionId to cur.copy(
+                    pendingReceipts = emptyList(),
+                    unackedReceipts = 0,
+                    ackedCreditBytes = cur.ackedCreditBytes + ackedBytes,
+                ))
+            }
+            for ((client, token) in toAck) {
+                client.acknowledgeReceipt(token)
             }
         }
     }
 
     /**
-     * Acknowledges completion of parsing for the oldest pending deferred terminal frame belonging
-     * to [sessionId]. Stale or wrong-session acknowledgements are ignored and never release another
-     * session's or newer connection's frame.
+     * Acknowledges completion of parsing for the exact pending deferred terminal frame identified
+     * by [receipt]. Duplicate, wrong-session, or previous-socket receipts are ignored and never
+     * release a newer frame's backpressure.
      */
-    fun acknowledgeTerminalParsed(sessionId: String, parsedBytes: Int) {
-        val nextToken: ReceiptToken = synchronized(receiptLock) {
-            val queue = pendingReceiptsBySession[sessionId] ?: return
-            if (queue.isEmpty()) return
-            val (token, _) = queue.removeFirst()
-            if (queue.isEmpty()) pendingReceiptsBySession.remove(sessionId)
-            token
+    fun acknowledgeTerminalParsed(receipt: TerminalFrameReceipt, parsedBytes: Int? = null): Boolean {
+        val (client, byteCount) = synchronized(receiptLock) {
+            val entry = pendingReceiptsByToken[receipt.token] ?: return false
+            val currentClient = boundClient
+            if (currentClient !== entry.client) {
+                pendingReceiptsByToken.remove(receipt.token)
+                return false
+            }
+            pendingReceiptsByToken.remove(receipt.token)
+            entry.client to (parsedBytes?.coerceAtLeast(0) ?: entry.byteCount)
         }
+        val sessionId = receipt.sessionId
         _terminals.update { map ->
             val current = map[sessionId] ?: return@update map
+            val remaining = current.pendingReceipts.filterNot { it == receipt }
             map + (sessionId to current.copy(
-                unackedReceipts = (current.unackedReceipts - 1).coerceAtLeast(0),
-                ackedCreditBytes = current.ackedCreditBytes + parsedBytes.coerceAtLeast(0),
+                pendingReceipts = remaining,
+                unackedReceipts = remaining.size,
+                ackedCreditBytes = current.ackedCreditBytes + byteCount,
             ))
         }
-        boundClient?.acknowledgeReceipt(nextToken)
+        client.acknowledgeReceipt(receipt.token)
+        return true
     }
 
     fun updateDraft(sessionId: String, draftText: String) {
@@ -303,21 +355,32 @@ class HostStore(
             val pageChronological = page.entries.asReversed()
             _feeds.update { current ->
                 val existing = current[missionId] ?: MissionFeedState(missionId = missionId)
-                val (merged, nextCursor) = if (before != null) {
-                    // Older history page prepends before existing newer entries and updates beforeCursor.
-                    mergeChronological(older = pageChronological, newer = existing.entries) to page.before
-                } else if (existing.entries.isEmpty()) {
-                    mergeChronological(older = emptyList(), newer = pageChronological) to page.before
-                } else {
-                    // Latest-page refresh: keep older already-paginated entries ahead of refreshed latest page
-                    // and retain the older beforeCursor whenever older history is already loaded.
-                    val pageIds = pageChronological.mapTo(HashSet()) { it.id }
-                    val existingHasOlder = existing.entries.first().id !in pageIds
-                    val mergedEntries = mergeChronological(older = existing.entries, newer = pageChronological)
-                    val cursor = if (existingHasOlder) existing.beforeCursor else page.before
-                    mergedEntries to cursor
+                val (merged, nextCursor) = when {
+                    before != null -> {
+                        // Older history page prepends before existing newer entries and updates beforeCursor.
+                        mergeChronological(older = pageChronological, newer = existing.entries) to page.before
+                    }
+                    !existing.hasLoadedPage -> {
+                        // First history page merges AHEAD of any live-only FeedAppended entries and
+                        // adopts the page's beforeCursor.
+                        mergeChronological(older = pageChronological, newer = existing.entries) to page.before
+                    }
+                    else -> {
+                        // Latest-page refresh: keep older already-paginated entries ahead of refreshed
+                        // latest page, retain live entries newer than the page tail, and keep the
+                        // older beforeCursor whenever older history is already loaded.
+                        val pageIds = pageChronological.mapTo(HashSet()) { it.id }
+                        val existingHasOlder = existing.entries.isNotEmpty() && existing.entries.first().id !in pageIds
+                        val mergedEntries = mergeLatestPageRefresh(existing.entries, pageChronological)
+                        val cursor = if (existingHasOlder) existing.beforeCursor else page.before
+                        mergedEntries to cursor
+                    }
                 }
-                current + (missionId to existing.copy(entries = merged, beforeCursor = nextCursor))
+                current + (missionId to existing.copy(
+                    entries = merged,
+                    beforeCursor = nextCursor,
+                    hasLoadedPage = true,
+                ))
             }
             page
         }
@@ -365,19 +428,25 @@ class HostStore(
         cellHeight: Int? = null,
         control: ControlMode = ControlMode.IfFree,
         history: Long? = null,
-        resumeSeq: Long? = null,
     ): Result<AttachResult> {
         val client = boundClient ?: return Result.failure(IllegalStateException("Host is not connected."))
-        val desired = DesiredAttachment(cols, rows, cellWidth, cellHeight, control, history)
+        val desired = DesiredAttachment(cols, rows, cellWidth, cellHeight)
         synchronized(subscriptionLock) { desiredAttachments[sessionId] = desired }
-        return sendAttach(client, sessionId, desired, explicitResumeSeq = resumeSeq)
+        return sendAttach(
+            client = client,
+            sessionId = sessionId,
+            desired = desired,
+            control = control,
+            history = history,
+        )
     }
 
     private suspend fun sendAttach(
         client: HostClient,
         sessionId: String,
         desired: DesiredAttachment,
-        explicitResumeSeq: Long? = null,
+        control: ControlMode,
+        history: Long?,
         welcomeOverride: Welcome? = null,
     ): Result<AttachResult> {
         val welcome = welcomeOverride ?: (client.state.value as? HostConnectionState.Connected)?.welcome
@@ -387,7 +456,7 @@ class HostStore(
             existing.hasCompleteSnapshot &&
             !existing.snapshotInProgress &&
             existing.lastSeq > 0L
-        val effectiveResume = explicitResumeSeq ?: if (canResume) existing.lastSeq else null
+        val effectiveResume = if (canResume) existing.lastSeq else null
 
         return client.request { id ->
             ClientMessage.Attach(
@@ -398,8 +467,8 @@ class HostStore(
                     rows = desired.rows,
                     cellWidth = desired.cellWidth,
                     cellHeight = desired.cellHeight,
-                    control = desired.control,
-                    history = desired.history,
+                    control = control,
+                    history = history,
                     resume = effectiveResume,
                 ),
             )
@@ -453,6 +522,7 @@ class HostStore(
         cellHeight: Int? = null,
     ): Result<Unit> {
         val client = boundClient ?: return Result.failure(IllegalStateException("Host is not connected."))
+        rememberDesiredViewport(sessionId, cols, rows, cellWidth, cellHeight)
         return client.request { id ->
             ClientMessage.TakeControl(
                 ViewportRequest(
@@ -469,7 +539,8 @@ class HostStore(
 
     /**
      * Debounces rapid viewport size updates across fold/unfold and IME animations so only the
-     * settled cell grid is sent to the host.
+     * settled cell grid is sent to the host, while immediately recording the latest desired
+     * viewport for automatic reattach if the route drops before the timer fires.
      */
     fun scheduleViewportResize(
         sessionId: String,
@@ -478,6 +549,7 @@ class HostStore(
         cellWidth: Int? = null,
         cellHeight: Int? = null,
     ) {
+        rememberDesiredViewport(sessionId, cols, rows, cellWidth, cellHeight)
         synchronized(viewportDebounceJobs) {
             viewportDebounceJobs.remove(sessionId)?.cancel()
             viewportDebounceJobs[sessionId] = scope.launch {
@@ -499,6 +571,24 @@ class HostStore(
         }
     }
 
+    private fun rememberDesiredViewport(
+        sessionId: String,
+        cols: Int,
+        rows: Int,
+        cellWidth: Int?,
+        cellHeight: Int?,
+    ) {
+        synchronized(subscriptionLock) {
+            val prev = desiredAttachments[sessionId] ?: return
+            desiredAttachments[sessionId] = DesiredAttachment(
+                cols = cols,
+                rows = rows,
+                cellWidth = cellWidth ?: prev.cellWidth,
+                cellHeight = cellHeight ?: prev.cellHeight,
+            )
+        }
+    }
+
     private fun handleDisconnected() {
         resubscribeJob?.cancel()
         resubscribeJob = null
@@ -506,17 +596,30 @@ class HostStore(
         resetTransportAttachmentsOnDisconnect()
     }
 
-    private fun handleRouteUpgraded(client: HostClient, welcome: Welcome) {
+    private fun handleRouteUpgraded(client: HostClient, connectionId: Long, welcome: Welcome) {
         clearTransientTransportState()
         resetTransportAttachmentsOnDisconnect()
-        val (followsSnapshot, attachmentsSnapshot) = synchronized(subscriptionLock) {
-            desiredFollows.toList() to desiredAttachments.entries.map { it.key to it.value }
+        restoreSubscriptionsIfNeeded(client, connectionId, welcome)
+    }
+
+    /**
+     * Restores desired mission follows and terminal attachments once per live connection across
+     * both in-place route upgrades and replacement [HostClient] failovers. Automatic reattach
+     * always uses [ControlMode.IfFree], `history = null`, and the latest desired viewport.
+     */
+    private fun restoreSubscriptionsIfNeeded(client: HostClient, connectionId: Long, welcome: Welcome) {
+        val (followsSnapshot, attachmentIds) = synchronized(subscriptionLock) {
+            if (lastRestoredConnectionId == connectionId) return
+            lastRestoredConnectionId = connectionId
+            desiredFollows.toList() to desiredAttachments.keys.toList()
         }
-        if (followsSnapshot.isEmpty() && attachmentsSnapshot.isEmpty()) return
+        if (followsSnapshot.isEmpty() && attachmentIds.isEmpty()) return
         resubscribeJob?.cancel()
         resubscribeJob = scope.launch {
             for (missionId in followsSnapshot) {
                 if (boundClient !== client) return@launch
+                val stillWanted = synchronized(subscriptionLock) { missionId in desiredFollows }
+                if (!stillWanted) continue
                 client.request { id -> ClientMessage.Follow(MissionRequest(id, missionId)) }
                     .onSuccess {
                         _feeds.update { current ->
@@ -525,16 +628,28 @@ class HostStore(
                         }
                     }
             }
-            for ((sessionId, desired) in attachmentsSnapshot) {
+            for (sessionId in attachmentIds) {
                 if (boundClient !== client) return@launch
-                sendAttach(client, sessionId, desired, explicitResumeSeq = null, welcomeOverride = welcome)
+                val desired = synchronized(subscriptionLock) { desiredAttachments[sessionId] } ?: continue
+                sendAttach(
+                    client = client,
+                    sessionId = sessionId,
+                    desired = desired,
+                    control = ControlMode.IfFree,
+                    history = null,
+                    welcomeOverride = welcome,
+                )
             }
         }
     }
 
     private fun clearTransientTransportState() {
+        synchronized(viewportDebounceJobs) {
+            for ((_, job) in viewportDebounceJobs) job.cancel()
+            viewportDebounceJobs.clear()
+        }
         synchronized(clipboardLock) { clipboardBuffers.clear() }
-        synchronized(receiptLock) { pendingReceiptsBySession.clear() }
+        synchronized(receiptLock) { pendingReceiptsByToken.clear() }
     }
 
     private fun resetTransportAttachmentsOnDisconnect() {
@@ -551,10 +666,15 @@ class HostStore(
                         lastSeq = 0L,
                         precedingChar = null,
                         unfinishedLen = 0,
+                        pendingReceipts = emptyList(),
                         unackedReceipts = 0,
                     )
                 } else {
-                    term.copy(attached = false, unackedReceipts = 0)
+                    term.copy(
+                        attached = false,
+                        pendingReceipts = emptyList(),
+                        unackedReceipts = 0,
+                    )
                 }
             }
         }
@@ -599,21 +719,23 @@ class HostStore(
 
     private fun applySnapshot(snapshot: Snapshot, client: HostClient?, receipt: ReceiptToken?) {
         val bytes = snapshot.data.bytes.copyOf()
-        val manual = synchronized(receiptLock) {
+        val frameReceipt: TerminalFrameReceipt? = synchronized(receiptLock) {
             val isManual = snapshot.session in manualReceiptSessions
-            if (isManual && receipt != null) {
-                pendingReceiptsBySession.getOrPut(snapshot.session) { ArrayDeque() }
-                    .addLast(receipt to bytes.size)
+            if (isManual && receipt != null && client != null) {
+                pendingReceiptsByToken[receipt] = PendingReceiptEntry(client, bytes.size)
+                TerminalFrameReceipt(receipt)
+            } else {
+                null
             }
-            isManual
         }
         _terminals.update { map ->
             val cur = map[snapshot.session] ?: TerminalSessionState(sessionId = snapshot.session)
             val baseChunks = if (cur.snapshotInProgress) cur.replayChunks else emptyList()
             val (nextChunks, nextTotal) = appendBoundedChunk(
                 baseChunks,
-                TerminalChunk(seq = snapshot.seq, bytes = bytes, isSnapshot = true),
+                TerminalChunk(seq = snapshot.seq, bytes = bytes, isSnapshot = true, receipt = frameReceipt),
             )
+            val nextPending = if (frameReceipt != null) cur.pendingReceipts + frameReceipt else cur.pendingReceipts
             map + (snapshot.session to cur.copy(
                 attached = true,
                 cols = snapshot.cols,
@@ -627,12 +749,13 @@ class HostStore(
                 hasCompleteSnapshot = !snapshot.more,
                 precedingChar = snapshot.precedingChar,
                 unfinishedLen = snapshot.unfinishedLen,
-                unackedReceipts = if (manual && receipt != null) cur.unackedReceipts + 1 else cur.unackedReceipts,
-                ackedCreditBytes = if (manual && receipt != null) cur.ackedCreditBytes else cur.ackedCreditBytes + bytes.size,
+                pendingReceipts = nextPending,
+                unackedReceipts = nextPending.size,
+                ackedCreditBytes = if (frameReceipt != null) cur.ackedCreditBytes else cur.ackedCreditBytes + bytes.size,
                 closedReason = null,
             ))
         }
-        if (!manual && receipt != null) {
+        if (frameReceipt == null && receipt != null) {
             client?.acknowledgeReceipt(receipt)
         }
     }
@@ -647,30 +770,33 @@ class HostStore(
             }
             return
         }
-        val manual = synchronized(receiptLock) {
+        val frameReceipt: TerminalFrameReceipt? = synchronized(receiptLock) {
             val isManual = output.session in manualReceiptSessions
-            if (isManual && receipt != null) {
-                pendingReceiptsBySession.getOrPut(output.session) { ArrayDeque() }
-                    .addLast(receipt to bytes.size)
+            if (isManual && receipt != null && client != null) {
+                pendingReceiptsByToken[receipt] = PendingReceiptEntry(client, bytes.size)
+                TerminalFrameReceipt(receipt)
+            } else {
+                null
             }
-            isManual
         }
         _terminals.update { map ->
             val cur = map[output.session] ?: TerminalSessionState(sessionId = output.session)
             val (nextChunks, nextTotal) = appendBoundedChunk(
                 cur.replayChunks,
-                TerminalChunk(seq = output.seq, bytes = bytes, isSnapshot = false),
+                TerminalChunk(seq = output.seq, bytes = bytes, isSnapshot = false, receipt = frameReceipt),
             )
+            val nextPending = if (frameReceipt != null) cur.pendingReceipts + frameReceipt else cur.pendingReceipts
             map + (output.session to cur.copy(
                 attached = true,
                 lastSeq = output.seq,
                 replayChunks = nextChunks,
                 replayTotalBytes = nextTotal,
-                unackedReceipts = if (manual && receipt != null) cur.unackedReceipts + 1 else cur.unackedReceipts,
-                ackedCreditBytes = if (manual && receipt != null) cur.ackedCreditBytes else cur.ackedCreditBytes + bytes.size,
+                pendingReceipts = nextPending,
+                unackedReceipts = nextPending.size,
+                ackedCreditBytes = if (frameReceipt != null) cur.ackedCreditBytes else cur.ackedCreditBytes + bytes.size,
             ))
         }
-        if (!manual && receipt != null) {
+        if (frameReceipt == null && receipt != null) {
             client?.acknowledgeReceipt(receipt)
         }
     }
@@ -746,6 +872,26 @@ class HostStore(
             total -= list.removeAt(0).bytes.size
         }
         return list to total
+    }
+
+    private fun mergeLatestPageRefresh(
+        existing: List<FeedEntry>,
+        pageChronological: List<FeedEntry>,
+    ): List<FeedEntry> {
+        if (pageChronological.isEmpty()) return existing
+        val pageIds = pageChronological.mapTo(HashSet()) { it.id }
+        val firstOverlap = existing.indexOfFirst { it.id in pageIds }
+        val lastOverlap = existing.indexOfLast { it.id in pageIds }
+        if (firstOverlap == -1) {
+            return mergeChronological(older = existing, newer = pageChronological)
+        }
+        val prefixOlder = existing.subList(0, firstOverlap)
+        val suffixNewer = existing.subList(lastOverlap + 1, existing.size)
+        val merged = LinkedHashMap<String, FeedEntry>(prefixOlder.size + pageChronological.size + suffixNewer.size)
+        for (entry in prefixOlder) merged[entry.id] = entry
+        for (entry in pageChronological) merged[entry.id] = entry
+        for (entry in suffixNewer) merged[entry.id] = entry
+        return merged.values.toList()
     }
 
     /**

@@ -137,12 +137,24 @@ data class ReceiptToken(
 )
 
 sealed class HostEvent {
+    data class Connected(
+        val connectionId: Long,
+        val route: RouteKind,
+        val welcome: Welcome,
+    ) : HostEvent()
+
     data class Message(
         val message: HostMessage,
         val receipt: ReceiptToken? = null,
     ) : HostEvent()
 
-    data class RouteUpgraded(val from: RouteKind, val to: RouteKind, val welcome: Welcome) : HostEvent()
+    data class RouteUpgraded(
+        val connectionId: Long,
+        val from: RouteKind,
+        val to: RouteKind,
+        val welcome: Welcome,
+    ) : HostEvent()
+
     data class ClosingReceived(val reason: ClosingReason) : HostEvent()
     data class Disconnected(val state: HostConnectionState) : HostEvent()
 }
@@ -175,11 +187,10 @@ class HostClient(
     private val deferTerminalHandled: Boolean = true,
     private val relayCooldown: RelayCooldownTracker = RelayCooldownTracker(clockMs),
     private val onRelayUnauthenticated: ((origin: String, credential: Secret) -> Unit)? = null,
+    private val isRelayCredentialValid: ((origin: String, credential: Secret) -> Boolean)? = null,
 ) {
     private val scope = CoroutineScope(parentScope.coroutineContext + SupervisorJob(parentScope.coroutineContext[Job]))
     private val nextRequestId = AtomicLong(1L)
-    private val nextConnectionId = AtomicLong(1L)
-    private val nextFrameId = AtomicLong(1L)
 
     private val _state = MutableStateFlow<HostConnectionState>(HostConnectionState.Disconnected)
     val state: StateFlow<HostConnectionState> = _state.asStateFlow()
@@ -206,6 +217,7 @@ class HostClient(
 
         data class UpgradeSession(
             val session: LiveSession,
+            val isStillAllowed: () -> Boolean,
             val ack: CompletableDeferred<Boolean>,
         ) : ActorCmd()
 
@@ -266,6 +278,14 @@ class HostClient(
         for (target in routes) {
             val attempt = dialAndPairSingle(target, keys, mode, secret, deviceName, expectedHostFingerprint)
             attempt.onSuccess { (session, hostPub) ->
+                if (!isSessionRelayStillValid(session)) {
+                    closeSessionQuietly(session)
+                    val err = RouteDialException(
+                        RouteDialFailure.RelayHttpRefused(401, null, "unauthenticated"),
+                    )
+                    updateTerminalErrorState(err)
+                    return Result.failure(err)
+                }
                 val hostFp = Fingerprint.derive(hostPub)
                 startActor(session)
                 return Result.success(
@@ -325,7 +345,14 @@ class HostClient(
                 }
                 pending.removeAll { it.first == completedTarget }
                 result.onSuccess { session ->
-                    winner = session
+                    if (isSessionRelayStillValid(session)) {
+                        winner = session
+                    } else {
+                        closeSessionQuietly(session)
+                        lastFailure = RouteDialException(
+                            RouteDialFailure.RelayHttpRefused(401, null, "unauthenticated"),
+                        )
+                    }
                 }.onFailure { err ->
                     lastFailure = err
                     if (err is RouteDialException &&
@@ -367,16 +394,25 @@ class HostClient(
     suspend fun probeHigherPriorityRoutes(
         orderedRoutes: List<RouteTarget>,
         keys: PairedHostKeys,
+        isRouteStillAllowed: (RouteTarget) -> Boolean = { true },
     ): RouteKind? {
         val active = currentRoute ?: return null
         val activeIndex = orderedRoutes.indexOfFirst { it.kind == active }
         if (activeIndex <= 0) return null
         val higherRoutes = orderedRoutes.subList(0, activeIndex)
         for (target in higherRoutes) {
+            if (!isRouteStillAllowed(target)) continue
             val session = dialAndConnectSingle(target, keys).getOrNull() ?: continue
+            val eligibilityCheck: () -> Boolean = {
+                isRouteStillAllowed(target) && isSessionRelayStillValid(session)
+            }
+            if (!eligibilityCheck()) {
+                closeSessionQuietly(session)
+                continue
+            }
             val ack = CompletableDeferred<Boolean>()
             val handle = synchronized(actorLock) { activeActor }
-            if (handle == null || !handle.commands.trySend(ActorCmd.UpgradeSession(session, ack)).isSuccess) {
+            if (handle == null || !handle.commands.trySend(ActorCmd.UpgradeSession(session, eligibilityCheck, ack)).isSuccess) {
                 closeSessionQuietly(session)
                 return null
             }
@@ -384,9 +420,9 @@ class HostClient(
             if (swapped) {
                 return session.route
             }
-            // Actor already closed the session when draining, or close defensively.
+            // Actor closed the rejected/drained session, or close defensively.
             closeSessionQuietly(session)
-            return null
+            if (synchronized(actorLock) { activeActor } == null) return null
         }
         return null
     }
@@ -456,6 +492,13 @@ class HostClient(
             route = initialSession.route,
             welcome = initialSession.welcome,
             rttMs = initialSession.rttMs,
+        )
+        _eventChannel.trySend(
+            HostEvent.Connected(
+                connectionId = initialSession.connectionId,
+                route = initialSession.route,
+                welcome = initialSession.welcome,
+            ),
         )
 
         val job = scope.launch(start = CoroutineStart.LAZY) {
@@ -539,21 +582,31 @@ class HostClient(
                                     }
                                 }
                                 is ActorCmd.UpgradeSession -> {
-                                    val old = session
-                                    session = cmd.session
-                                    currentRoute = session.route
-                                    pendingReceipt = null
-                                    failAllPending("Upgraded route from ${old.route} to ${session.route}.")
-                                    settleClose(old.connection, old.channel)
-                                    _state.value = HostConnectionState.Connected(
-                                        route = session.route,
-                                        welcome = session.welcome,
-                                        rttMs = session.rttMs,
-                                    )
-                                    _eventChannel.trySend(
-                                        HostEvent.RouteUpgraded(old.route, session.route, session.welcome),
-                                    )
-                                    cmd.ack.complete(true)
+                                    if (!cmd.isStillAllowed()) {
+                                        closeSessionQuietly(cmd.session)
+                                        cmd.ack.complete(false)
+                                    } else {
+                                        val old = session
+                                        session = cmd.session
+                                        currentRoute = session.route
+                                        pendingReceipt = null
+                                        failAllPending("Upgraded route from ${old.route} to ${session.route}.")
+                                        settleClose(old.connection, old.channel)
+                                        _state.value = HostConnectionState.Connected(
+                                            route = session.route,
+                                            welcome = session.welcome,
+                                            rttMs = session.rttMs,
+                                        )
+                                        _eventChannel.trySend(
+                                            HostEvent.RouteUpgraded(
+                                                connectionId = session.connectionId,
+                                                from = old.route,
+                                                to = session.route,
+                                                welcome = session.welcome,
+                                            ),
+                                        )
+                                        cmd.ack.complete(true)
+                                    }
                                 }
                                 is ActorCmd.Disconnect -> {
                                     settleClose(session.connection, session.channel)
@@ -646,7 +699,7 @@ class HostClient(
                                                                         connectionId = session.connectionId,
                                                                         sessionId = msg.value.session,
                                                                         seq = msg.value.seq,
-                                                                        frameId = nextFrameId.getAndIncrement(),
+                                                                        frameId = globalNextFrameId.getAndIncrement(),
                                                                     )
                                                                     pendingReceipt = token
                                                                     _eventChannel.trySend(HostEvent.Message(msg, receipt = token))
@@ -662,7 +715,7 @@ class HostClient(
                                                                         connectionId = session.connectionId,
                                                                         sessionId = msg.value.session,
                                                                         seq = msg.value.seq,
-                                                                        frameId = nextFrameId.getAndIncrement(),
+                                                                        frameId = globalNextFrameId.getAndIncrement(),
                                                                     )
                                                                     pendingReceipt = token
                                                                     _eventChannel.trySend(HostEvent.Message(msg, receipt = token))
@@ -810,7 +863,7 @@ class HostClient(
             val rtt = (clockMs() - startedAt).coerceAtLeast(0L).toInt()
             Result.success(
                 LiveSession(
-                    connectionId = nextConnectionId.getAndIncrement(),
+                    connectionId = globalNextConnectionId.getAndIncrement(),
                     route = target.kind,
                     connection = conn,
                     channel = channel,
@@ -860,7 +913,7 @@ class HostClient(
             val rtt = (clockMs() - startedAt).coerceAtLeast(0L).toInt()
             Result.success(
                 LiveSession(
-                    connectionId = nextConnectionId.getAndIncrement(),
+                    connectionId = globalNextConnectionId.getAndIncrement(),
                     route = target.kind,
                     connection = conn,
                     channel = channel,
@@ -919,29 +972,45 @@ class HostClient(
         }
     }
 
+    private fun isSessionRelayStillValid(session: LiveSession): Boolean {
+        val auth = session.relayAuth ?: return true
+        return isRelayCredentialValid?.invoke(auth.first, auth.second) != false
+    }
+
     private suspend fun dialTarget(target: RouteTarget): RouteDialResult = when (target) {
         is RouteTarget.Direct -> DirectRoute.dial(dialer, target.kind, target.endpoint, handshakeTimeoutMs)
         is RouteTarget.Relay -> {
-            val remaining = relayCooldown.remainingSeconds(target.origin)
-            if (remaining != null) {
+            if (isRelayCredentialValid != null && !isRelayCredentialValid.invoke(target.origin, target.credential)) {
                 RouteDialResult.Failed(
                     RouteKind.Relay,
                     RouteDialFailure.RelayHttpRefused(
-                        statusCode = 429,
-                        retryAfterSeconds = remaining,
-                        code = "rate_limited",
+                        statusCode = 401,
+                        retryAfterSeconds = null,
+                        code = "unauthenticated",
                     ),
                 )
             } else {
-                val res = RelayRoute.dial(dialer, target.origin, target.relayHostId, target.credential, handshakeTimeoutMs)
-                if (res is RouteDialResult.Failed && res.failure is RouteDialFailure.RelayHttpRefused) {
-                    if (res.failure.statusCode == 429) {
-                        relayCooldown.recordRateLimit(target.origin, res.failure.retryAfterSeconds ?: 60L)
-                    } else if (res.failure.statusCode == 401) {
-                        onRelayUnauthenticated?.invoke(target.origin, target.credential)
+                val remaining = relayCooldown.remainingSeconds(target.origin)
+                if (remaining != null) {
+                    RouteDialResult.Failed(
+                        RouteKind.Relay,
+                        RouteDialFailure.RelayHttpRefused(
+                            statusCode = 429,
+                            retryAfterSeconds = remaining,
+                            code = "rate_limited",
+                        ),
+                    )
+                } else {
+                    val res = RelayRoute.dial(dialer, target.origin, target.relayHostId, target.credential, handshakeTimeoutMs)
+                    if (res is RouteDialResult.Failed && res.failure is RouteDialFailure.RelayHttpRefused) {
+                        if (res.failure.statusCode == 429) {
+                            relayCooldown.recordRateLimit(target.origin, res.failure.retryAfterSeconds ?: 60L)
+                        } else if (res.failure.statusCode == 401) {
+                            onRelayUnauthenticated?.invoke(target.origin, target.credential)
+                        }
                     }
+                    res
                 }
-                res
             }
         }
     }
@@ -1022,6 +1091,9 @@ class HostClient(
     }
 
     companion object {
+        private val globalNextConnectionId = AtomicLong(1L)
+        private val globalNextFrameId = AtomicLong(1L)
+
         internal fun classifyRelayCloseToState(code: Int): HostConnectionState =
             when (val relayCode = RelayCloseCode.fromCode(code)) {
                 RelayCloseCode.Unauthenticated -> HostConnectionState.RelaySignedOut(relayCode)

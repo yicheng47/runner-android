@@ -429,8 +429,8 @@ class Hosts(
     }
 
     /**
-     * Probes higher-priority routes for the currently active host and upgrades seamlessly if one
-     * authenticates.
+     * Probes higher-priority routes for the currently active host and upgrades seamlessly only if
+     * the candidate route is still allowed when it finishes authenticating.
      */
     suspend fun probeHigherRouteForActiveHost(): RouteKind? {
         val client = activeClient ?: return null
@@ -438,7 +438,11 @@ class Hosts(
         val local = localStore.get(fp) ?: return null
         val keys = runCatching { secretStore.getHostKeys(fp) }.getOrNull() ?: return null
         val ordered = buildOrderedTargets(fp, local)
-        return client.probeHigherPriorityRoutes(ordered, keys)
+        return client.probeHigherPriorityRoutes(
+            orderedRoutes = ordered,
+            keys = keys,
+            isRouteStillAllowed = { target -> isRouteCurrentlyAllowed(fp, target) },
+        )
     }
 
     /**
@@ -632,17 +636,45 @@ class Hosts(
         return res.map { it?.hosts.orEmpty() }
     }
 
-    suspend fun forgetComputer(fingerprint: String) = reconcileMutex.withLock {
+    /**
+     * Forgets a paired computer by deleting its saved keys from [SecretStore] BEFORE removing the
+     * local directory row. If secure storage is unavailable, surfaces the failure and keeps the
+     * local entry intact so the user can retry without Hub sync recreating a half-deleted entry.
+     */
+    suspend fun forgetComputer(fingerprint: String): Result<Unit> = reconcileMutex.withLock {
         if (_openSessionsHost.value == fingerprint) {
             closeActiveClientLocked()
             _openSessionsHost.value = null
         }
+        try {
+            secretStore.deleteHostKeys(fingerprint)
+        } catch (err: SecretStoreException) {
+            return@withLock Result.failure(err)
+        }
         localStore.remove(fingerprint)
-        runCatching { secretStore.deleteHostKeys(fingerprint) }
         synchronized(storesLock) {
             hostStores.remove(fingerprint)?.unbindClient(preserveState = false)
         }
         _standbyProbes.update { it - fingerprint }
+        Result.success(Unit)
+    }
+
+    private fun isRouteCurrentlyAllowed(fingerprint: String, target: RouteTarget): Boolean {
+        if (_openSessionsHost.value != fingerprint) return false
+        val local = localStore.get(fingerprint) ?: return false
+        if (local.isTurnedOff) return false
+        val allowed = buildOrderedTargets(fingerprint, local)
+        return allowed.any { candidate ->
+            when {
+                candidate is RouteTarget.Direct && target is RouteTarget.Direct ->
+                    candidate.kind == target.kind && candidate.endpoint == target.endpoint
+                candidate is RouteTarget.Relay && target is RouteTarget.Relay ->
+                    candidate.origin == target.origin &&
+                        candidate.relayHostId == target.relayHostId &&
+                        candidate.credential.value == target.credential.value
+                else -> false
+            }
+        }
     }
 
     private fun createClient(fingerprint: String): HostClient = HostClient(
@@ -657,6 +689,10 @@ class Hosts(
         relayCooldown = relayCooldown,
         onRelayUnauthenticated = { origin, cred ->
             accountStore.onRelayUnauthenticated(origin, cred)
+        },
+        isRelayCredentialValid = { origin, cred ->
+            val current = accountStore.currentCredential()
+            current != null && current.origin == origin && current.credential.value == cred.value
         },
     )
 

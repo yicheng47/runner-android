@@ -67,14 +67,47 @@ class AccountStore(
 ) {
     private val stateLock = Any()
     private val generation = AtomicLong(0L)
-    private val _state = MutableStateFlow<AccountState>(initialState())
-    val state: StateFlow<AccountState> = _state.asStateFlow()
+    private var activeCredential: AccountCredential? = null
+    private val _state: MutableStateFlow<AccountState>
+    val state: StateFlow<AccountState>
+
+    init {
+        val (initialState, initialCred) = loadSavedAccount()
+        activeCredential = initialCred
+        _state = MutableStateFlow(initialState)
+        state = _state.asStateFlow()
+    }
 
     val isSignedIn: Boolean
         get() = _state.value is AccountState.SignedIn
 
-    fun currentCredential(): AccountCredential? =
-        runCatching { secretStore.getAccountCredential() }.getOrNull()
+    /**
+     * Returns the active credential ONLY when [state] is [AccountState.SignedIn] and matches the
+     * in-memory active session. Never returns a credential while [AccountState.SignedOut] or
+     * [AccountState.Enrolling], even if secure storage later recovers or a revoke delete failed.
+     */
+    fun currentCredential(): AccountCredential? = synchronized(stateLock) {
+        currentCredentialLocked()
+    }
+
+    /**
+     * Explicitly attempts to restore a previously saved account credential from [SecretStore]
+     * while signed out (e.g. after transient Keystore unavailability recovers).
+     */
+    fun restoreSavedSession(): Boolean = synchronized(stateLock) {
+        if (_state.value !is AccountState.SignedOut) return false
+        val (loadedState, loadedCred) = loadSavedAccount()
+        if (loadedCred == null) {
+            if (loadedState is AccountState.SignedOut && loadedState.lastError != null) {
+                _state.value = loadedState
+            }
+            return false
+        }
+        activeCredential = loadedCred
+        generation.incrementAndGet()
+        _state.value = loadedState
+        true
+    }
 
     suspend fun startEnrollment(
         clientInfo: ClientEnrollmentInfo,
@@ -82,12 +115,16 @@ class AccountStore(
     ): Result<AccountState.Enrolling> {
         val canonicalOrigin = OriginValidator.canonicalOrigin(origin).getOrElse { err ->
             synchronized(stateLock) {
+                activeCredential = null
                 generation.incrementAndGet()
                 _state.value = AccountState.SignedOut(lastError = err.message)
             }
             return Result.failure(err)
         }
-        val startGen = synchronized(stateLock) { generation.incrementAndGet() }
+        val startGen = synchronized(stateLock) {
+            activeCredential = null
+            generation.incrementAndGet()
+        }
         val resp = service.startClientEnrollment(canonicalOrigin, clientInfo).getOrElse { err ->
             synchronized(stateLock) {
                 if (generation.get() == startGen) {
@@ -158,10 +195,12 @@ class AccountStore(
                     try {
                         secretStore.putAccountCredential(cred)
                     } catch (err: SecretStoreException) {
+                        activeCredential = null
                         generation.incrementAndGet()
                         _state.value = AccountState.SignedOut(lastError = err.message)
                         return Result.failure(err)
                     }
+                    activeCredential = cred
                     generation.incrementAndGet()
                     _state.value = AccountState.SignedIn(
                         origin = cred.origin,
@@ -204,22 +243,16 @@ class AccountStore(
 
     internal suspend fun refreshHostsWithContext(): Result<SyncedAccountHosts?> {
         val (cred, reqGen) = synchronized(stateLock) {
-            val saved = try {
-                secretStore.getAccountCredential()
-            } catch (err: SecretStoreException) {
-                return Result.failure(err)
-            } ?: return Result.success(null)
-            val current = _state.value as? AccountState.SignedIn
-            if (current != null) {
-                _state.value = current.copy(syncing = true, lastError = null)
-            }
-            saved to generation.get()
+            val current = _state.value as? AccountState.SignedIn ?: return Result.success(null)
+            val active = currentCredentialLocked() ?: return Result.success(null)
+            _state.value = current.copy(syncing = true, lastError = null)
+            active to generation.get()
         }
         return service.listAccountHosts(cred.origin, cred.credential)
             .fold(
                 onSuccess = { hosts ->
                     val accepted = synchronized(stateLock) {
-                        if (generation.get() != reqGen || currentCredential() != cred) {
+                        if (generation.get() != reqGen || currentCredentialLocked() != cred) {
                             false
                         } else {
                             val latest = _state.value as? AccountState.SignedIn
@@ -237,13 +270,14 @@ class AccountStore(
                 },
                 onFailure = { err ->
                     synchronized(stateLock) {
-                        if (generation.get() == reqGen && currentCredential() == cred) {
+                        if (generation.get() == reqGen && currentCredentialLocked() == cred) {
                             if (err is HubRpcException && err.code == "unauthenticated") {
-                                runCatching { secretStore.deleteAccountCredential() }
+                                activeCredential = null
                                 generation.incrementAndGet()
                                 _state.value = AccountState.SignedOut(
                                     lastError = "Session revoked. Sign in again to use Relay.",
                                 )
+                                runCatching { secretStore.deleteAccountCredential() }
                             } else {
                                 val latest = _state.value as? AccountState.SignedIn
                                 if (latest != null) {
@@ -262,13 +296,14 @@ class AccountStore(
      * Fenced to [credential] so a late close from a replaced account cannot sign out a new account.
      */
     fun onRelayUnauthenticated(origin: String, credential: Secret) = synchronized(stateLock) {
-        val current = currentCredential() ?: return
+        val current = currentCredentialLocked() ?: return
         if (current.origin == origin && current.credential.value == credential.value) {
-            runCatching { secretStore.deleteAccountCredential() }
+            activeCredential = null
             generation.incrementAndGet()
             _state.value = AccountState.SignedOut(
                 lastError = "Session revoked. Sign in again to use Relay.",
             )
+            runCatching { secretStore.deleteAccountCredential() }
         }
     }
 
@@ -277,13 +312,14 @@ class AccountStore(
      * account state, then attempts server revocation. Preserves all direct-paired computers and keys.
      */
     suspend fun signOut(): Result<Unit> {
-        val cred = synchronized(stateLock) {
+        synchronized(stateLock) {
             val saved = try {
-                secretStore.getAccountCredential()
+                activeCredential ?: secretStore.getAccountCredential()
             } catch (err: SecretStoreException) {
                 return Result.failure(err)
             }
             if (saved == null) {
+                activeCredential = null
                 generation.incrementAndGet()
                 _state.value = AccountState.SignedOut()
                 return Result.success(Unit)
@@ -295,9 +331,9 @@ class AccountStore(
             } catch (err: SecretStoreException) {
                 return Result.failure(err)
             }
+            activeCredential = null
             generation.incrementAndGet()
             _state.value = AccountState.SignedOut()
-            saved
         }
         // Only flush once local state is already signed out.
         return flushPendingSignOuts()
@@ -327,17 +363,26 @@ class AccountStore(
         return lastFailure?.let { Result.failure(it) } ?: Result.success(Unit)
     }
 
-    private fun initialState(): AccountState {
+    private fun currentCredentialLocked(): AccountCredential? {
+        val signedIn = _state.value as? AccountState.SignedIn ?: return null
+        return activeCredential?.takeIf {
+            it.origin == signedIn.origin && it.clientId == signedIn.clientId
+        }
+    }
+
+    private fun loadSavedAccount(): Pair<AccountState, AccountCredential?> {
         val saved = try {
             secretStore.getAccountCredential()
         } catch (err: SecretStoreException) {
-            return AccountState.SignedOut(lastError = err.message)
-        } ?: return AccountState.SignedOut()
-        val canonical = OriginValidator.canonicalOrigin(saved.origin).getOrDefault(saved.origin)
+            return AccountState.SignedOut(lastError = err.message) to null
+        } ?: return AccountState.SignedOut() to null
+        val canonical = OriginValidator.canonicalOrigin(saved.origin).getOrNull()
+            ?: return AccountState.SignedOut(lastError = "Saved account has an invalid origin.") to null
+        val normalized = saved.copy(origin = canonical)
         return AccountState.SignedIn(
-            origin = canonical,
-            clientId = saved.clientId,
-            account = saved.account,
-        )
+            origin = normalized.origin,
+            clientId = normalized.clientId,
+            account = normalized.account,
+        ) to normalized
     }
 }

@@ -4,16 +4,29 @@ import com.wycstudios.runner.android.models.Account
 import com.wycstudios.runner.android.models.Computer
 import com.wycstudios.runner.android.models.DirectEndpoint
 import com.wycstudios.runner.android.models.Fingerprint
+import com.wycstudios.runner.android.models.RELAY_CLIENT_SUBPROTOCOL
 import com.wycstudios.runner.android.models.RouteKind
 import com.wycstudios.runner.android.models.Secret
 import com.wycstudios.runner.android.services.account.AccountService
 import com.wycstudios.runner.android.services.account.HttpJsonResponse
 import com.wycstudios.runner.android.services.account.JsonHttpClient
 import com.wycstudios.runner.android.services.channel.X25519KeyPair
+import com.wycstudios.runner.android.services.connection.WebSocketDialRequest
+import com.wycstudios.runner.android.services.connection.WebSocketDialResult
+import com.wycstudios.runner.android.services.connection.WebSocketDialer
 import com.wycstudios.runner.android.stores.AccountState
 import com.wycstudios.runner.android.stores.AccountStore
+import com.wycstudios.runner.android.stores.Hosts
 import com.wycstudios.runner.android.stores.PreferencesStore
+import com.wycstudios.runner.android.testsupport.FakeRunnerHost
 import com.wycstudios.runner.android.testsupport.InMemorySecretStore
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -25,6 +38,7 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.security.GeneralSecurityException
+import java.util.concurrent.atomic.AtomicInteger
 
 class KeystoreAndDirectoryTest {
 
@@ -192,7 +206,7 @@ class KeystoreAndDirectoryTest {
     }
 
     @Test
-    fun encryptedVaultPreservesCiphertextAndBlocksClobberOnTransientKeystoreFailure() {
+    fun encryptedVaultPreservesCiphertextAndBlocksClobberOnTransientKeystoreFailure(): Unit = runBlocking {
         val dir = tempFolder.newFolder("vault-dir")
         var keystoreUnavailable = false
         val fakeCipher = object : VaultCipher {
@@ -207,9 +221,15 @@ class KeystoreAndDirectoryTest {
             }
         }
         val vault = EncryptedVaultSecretStore(dir, fakeCipher)
+        val fakeHost = FakeRunnerHost()
         val clientKey = X25519KeyPair.generate()
-        val hostKey = X25519KeyPair.generate()
-        val savedKeys = PairedHostKeys.fromRaw(fp1, clientKey.privateKeyCopy(), hostKey.publicKeyCopy(), "2026-12-20T00:00:00Z")
+        fakeHost.allowedClientKeys.add(Fingerprint.encodeKey(clientKey.publicKeyCopy()))
+        val savedKeys = PairedHostKeys.fromRaw(
+            fakeHost.fingerprint,
+            clientKey.privateKeyCopy(),
+            fakeHost.hostKeyPair.publicKeyCopy(),
+            "2026-12-20T00:00:00Z",
+        )
         val savedCred = AccountCredential("https://runner.example", "10", Secret("rhc_" + "a".repeat(43)), Account("jason", "Jason"))
         val pending = PendingSignOut("https://runner.example", Secret("rhc_" + "b".repeat(43)))
 
@@ -223,25 +243,160 @@ class KeystoreAndDirectoryTest {
         // Simulate transient Keystore failure: reads & writes fail with SecretStoreUnavailableException
         // WITHOUT deleting, quarantining, or clobbering existing ciphertext!
         keystoreUnavailable = true
-        assertTrue(runCatching { vault.getHostKeys(fp1) }.exceptionOrNull() is SecretStoreUnavailableException)
+        assertTrue(runCatching { vault.getHostKeys(fakeHost.fingerprint) }.exceptionOrNull() is SecretStoreUnavailableException)
         assertTrue(runCatching { vault.putHostKeys(savedKeys.copy(fingerprint = fp2)) }.exceptionOrNull() is SecretStoreUnavailableException)
         assertTrue(vault.vaultFile.exists())
         assertArrayEquals(originalCiphertext, vault.vaultFile.readBytes())
 
         // AccountStore initialization recovers gracefully without crashing startup.
-        val unusedHttp = object : JsonHttpClient {
-            override suspend fun postJson(url: String, bodyJson: String, bearerToken: Secret?): Result<HttpJsonResponse> =
-                error("should not call")
+        val httpCalls = AtomicInteger(0)
+        var forceList401 = false
+        val recordingHttp = object : JsonHttpClient {
+            override suspend fun postJson(url: String, bodyJson: String, bearerToken: Secret?): Result<HttpJsonResponse> {
+                httpCalls.incrementAndGet()
+                return if (forceList401) {
+                    Result.success(HttpJsonResponse(401, """{"code":"unauthenticated","message":"revoked"}"""))
+                } else {
+                    Result.success(HttpJsonResponse(200, """{"hosts":[]}"""))
+                }
+            }
         }
-        val accountStore = AccountStore(vault, AccountService(unusedHttp))
+        val accountStore = AccountStore(vault, AccountService(recordingHttp))
         assertTrue(accountStore.state.value is AccountState.SignedOut)
         assertNotNull((accountStore.state.value as AccountState.SignedOut).lastError)
 
-        // Once Keystore recovers, every pairing, credential, and pending revocation reads back intact!
+        // Once Keystore recovers, every pairing, credential, and pending revocation reads back intact,
+        // YET while AccountStore still publishes SignedOut, refreshHosts makes ZERO Hub calls and
+        // Hosts makes ZERO Relay dials until explicitly signed in or restored!
         keystoreUnavailable = false
-        assertEquals(savedKeys, vault.getHostKeys(fp1))
+        assertEquals(savedKeys, vault.getHostKeys(fakeHost.fingerprint))
         assertEquals(savedCred, vault.getAccountCredential())
         assertEquals(listOf(pending), vault.getPendingSignOuts())
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val relayDials = AtomicInteger(0)
+            val dialer = object : WebSocketDialer {
+                override suspend fun connect(request: WebSocketDialRequest): WebSocketDialResult {
+                    if (request.url.contains("/relay/client")) relayDials.incrementAndGet()
+                    return WebSocketDialResult.Connected(
+                        fakeHost.acceptConnection(scope),
+                        if (request.url.contains("/relay/client")) RELAY_CLIENT_SUBPROTOCOL else null,
+                    )
+                }
+            }
+            val localStore = LocalComputerStore(tempFolder.newFolder("vault-local")).apply {
+                upsertPaired(
+                    fingerprint = fakeHost.fingerprint,
+                    name = "Studio",
+                    pairedAt = "2026-12-20T00:00:00Z",
+                    relay = RelayRef("42", "https://runner.example"),
+                )
+            }
+            val prefs = PreferencesStore(tempFolder.newFolder("vault-prefs"))
+            val hosts = Hosts(vault, localStore, accountStore, prefs, dialer, scope, closeSettleTimeoutMs = 50L)
+
+            assertNull(accountStore.currentCredential())
+            assertEquals(emptyList<Computer>(), accountStore.refreshHosts().getOrThrow())
+            assertEquals("SignedOut must make 0 Hub list calls after vault recovery", 0, httpCalls.get())
+            assertTrue(hosts.openHost(fakeHost.fingerprint).isFailure)
+            assertEquals("SignedOut must make 0 Relay dials after vault recovery", 0, relayDials.get())
+
+            // Explicit restore transitions back to SignedIn and re-enables Hub + Relay.
+            assertTrue(accountStore.restoreSavedSession())
+            assertTrue(accountStore.state.value is AccountState.SignedIn)
+            accountStore.refreshHosts().getOrThrow()
+            assertEquals(1, httpCalls.get())
+            hosts.openHost(fakeHost.fingerprint).getOrThrow()
+            assertEquals(1, relayDials.get())
+            hosts.openHost(null)
+
+            // Failed vault delete on 401 still transitions to SignedOut and sends 0 Hub/Relay requests after recovery.
+            keystoreUnavailable = true
+            forceList401 = true
+            assertTrue(accountStore.refreshHosts().isFailure)
+            assertTrue(accountStore.state.value is AccountState.SignedOut)
+            assertEquals(2, httpCalls.get())
+
+            keystoreUnavailable = false
+            forceList401 = false
+            assertNotNull("Credential stayed on disk because delete failed during outage", vault.getAccountCredential())
+            assertNull(accountStore.currentCredential())
+            assertEquals(emptyList<Computer>(), accountStore.refreshHosts().getOrThrow())
+            assertEquals("SignedOut must make 0 Hub calls after failed 401 delete", 2, httpCalls.get())
+            assertTrue(hosts.openHost(fakeHost.fingerprint).isFailure)
+            assertEquals("SignedOut must make 0 Relay dials after failed 401 delete", 1, relayDials.get())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun forgetComputerDeletesKeysFirstAndPreventsSyncResurrectionAfterRetry(): Unit = runBlocking {
+        val dir = tempFolder.newFolder("forget-vault")
+        var keystoreUnavailable = false
+        val fakeCipher = object : VaultCipher {
+            override fun encrypt(plaintext: ByteArray): ByteArray {
+                if (keystoreUnavailable) throw GeneralSecurityException("Keystore locked")
+                return ByteArray(plaintext.size) { i -> (plaintext[i].toInt() xor 0x33).toByte() }
+            }
+
+            override fun decrypt(ciphertext: ByteArray): ByteArray {
+                if (keystoreUnavailable) throw GeneralSecurityException("Keystore locked")
+                return ByteArray(ciphertext.size) { i -> (ciphertext[i].toInt() xor 0x33).toByte() }
+            }
+        }
+        val vault = EncryptedVaultSecretStore(dir, fakeCipher)
+        val clientKey = X25519KeyPair.generate()
+        val hostKey = X25519KeyPair.generate()
+        val fp = Fingerprint.derive(hostKey.publicKeyCopy())
+        vault.putHostKeys(PairedHostKeys.fromRaw(fp, clientKey.privateKeyCopy(), hostKey.publicKeyCopy(), "2026-12-20T00:00:00Z"))
+        vault.putAccountCredential(AccountCredential("https://runner.example", "10", Secret("rhc_" + "c".repeat(43)), Account("jason", "Jason")))
+
+        val hubHttp = object : JsonHttpClient {
+            override suspend fun postJson(url: String, bodyJson: String, bearerToken: Secret?): Result<HttpJsonResponse> =
+                Result.success(
+                    HttpJsonResponse(
+                        200,
+                        """{"hosts":[{"id":"42","name":"Studio","fingerprint":"$fp","online":true}]}""",
+                    ),
+                )
+        }
+        val accountStore = AccountStore(vault, AccountService(hubHttp))
+        val localStore = LocalComputerStore(tempFolder.newFolder("forget-local")).apply {
+            upsertPaired(fp, "Studio", "2026-12-20T00:00:00Z", relay = RelayRef("42", "https://runner.example"))
+        }
+        val prefs = PreferencesStore(tempFolder.newFolder("forget-prefs"))
+        val unusedDialer = object : WebSocketDialer {
+            override suspend fun connect(request: WebSocketDialRequest): WebSocketDialResult = error("unused")
+        }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val hosts = Hosts(vault, localStore, accountStore, prefs, unusedDialer, scope)
+
+            // 1. Keystore failure during forget surfaces failure and retains retryable local row.
+            keystoreUnavailable = true
+            val firstAttempt = hosts.forgetComputer(fp)
+            assertTrue(firstAttempt.isFailure)
+            assertTrue(firstAttempt.exceptionOrNull() is SecretStoreUnavailableException)
+            assertNotNull("Local entry must stay retryable when key deletion fails", localStore.get(fp))
+
+            // 2. Recover Keystore, retry forget -> succeeds and removes both key and local row.
+            keystoreUnavailable = false
+            hosts.forgetComputer(fp).getOrThrow()
+            assertNull(localStore.get(fp))
+            assertNull(vault.getHostKeys(fp))
+
+            // 3. Subsequent Hub directory sync must NOT recreate the forgotten computer as paired!
+            hosts.syncAccountHosts().getOrThrow()
+            assertNull(localStore.get(fp))
+            val projected = withTimeout(1_000L) {
+                hosts.computers.first { list -> list.any { it.fingerprint == fp && !it.paired } }
+            }.single { it.fingerprint == fp }
+            assertFalse(projected.paired)
+        } finally {
+            scope.cancel()
+        }
     }
 
     @Test
