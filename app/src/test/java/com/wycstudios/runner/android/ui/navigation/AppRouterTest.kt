@@ -1,5 +1,6 @@
 package com.wycstudios.runner.android.ui.navigation
 
+import com.wycstudios.runner.android.services.keepalive.NotificationDeepLink
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -200,5 +201,72 @@ class AppRouterTest {
         // Fresh confirmation for B completes normally.
         router.onPairingCompleted(fpB, returnToComputerDetail = false, expectedRequestId = confirmB.requestId)
         assertEquals(Destination.Sessions, router.current)
+    }
+
+    @Test
+    fun notificationDeepLinksRouteToTerminalAndMissionAndDeduplicateIntentKeys() {
+        val fp = "2f4b 9d01 38ac 1232 931f"
+        val parsedTerm = NotificationDeepLink.parseFields(
+            kind = NotificationDeepLink.KIND_TERMINAL,
+            hostFingerprint = fp,
+            sessionId = "s-1",
+            tabId = "t-1",
+            missionId = null,
+            agentSessionId = null,
+        )
+        assertEquals(NotificationDeepLink.Terminal(fp, "s-1", "t-1"), parsedTerm)
+
+        val parsedMission = NotificationDeepLink.parseFields(
+            kind = NotificationDeepLink.KIND_MISSION,
+            hostFingerprint = fp,
+            sessionId = null,
+            tabId = null,
+            missionId = "m-1",
+            agentSessionId = "s-coder",
+        )
+        assertEquals(NotificationDeepLink.Mission(fp, "m-1", "s-coder"), parsedMission)
+        assertNull(
+            NotificationDeepLink.parseFields(
+                kind = NotificationDeepLink.KIND_MISSION,
+                hostFingerprint = fp,
+                sessionId = null,
+                tabId = null,
+                missionId = "",
+                agentSessionId = null,
+            ),
+        )
+
+        // Cold start from FirstLaunch deep-links straight to Terminal with Sessions on back stack.
+        val router = AppRouter(hasPairedComputers = false, hasSkippedOnboarding = false)
+        assertTrue(router.handleNotificationDeepLink(parsedTerm!!, intentKey = "notif-1"))
+        assertEquals(
+            listOf(Destination.Sessions, Destination.Terminal(fp, "s-1", "t-1")),
+            router.state.value.backStack,
+        )
+
+        // Replaying the same intentKey does not re-navigate after popping back.
+        assertTrue(router.popBack())
+        assertEquals(Destination.Sessions, router.current)
+        assertFalse(router.handleNotificationDeepLink(parsedTerm, intentKey = "notif-1"))
+        assertEquals(Destination.Sessions, router.current)
+
+        // Warm deep link to Mission agent sets initialAgentSessionId and allocates distinct requestId.
+        assertTrue(router.handleNotificationDeepLink(parsedMission!!, intentKey = "notif-2"))
+        val missionAgentDest = router.current as Destination.Mission
+        assertEquals(fp, missionAgentDest.hostFingerprint)
+        assertEquals("m-1", missionAgentDest.missionId)
+        assertEquals("s-coder", missionAgentDest.initialAgentSessionId)
+        assertTrue(missionAgentDest.requestId > 0L)
+
+        // Deep link to Mission Feed while already on Mission updates requestId and resets initialAgentSessionId to null.
+        val feedTarget = NotificationDeepLink.Mission(fp, "m-1", null)
+        assertTrue(router.handleNotificationDeepLink(feedTarget, intentKey = "notif-3"))
+        val missionFeedDest = router.current as Destination.Mission
+        assertNull(missionFeedDest.initialAgentSessionId)
+        assertTrue(missionFeedDest.requestId > missionAgentDest.requestId)
+
+        // Keep-alive ongoing notification tap preserves current Mission screen when already past FirstLaunch.
+        assertTrue(router.handleNotificationDeepLink(NotificationDeepLink.Sessions, intentKey = "notif-4"))
+        assertEquals(missionFeedDest, router.current)
     }
 }

@@ -11,6 +11,7 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import com.wycstudios.runner.android.services.keepalive.NotificationDeepLink
 import com.wycstudios.runner.android.ui.RunnerShell
 import com.wycstudios.runner.android.ui.theme.RunnerTheme
 import com.wycstudios.runner.android.ui.theme.RunnerThemes
@@ -20,7 +21,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         val container = (application as RunnerApp).container
         if (savedInstanceState == null) {
-            dispatchPairingIntent(intent, container)
+            dispatchIncomingIntent(intent, container)
         }
 
         setContent {
@@ -58,7 +59,32 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         val container = (application as RunnerApp).container
+        dispatchIncomingIntent(intent, container)
+    }
+
+    private fun dispatchIncomingIntent(intent: Intent?, container: RunnerContainer) {
+        if (intent == null || (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return
+        if (dispatchNotificationIntent(intent, container)) return
         dispatchPairingIntent(intent, container)
+    }
+
+    private fun dispatchNotificationIntent(intent: Intent?, container: RunnerContainer): Boolean {
+        val (target, intentKey) = NotificationDeepLink.fromIntent(intent) ?: return false
+        val targetHostFp = when (target) {
+            is NotificationDeepLink.Terminal -> target.hostFingerprint
+            is NotificationDeepLink.Mission -> target.hostFingerprint
+            NotificationDeepLink.Sessions -> null
+        }
+        if (targetHostFp != null && container.localComputerStore.get(targetHostFp) == null) {
+            // Stale notification for a forgotten computer: ignore rather than pushing an unavailable screen.
+            return true
+        }
+        val routed = container.router.handleNotificationDeepLink(target = target, intentKey = intentKey)
+        if (routed && targetHostFp != null) {
+            container.keepAliveController.onUserInitiatedConnect()
+            container.hosts.requestOpenHost(targetHostFp)
+        }
+        return true
     }
 
     private fun dispatchPairingIntent(intent: Intent?, container: RunnerContainer) {

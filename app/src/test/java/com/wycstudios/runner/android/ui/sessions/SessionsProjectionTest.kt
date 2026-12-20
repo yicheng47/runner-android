@@ -1,5 +1,6 @@
 package com.wycstudios.runner.android.ui.sessions
 
+import com.wycstudios.runner.android.ui.missions.MissionPresentation
 import com.wycstudios.runner.android.ui.terminal.TerminalPresentation
 import com.wycstudios.runner.android.models.companion.Ask
 import com.wycstudios.runner.android.models.companion.Catalog
@@ -465,8 +466,8 @@ class SessionsProjectionTest {
         assertTrue(stoppedChatPres.isStopped)
         assertTrue(stoppedChatPres.canToggleRunning)
 
-        // 7. Mission stub: stale overview after create stays neutral; confirmed absence or failed refresh behaves truthfully.
-        val missionStaleCreate = MissionStubPresentation.project(
+        // 7. Mission presentation: stale overview after create stays neutral; confirmed absence or failed refresh behaves truthfully.
+        val missionStaleCreate = MissionPresentation.project(
             overviewLoaded = true,
             missionId = "m-new-1",
             mission = null,
@@ -479,7 +480,7 @@ class SessionsProjectionTest {
         assertEquals(false, missionStaleCreate.isEnded)
         assertEquals(false, missionStaleCreate.canToggleRunning)
 
-        val missionRefreshErr = MissionStubPresentation.project(
+        val missionRefreshErr = MissionPresentation.project(
             overviewLoaded = true,
             missionId = "m-offline-1",
             mission = null,
@@ -491,7 +492,7 @@ class SessionsProjectionTest {
         assertEquals("unavailable", missionRefreshErr.stateLabel)
         assertEquals(false, missionRefreshErr.isEnded)
 
-        val removedMission = MissionStubPresentation.project(
+        val removedMission = MissionPresentation.project(
             overviewLoaded = true,
             missionId = "m-gone-1",
             mission = null,

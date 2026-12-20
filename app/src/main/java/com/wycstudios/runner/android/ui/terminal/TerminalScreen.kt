@@ -52,40 +52,23 @@ internal fun TerminalScreen(
     prefs: AppPreferences,
 ) {
     val colors = RunnerThemeTokens.colors
-    val context = LocalContext.current
-    val clipboard = remember { context.getSystemService<ClipboardManager>() }
     val scope = rememberCoroutineScope()
     val id = destination.sessionId
     val controller = remember(host, id) { host.openTerminal(id) }
-    val view = remember(controller) { TerminalView(context, controller) }
     DisposableEffect(controller) {
         onDispose {
             // Navigation survives Activity recreation. Only a route change ends attachment.
             if (!destination.isSameSession(router.state.value.current)) host.releaseTerminal(id)
         }
     }
-    LaunchedEffect(view) { controller.revision.collect { view.refresh() } }
     val overview by host.overview.collectAsState()
-    // Output drives the View through revision. Recompose chrome only for input and lifecycle changes.
     val state by remember(controller) {
         host.terminals.map { it[id] }.distinctUntilChanged { prior, next ->
             prior?.attached == next?.attached && prior?.controller == next?.controller &&
-                prior?.closedReason == next?.closedReason && prior?.snapshotInProgress == next?.snapshotInProgress &&
-                prior?.draftText == next?.draftText && prior?.clipboardText == next?.clipboardText
+                prior?.closedReason == next?.closedReason && prior?.snapshotInProgress == next?.snapshotInProgress
         }
     }.collectAsState(initial = null)
     val connection by host.connectionState.collectAsState()
-    LifecycleResumeEffect(host) {
-        // A background socket abort can arrive just after resume. Retry once per foreground visit.
-        val retry = scope.launch {
-            val lost = host.connectionState.first { it !is HostConnectionState.Connected }
-            if (lost.canReconnectTerminal() && (lost as? HostConnectionState.Error)?.retryAfterSeconds == null) {
-                onReconnect()
-            }
-        }
-        onPauseOrDispose { retry.cancel() }
-    }
-    val failure by controller.error.collectAsState()
     val session = overview?.sessions?.get(id)
     val tab = overview?.tabs?.firstOrNull { it.id == destination.tabId && id in it.panes.sessionIds() }
         ?: overview?.tabs?.firstOrNull { id in it.panes.sessionIds() }
@@ -98,10 +81,6 @@ internal fun TerminalScreen(
     var panes by remember { mutableStateOf(false) }
     var rename by remember { mutableStateOf<String?>(null) }
     var adding by remember { mutableStateOf(false) }
-    var modifiers by remember { mutableIntStateOf(0) }
-    var draft by rememberSaveable { mutableStateOf(prefs.terminalTypingMode == TerminalTypingMode.Draft) }
-    var opened by rememberSaveable { mutableStateOf(false) }
-    val keyboard = WindowInsets.ime.getBottom(LocalDensity.current) > 0
 
     LaunchedEffect(session, tab) {
         if (session != null) lastSession = session
@@ -112,15 +91,10 @@ internal fun TerminalScreen(
             host.refreshOverview().onSuccess { absent = id !in it.sessions }.onFailure { failed = true }
         }
     }
-    LaunchedEffect(state?.clipboardText) {
-        host.consumeClipboard(id)?.let { clipboard?.setPrimaryClip(ClipData.newPlainText("Terminal", it)) }
-    }
 
     val presentation = TerminalPresentation.project(overview != null, id, session, tab, lastSession, lastTitle, absent, failed)
     val overlay = presentation.overlay(state?.closedReason)
     val online = connection is HostConnectionState.Connected
-    val enabled = online && overlay == null && controller.interactive
-    val shell = presentation.kind == SessionKind.Shell
     val owner = state?.controller
     val readOnly = online && state?.attached == true && owner != Controller.You && overlay == null
 
@@ -142,34 +116,6 @@ internal fun TerminalScreen(
         panes = false
         if (next == id) return
         router.replaceTop(destination.copy(sessionId = next, tabId = tab?.id))
-    }
-
-    fun takeModifiers(): Int = modifiers.also { modifiers = 0 }
-
-    fun press(token: String) {
-        val engine = controller.engine
-        val mods = takeModifiers()
-        val bytes = when (token) {
-            "paste" -> engine.paste(clipboard?.readText(context).orEmpty())
-            "esc" -> engine.key(TerminalKey.Escape, mods)
-            "return" -> engine.key(TerminalKey.Enter, mods)
-            "tab" -> engine.key(TerminalKey.Tab, mods)
-            "up" -> engine.key(TerminalKey.Up, mods)
-            "down" -> engine.key(TerminalKey.Down, mods)
-            "left" -> engine.key(TerminalKey.Left, mods)
-            "right" -> engine.key(TerminalKey.Right, mods)
-            else -> engine.text(token.drop(1).lowercase(), mods or CTRL)
-        }
-        controller.send(bytes)
-    }
-
-    LaunchedEffect(enabled, draft, overlay) {
-        if (overlay != null || (!opened && !prefs.terminalKeyboardOnOpen)) view.keyboard(false)
-        if (enabled && !draft) {
-            view.requestFocus()
-            if (!opened && prefs.terminalKeyboardOnOpen) view.post { view.keyboard(true) }
-            opened = true
-        }
     }
 
     Column(Modifier.fillMaxSize().background(Color(colors.spec.terminal.background))) {
@@ -240,73 +186,20 @@ internal fun TerminalScreen(
             }
         }
         HorizontalDivider(color = colors.line)
-        if (!online || readOnly || failure != null) {
-            Row(Modifier.fillMaxWidth().background(colors.panel).padding(start = 14.dp, end = 6.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                val label = when (owner) {
-                    Controller.Desktop -> "Desktop has control"
-                    is Controller.Browser -> "${owner.name} has control"
-                    else -> "Read only"
-                }
-                val message = when {
-                    connection is HostConnectionState.Connecting -> "Connecting…"
-                    !online -> "Disconnected"
-                    else -> failure ?: label
-                }
-                Text(message, Modifier.weight(1f).padding(vertical = 8.dp),
-                    color = colors.warn, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                if (connection.canReconnectTerminal()) TextButton(onClick = onReconnect) { Text("Reconnect") }
-                if (readOnly) TextButton(onClick = { action { controller.takeControl() } }) { Text("Take control") }
-                if (online && failure != null) TextButton(onClick = {
-                    controller.error.value = null
-                    if (overlay == null) controller.attach()
-                }) { Text(if (state?.attached == true) "Dismiss" else "Retry") }
-            }
-        }
-        Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-            AndroidView(factory = { view }, modifier = Modifier.fillMaxSize(), update = {
-                it.canAttach = state != null && session != null && online && overlay == null && failure == null
-                it.onTap = { view.keyboard(true) }
-                it.onKey = { key, mods -> controller.send(controller.engine.key(key, mods or takeModifiers())) }
-                it.onText = { text, mods -> controller.send(controller.engine.text(text, mods or takeModifiers())) }
-                it.live = enabled && !draft
-                it.configure(prefs, colors.spec)
-                it.viewport()
-            })
-            if (session == null && overlay == null) Text(presentation.title, color = colors.fg2)
-            if (overlay != null) {
-                EndedCard(overlay, online && !busy, onBack = { router.popBack() },
-                    onResume = { action { controller.resume() } })
-            }
-        }
-        if (draft && overlay == null) {
-            val text = state?.draftText.orEmpty()
-            DraftPanel(text, enabled, showKeyboard = opened || prefs.terminalKeyboardOnOpen,
-                onChange = { host.updateDraft(id, it) },
-                onCancel = { draft = false; view.keyboard(false) },
-                onSend = {
-                    val paste = controller.engine.paste(text)
-                    val enter = controller.engine.key(TerminalKey.Enter)
-                    if (paste.isNotEmpty() && enter.isNotEmpty()) {
-                        controller.send(paste + enter, text)
-                        draft = false
-                    } else {
-                        controller.error.value = "Could not encode draft"
-                    }
-                })
-        } else {
-            KeyBar(
-                keys = when {
-                    presentation.status == Status.NeedsYou -> listOf("up", "down", "return", "esc")
-                    shell -> prefs.shellKeyRow
-                    else -> prefs.agentKeyRow
-                },
-                enabled = enabled, docked = keyboard, mods = modifiers,
-                onToggle = { modifiers = modifiers xor it }, onKey = ::press,
-                onDraft = { modifiers = 0; opened = true; draft = true },
-                onKeyboard = { view.keyboard(!keyboard) },
-            )
-        }
+        TerminalPaneBody(
+            host = host,
+            sessionId = id,
+            controller = controller,
+            presentation = presentation,
+            connection = connection,
+            sessionPresent = session != null,
+            prefs = prefs,
+            busy = busy,
+            onReconnect = onReconnect,
+            onAction = ::action,
+            onBackFromEnded = { router.popBack() },
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+        )
     }
 
     if (rename != null) {
@@ -340,6 +233,205 @@ internal fun TerminalScreen(
                     }
                 }) { Text("New shell") }
             }, dismissButton = { TextButton(onClick = { adding = false }) { Text("Cancel") } })
+    }
+}
+
+@Composable
+internal fun TerminalPaneBody(
+    host: HostStore,
+    sessionId: String,
+    controller: com.wycstudios.runner.android.terminal.TerminalController,
+    presentation: TerminalPresentation,
+    connection: HostConnectionState,
+    sessionPresent: Boolean,
+    prefs: AppPreferences,
+    busy: Boolean,
+    onReconnect: () -> Unit,
+    onAction: (suspend () -> Result<Unit>) -> Unit,
+    onBackFromEnded: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = RunnerThemeTokens.colors
+    val context = LocalContext.current
+    val clipboard = remember { context.getSystemService<ClipboardManager>() }
+    val scope = rememberCoroutineScope()
+    val view = remember(controller) { TerminalView(context, controller) }
+    LaunchedEffect(view) { controller.revision.collect { view.refresh() } }
+    DisposableEffect(view) {
+        onDispose { view.keyboard(false) }
+    }
+    // Output drives the View through revision. Recompose chrome only for input and lifecycle changes.
+    val state by remember(controller) {
+        host.terminals.map { it[sessionId] }.distinctUntilChanged { prior, next ->
+            prior?.attached == next?.attached && prior?.controller == next?.controller &&
+                prior?.closedReason == next?.closedReason && prior?.snapshotInProgress == next?.snapshotInProgress &&
+                prior?.draftText == next?.draftText && prior?.clipboardText == next?.clipboardText
+        }
+    }.collectAsState(initial = null)
+    LifecycleResumeEffect(host, sessionId) {
+        // A background socket abort can arrive just after resume. Retry once per foreground visit.
+        val retry = scope.launch {
+            val lost = host.connectionState.first { it !is HostConnectionState.Connected }
+            if (lost.canReconnectTerminal() && (lost as? HostConnectionState.Error)?.retryAfterSeconds == null) {
+                onReconnect()
+            }
+        }
+        onPauseOrDispose { retry.cancel() }
+    }
+    val failure by controller.error.collectAsState()
+    var modifiers by remember(sessionId) { mutableIntStateOf(0) }
+    var draft by rememberSaveable(sessionId) { mutableStateOf(prefs.terminalTypingMode == TerminalTypingMode.Draft) }
+    var opened by rememberSaveable(sessionId) { mutableStateOf(false) }
+    val keyboard = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+
+    LaunchedEffect(state?.clipboardText) {
+        host.consumeClipboard(sessionId)?.let { clipboard?.setPrimaryClip(ClipData.newPlainText("Terminal", it)) }
+    }
+
+    val overlay = presentation.overlay(state?.closedReason)
+    val online = connection is HostConnectionState.Connected
+    val enabled = online && overlay == null && controller.interactive
+    val shell = presentation.kind == SessionKind.Shell
+    val owner = state?.controller
+    val readOnly = online && state?.attached == true && owner != Controller.You && overlay == null
+
+    fun takeModifiers(): Int = modifiers.also { modifiers = 0 }
+
+    fun press(token: String) {
+        val engine = controller.engine
+        val mods = takeModifiers()
+        val bytes = when (token) {
+            "paste" -> engine.paste(clipboard?.readText(context).orEmpty())
+            "esc" -> engine.key(TerminalKey.Escape, mods)
+            "return" -> engine.key(TerminalKey.Enter, mods)
+            "tab" -> engine.key(TerminalKey.Tab, mods)
+            "up" -> engine.key(TerminalKey.Up, mods)
+            "down" -> engine.key(TerminalKey.Down, mods)
+            "left" -> engine.key(TerminalKey.Left, mods)
+            "right" -> engine.key(TerminalKey.Right, mods)
+            else -> engine.text(token.drop(1).lowercase(), mods or CTRL)
+        }
+        controller.send(bytes)
+    }
+
+    LaunchedEffect(enabled, draft, overlay) {
+        if (overlay != null || (!opened && !prefs.terminalKeyboardOnOpen)) view.keyboard(false)
+        if (enabled && !draft) {
+            view.requestFocus()
+            if (!opened && prefs.terminalKeyboardOnOpen) view.post { view.keyboard(true) }
+            opened = true
+        }
+    }
+
+    Column(modifier = modifier.background(Color(colors.spec.terminal.background))) {
+        if (!online || readOnly || failure != null) {
+            Row(
+                Modifier.fillMaxWidth().background(colors.panel).padding(start = 14.dp, end = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                val label = when (owner) {
+                    Controller.Desktop -> "Desktop has control"
+                    is Controller.Browser -> "${owner.name} has control"
+                    else -> "Read only"
+                }
+                val message = when {
+                    connection is HostConnectionState.Connecting -> "Connecting…"
+                    !online -> "Disconnected"
+                    else -> failure ?: label
+                }
+                Text(
+                    message,
+                    Modifier.weight(1f).padding(vertical = 8.dp),
+                    color = colors.warn,
+                    fontSize = 13.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (connection.canReconnectTerminal()) TextButton(onClick = onReconnect) { Text("Reconnect") }
+                if (readOnly) TextButton(onClick = { onAction { controller.takeControl() } }) { Text("Take control") }
+                if (online && failure != null) {
+                    TextButton(
+                        onClick = {
+                            controller.error.value = null
+                            if (overlay == null) controller.attach()
+                        },
+                    ) { Text(if (state?.attached == true) "Dismiss" else "Retry") }
+                }
+            }
+        }
+        Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+            key(controller) {
+                AndroidView(
+                    factory = { view },
+                    modifier = Modifier.fillMaxSize(),
+                    update = {
+                        it.canAttach = state != null && sessionPresent && online && overlay == null && failure == null
+                        it.onTap = { view.keyboard(true) }
+                        it.onKey = { key, mods -> controller.send(controller.engine.key(key, mods or takeModifiers())) }
+                        it.onText = { text, mods -> controller.send(controller.engine.text(text, mods or takeModifiers())) }
+                        it.live = enabled && !draft
+                        it.configure(prefs, colors.spec)
+                        it.viewport()
+                    },
+                )
+            }
+            if (!sessionPresent && overlay == null) Text(presentation.title, color = colors.fg2)
+            if (overlay != null) {
+                EndedCard(
+                    overlay = overlay,
+                    enabled = online && !busy,
+                    onBack = onBackFromEnded,
+                    onResume = { onAction { controller.resume() } },
+                )
+            }
+        }
+        if (draft && overlay == null) {
+            val text = state?.draftText.orEmpty()
+            DraftPanel(
+                text = text,
+                enabled = enabled,
+                showKeyboard = opened || prefs.terminalKeyboardOnOpen,
+                onChange = { host.updateDraft(sessionId, it) },
+                onCancel = { draft = false; view.keyboard(false) },
+                onSend = {
+                    val paste = controller.engine.paste(text)
+                    val enter = controller.engine.key(TerminalKey.Enter)
+                    if (paste.isNotEmpty() && enter.isNotEmpty()) {
+                        controller.send(paste + enter, text)
+                        draft = false
+                    } else {
+                        controller.error.value = "Could not encode draft"
+                    }
+                },
+            )
+        } else {
+            if (presentation.status == Status.NeedsYou && overlay == null) {
+                HorizontalDivider(color = colors.line)
+                Text(
+                    text = "↑ ↓ choose option, return answers.",
+                    color = colors.fg2,
+                    fontSize = 12.sp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(colors.bg)
+                        .padding(horizontal = 14.dp, vertical = 6.dp),
+                )
+            }
+            KeyBar(
+                keys = when {
+                    presentation.status == Status.NeedsYou -> listOf("up", "down", "return", "esc")
+                    shell -> prefs.shellKeyRow
+                    else -> prefs.agentKeyRow
+                },
+                enabled = enabled,
+                docked = keyboard,
+                mods = modifiers,
+                onToggle = { modifiers = modifiers xor it },
+                onKey = ::press,
+                onDraft = { modifiers = 0; opened = true; draft = true },
+                onKeyboard = { view.keyboard(!keyboard) },
+            )
+        }
     }
 }
 
