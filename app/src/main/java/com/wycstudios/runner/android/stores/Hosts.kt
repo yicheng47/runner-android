@@ -28,7 +28,9 @@ import com.wycstudios.runner.android.services.keystore.SecretStore
 import com.wycstudios.runner.android.services.keystore.SecretStoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
@@ -51,6 +53,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.time.Instant
+import kotlin.coroutines.EmptyCoroutineContext
 
 const val LOCAL_NETWORK_PERMISSION_ERROR: String =
     "Local network permission is required to reach this computer over LAN."
@@ -91,6 +94,7 @@ class Hosts(
     private val deferTerminalHandled: Boolean = true,
     val relayCooldown: RelayCooldownTracker = RelayCooldownTracker(clockMs),
     private val canUseLan: () -> Boolean = { true },
+    private val ioDispatcher: CoroutineDispatcher? = null,
 ) {
     private val reconcileMutex = Mutex()
     private val standbyProbeSemaphore = Semaphore(STANDBY_PROBE_CONCURRENCY)
@@ -106,9 +110,10 @@ class Hosts(
         data class ReconcileTurnedOff(val fingerprint: String, val turnedOff: Boolean) : HostIntent()
         data class ReorderRoutes(val fingerprint: String) : HostIntent()
         data class ResetPolicy(val fingerprint: String) : HostIntent()
-        data object OnLanPermissionGranted : HostIntent()
+        class OnLanPermissionGranted : HostIntent()
     }
 
+    private val policyWriteChannel = Channel<Pair<() -> Unit, HostIntent>>(capacity = Channel.UNLIMITED)
     private val intentChannel = Channel<HostIntent>(capacity = Channel.UNLIMITED)
     private val dialLock = Any()
     private var inFlightDialJob: Job? = null
@@ -140,6 +145,9 @@ class Hosts(
                 .collect {
                     reconcileActiveHost()
                 }
+        }
+        scope.launch(ioDispatcher ?: EmptyCoroutineContext) {
+            processPolicyWrites()
         }
         scope.launch {
             processIntentQueue()
@@ -191,8 +199,9 @@ class Hosts(
 
     /**
      * Application-scoped serialized host transition and route-edit entry points.
-     * Local route writes persist synchronously before queueing network reconciliation so rapid
-     * edits never drop writes and route reorders never cancel an in-flight dial.
+     * Local route writes persist off the UI thread on [policyWriteChannel] in strict FIFO order
+     * before queueing network reconciliation so rapid edits never drop writes, UI switches never
+     * stall on disk I/O or slow network dials, and route reorders never cancel an in-flight dial.
      */
     fun requestOpenHost(fingerprint: String?): Job {
         val gen = synchronized(dialLock) {
@@ -201,7 +210,7 @@ class Hosts(
             }
             ++latestOpenGeneration
         }
-        return enqueueIntent(HostIntent.OpenHost(fingerprint, gen))
+        return enqueuePolicyWrite(HostIntent.OpenHost(fingerprint, gen)) {}
     }
 
     fun requestEnsureOpenHost(): Job = synchronized(dialLock) {
@@ -212,38 +221,38 @@ class Hosts(
         if (_openSessionsHost.value != null) {
             return@synchronized inFlightDialJob ?: CompletableDeferred(Unit)
         }
-        enqueueIntent(HostIntent.EnsureOpen(latestOpenGeneration)).also { pendingEnsureOpenJob = it }
+        enqueuePolicyWrite(HostIntent.EnsureOpen(latestOpenGeneration)) {}.also { pendingEnsureOpenJob = it }
     }
 
-    fun requestSetRouteEnabled(fingerprint: String, route: RouteKind, enabled: Boolean): Job {
-        localStore.setRouteEnabled(fingerprint, route, enabled)
-        if (!enabled) {
-            pruneStandbyProbeForDisabledRoute(fingerprint, route)
+    fun requestSetRouteEnabled(fingerprint: String, route: RouteKind, enabled: Boolean): Job =
+        enqueuePolicyWrite(HostIntent.ReconcileRouteChange(fingerprint, enabled)) {
+            localStore.setRouteEnabled(fingerprint, route, enabled)
+            if (!enabled) {
+                pruneStandbyProbeForDisabledRoute(fingerprint, route)
+            }
         }
-        return enqueueIntent(HostIntent.ReconcileRouteChange(fingerprint, enabled))
-    }
 
-    fun requestSetTurnedOff(fingerprint: String, turnedOff: Boolean): Job {
-        localStore.setTurnedOff(fingerprint, turnedOff)
-        if (turnedOff) {
-            _standbyProbes.update { it - fingerprint }
-            cancelInFlightDial(onlyIfTarget = fingerprint)
+    fun requestSetTurnedOff(fingerprint: String, turnedOff: Boolean): Job =
+        enqueuePolicyWrite(HostIntent.ReconcileTurnedOff(fingerprint, turnedOff)) {
+            localStore.setTurnedOff(fingerprint, turnedOff)
+            if (turnedOff) {
+                _standbyProbes.update { it - fingerprint }
+                cancelInFlightDial(onlyIfTarget = fingerprint)
+            }
         }
-        return enqueueIntent(HostIntent.ReconcileTurnedOff(fingerprint, turnedOff))
-    }
 
-    fun requestReorderRoutes(fingerprint: String, order: List<RouteKind>): Job {
-        localStore.setRouteOrder(fingerprint, order)
-        return enqueueIntent(HostIntent.ReorderRoutes(fingerprint))
-    }
+    fun requestReorderRoutes(fingerprint: String, order: List<RouteKind>): Job =
+        enqueuePolicyWrite(HostIntent.ReorderRoutes(fingerprint)) {
+            localStore.setRouteOrder(fingerprint, order)
+        }
 
-    fun requestResetRoutePolicy(fingerprint: String): Job {
-        localStore.setRoutePolicy(fingerprint, null)
-        return enqueueIntent(HostIntent.ResetPolicy(fingerprint))
-    }
+    fun requestResetRoutePolicy(fingerprint: String): Job =
+        enqueuePolicyWrite(HostIntent.ResetPolicy(fingerprint)) {
+            localStore.setRoutePolicy(fingerprint, null)
+        }
 
     fun requestOnLocalNetworkPermissionGranted(): Job =
-        enqueueIntent(HostIntent.OnLanPermissionGranted)
+        enqueuePolicyWrite(HostIntent.OnLanPermissionGranted()) {}
 
     fun requestProbeStandbyHosts(): Job = scope.launch {
         probeStandbyHosts()
@@ -253,9 +262,21 @@ class Hosts(
         syncAccountHosts()
     }
 
-    private fun enqueueIntent(intent: HostIntent): Job {
-        intentChannel.trySend(intent)
+    private fun enqueuePolicyWrite(intent: HostIntent, write: () -> Unit): Job {
+        policyWriteChannel.trySend(write to intent)
         return intent.done
+    }
+
+    private suspend fun processPolicyWrites() {
+        for ((write, intent) in policyWriteChannel) {
+            try {
+                write()
+                intentChannel.trySend(intent)
+            } catch (err: Throwable) {
+                intent.done.completeExceptionally(err)
+                if (err is CancellationException) throw err
+            }
+        }
     }
 
     private fun cancelInFlightDial(onlyIfTarget: String? = null) {
@@ -270,11 +291,12 @@ class Hosts(
     }
 
     private suspend fun runTrackableDial(targetFp: String?, block: suspend () -> Unit) {
-        val job = scope.launch { block() }
+        val job = scope.launch(start = CoroutineStart.LAZY) { block() }
         synchronized(dialLock) {
             inFlightDialTarget = targetFp
             inFlightDialJob = job
         }
+        job.start()
         try {
             job.join()
         } finally {
@@ -312,12 +334,14 @@ class Hosts(
                     }
                     is HostIntent.ReconcileRouteChange -> {
                         if (_openSessionsHost.value == intent.fingerprint) {
-                            reconcileActiveHost()
-                            if (intent.enabled) {
-                                if (activeClient == null) {
-                                    runTrackableDial(intent.fingerprint) { openHost(intent.fingerprint) }
-                                } else {
-                                    probeHigherRouteForActiveHost()
+                            runTrackableDial(intent.fingerprint) {
+                                reconcileActiveHost()
+                                if (intent.enabled && !localStore.isTurnedOff(intent.fingerprint)) {
+                                    if (activeClient == null) {
+                                        openHost(intent.fingerprint)
+                                    } else {
+                                        probeHigherRouteForActiveHost()
+                                    }
                                 }
                             }
                         }
@@ -326,39 +350,47 @@ class Hosts(
                         if (_openSessionsHost.value == intent.fingerprint) {
                             if (intent.turnedOff) {
                                 reconcileActiveHost()
-                            } else if (activeClient == null) {
+                            } else if (activeClient == null && !localStore.isTurnedOff(intent.fingerprint)) {
                                 runTrackableDial(intent.fingerprint) { openHost(intent.fingerprint) }
                             }
                         }
                     }
                     is HostIntent.ReorderRoutes -> {
-                        if (_openSessionsHost.value == intent.fingerprint && activeClient != null) {
-                            probeHigherRouteForActiveHost()
+                        if (_openSessionsHost.value == intent.fingerprint &&
+                            activeClient != null &&
+                            !localStore.isTurnedOff(intent.fingerprint)
+                        ) {
+                            runTrackableDial(intent.fingerprint) {
+                                probeHigherRouteForActiveHost()
+                            }
                         }
                     }
                     is HostIntent.ResetPolicy -> {
                         if (_openSessionsHost.value == intent.fingerprint) {
-                            reconcileActiveHost()
-                            if (activeClient == null) {
-                                runTrackableDial(intent.fingerprint) { openHost(intent.fingerprint) }
-                            } else {
-                                probeHigherRouteForActiveHost()
+                            runTrackableDial(intent.fingerprint) {
+                                reconcileActiveHost()
+                                if (!localStore.isTurnedOff(intent.fingerprint)) {
+                                    if (activeClient == null) {
+                                        openHost(intent.fingerprint)
+                                    } else {
+                                        probeHigherRouteForActiveHost()
+                                    }
+                                }
                             }
                         }
                     }
                     is HostIntent.OnLanPermissionGranted -> {
                         val fp = _openSessionsHost.value
-                        if (fp != null) {
-                            val local = localStore.get(fp)
-                            if (local != null && !local.isTurnedOff) {
+                        if (fp != null && !localStore.isTurnedOff(fp)) {
+                            runTrackableDial(fp) {
                                 if (activeClient == null || activeClient?.state?.value !is HostConnectionState.Connected) {
-                                    runTrackableDial(fp) { openHost(fp) }
+                                    openHost(fp)
                                 } else {
                                     probeHigherRouteForActiveHost()
                                 }
                             }
                         }
-                        probeStandbyHosts()
+                        requestProbeStandbyHosts()
                     }
                 }
             } finally {

@@ -63,6 +63,7 @@ class RunnerApp : Application() {
             dialer = dialer,
             scope = appScope,
             canUseLan = { LocalNetworkPermission.hasGrant(this) },
+            ioDispatcher = Dispatchers.IO,
         )
         val router = AppRouter(
             hasPairedComputers = localComputerStore.current.computers.isNotEmpty(),

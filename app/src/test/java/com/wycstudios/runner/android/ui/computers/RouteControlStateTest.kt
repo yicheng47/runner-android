@@ -655,29 +655,52 @@ class RouteControlStateTest {
 
             val lanDialStarted = CompletableDeferred<Unit>()
             val allowLanFinish = CompletableDeferred<Unit>()
+            val allowTailscale = AtomicBoolean(false)
             val dialer = object : WebSocketDialer {
-                override suspend fun connect(request: WebSocketDialRequest): WebSocketDialResult {
-                    if (request.url.contains("192.168.1.42") && !allowLanFinish.isCompleted) {
-                        lanDialStarted.complete(Unit)
-                        allowLanFinish.await()
+                override suspend fun connect(request: WebSocketDialRequest): WebSocketDialResult = when {
+                    request.url.contains("192.168.1.42") -> {
+                        if (!allowLanFinish.isCompleted) {
+                            lanDialStarted.complete(Unit)
+                            allowLanFinish.await()
+                        }
+                        WebSocketDialResult.Connected(host.acceptConnection(scope))
                     }
-                    return WebSocketDialResult.Connected(host.acceptConnection(scope))
+                    request.url.contains("studio.tail.ts.net") -> {
+                        if (!allowTailscale.get()) {
+                            WebSocketDialResult.Failed(
+                                ConnectException("Tailscale temporarily refused"),
+                                DirectProbeFailureKind.ConnectionRefused,
+                            )
+                        } else {
+                            WebSocketDialResult.Connected(host.acceptConnection(scope))
+                        }
+                    }
+                    else -> WebSocketDialResult.Failed(
+                        ConnectException("Unexpected route"),
+                        DirectProbeFailureKind.ConnectionRefused,
+                    )
                 }
             }
             val hosts = Hosts(secrets, localStore, accountStore, prefs, dialer, scope)
 
-            // 1. Start delayed open (LAN is priority 1) and reorder to Tailscale-first WHILE dial is pending.
+            // 1. Start delayed open: Tailscale fails deterministically on the initial race while LAN is
+            // gated, so openJob is guaranteed active until allowLanFinish is released.
             val openJob = hosts.requestOpenHost(host.fingerprint)
             withTimeout(3_000L) { lanDialStarted.await() }
+            assertTrue(openJob.isActive)
+
+            allowTailscale.set(true)
             val reorderJob = hosts.requestReorderRoutes(
                 host.fingerprint,
                 listOf(RouteKind.Tailscale, RouteKind.Lan, RouteKind.Relay),
             )
-            // Reorder persisted immediately without cancelling the pending dial.
-            assertEquals(
-                listOf(RouteKind.Tailscale, RouteKind.Lan, RouteKind.Relay),
-                localStore.get(host.fingerprint)?.routeOverride?.order,
-            )
+            // Policy write persists off-thread without waiting for or cancelling the pending LAN dial.
+            withTimeout(3_000L) {
+                localStore.directory.first { dir ->
+                    dir.computers[host.fingerprint]?.routeOverride?.order ==
+                        listOf(RouteKind.Tailscale, RouteKind.Lan, RouteKind.Relay)
+                }
+            }
             assertTrue(openJob.isActive)
 
             allowLanFinish.complete(Unit)
@@ -693,16 +716,16 @@ class RouteControlStateTest {
             }
             assertEquals(RouteKind.Tailscale, (upgraded.second as HostConnectionState.Connected).route)
 
-            // 2. Rapid successive independent switches never lose the first write.
+            // 2. Two back-to-back actual policy changes (disabling both Tailscale and Relay, both
+            // previously enabled) serialize without dropping either write and fail over to LAN.
             val j1 = hosts.requestSetRouteEnabled(host.fingerprint, RouteKind.Tailscale, enabled = false)
-            val j2 = hosts.requestSetRouteEnabled(host.fingerprint, RouteKind.Lan, enabled = true)
+            val j2 = hosts.requestSetRouteEnabled(host.fingerprint, RouteKind.Relay, enabled = false)
             withTimeout(5_000L) {
                 j1.join()
                 j2.join()
             }
-            val disabled = localStore.get(host.fingerprint)?.routeOverride?.disabled.orEmpty()
-            assertTrue(RouteKind.Tailscale in disabled)
-            assertFalse(RouteKind.Lan in disabled)
+            val disabled = localStore.get(host.fingerprint)?.routeOverride?.disabled.orEmpty().toSet()
+            assertEquals(setOf(RouteKind.Tailscale, RouteKind.Relay), disabled)
             val settledLan = withTimeout(5_000L) {
                 hosts.activeConnectionState.first {
                     val conn = it.second as? HostConnectionState.Connected
@@ -710,6 +733,122 @@ class RouteControlStateTest {
                 }
             }
             assertEquals(RouteKind.Lan, (settledLan.second as HostConnectionState.Connected).route)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun turningOffComputerDuringBlockedRouteUpgradeAndReconnectClosesActiveSocketImmediately(): Unit = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val host = FakeRunnerHost(welcome = Welcome(1, "Mac Studio", "0.22.0", "macos"))
+            val secrets = InMemorySecretStore()
+            secrets.putHostKeys(pairKeysFor(host))
+            val dataDir = tempFolder.newFolder("blocked-upgrade-turnoff")
+            val localStore = LocalComputerStore(dataDir)
+            localStore.upsertPaired(
+                fingerprint = host.fingerprint,
+                name = "Mac Studio",
+                pairedAt = "2026-12-20T00:00:00Z",
+                lan = DirectEndpoint("192.168.1.90", 41920),
+                tailscale = DirectEndpoint("studio.tail.ts.net", 41920),
+            )
+            // Start with Tailscale prioritized above LAN so initial open connects over Tailscale.
+            localStore.setRouteOrder(
+                host.fingerprint,
+                listOf(RouteKind.Tailscale, RouteKind.Lan, RouteKind.Relay),
+            )
+            val prefs = PreferencesStore(dataDir)
+            val accountStore = AccountStore(secrets, AccountService(unusedHttp))
+
+            val lanProbeStartedRef = java.util.concurrent.atomic.AtomicReference<CompletableDeferred<Unit>?>(null)
+            val releaseLanProbe = CompletableDeferred<Unit>()
+            val dialer = object : WebSocketDialer {
+                override suspend fun connect(request: WebSocketDialRequest): WebSocketDialResult = when {
+                    request.url.contains("studio.tail.ts.net") ->
+                        WebSocketDialResult.Connected(host.acceptConnection(scope))
+                    request.url.contains("192.168.1.90") -> {
+                        lanProbeStartedRef.get()?.complete(Unit)
+                        releaseLanProbe.await()
+                        WebSocketDialResult.Failed(
+                            ConnectException("LAN unreachable"),
+                            DirectProbeFailureKind.ConnectionRefused,
+                        )
+                    }
+                    else -> WebSocketDialResult.Failed(
+                        ConnectException("Unexpected route"),
+                        DirectProbeFailureKind.ConnectionRefused,
+                    )
+                }
+            }
+            val hosts = Hosts(secrets, localStore, accountStore, prefs, dialer, scope)
+
+            // 1. Connect on Tailscale.
+            withTimeout(5_000L) { hosts.requestOpenHost(host.fingerprint).join() }
+            val connectedTs = withTimeout(5_000L) {
+                hosts.activeConnectionState.first {
+                    val conn = it.second as? HostConnectionState.Connected
+                    it.first == host.fingerprint && conn != null && conn.route == RouteKind.Tailscale
+                }
+            }
+            assertEquals(RouteKind.Tailscale, (connectedTs.second as HostConnectionState.Connected).route)
+            assertTrue(hosts.activeHostClient() != null)
+
+            // 2. Move unreachable LAN above Tailscale; wait until probeHigherRouteForActiveHost() blocks on LAN.
+            val upgradeProbeStarted = CompletableDeferred<Unit>()
+            lanProbeStartedRef.set(upgradeProbeStarted)
+            val reorderJob = hosts.requestReorderRoutes(
+                host.fingerprint,
+                listOf(RouteKind.Lan, RouteKind.Tailscale, RouteKind.Relay),
+            )
+            withTimeout(3_000L) { upgradeProbeStarted.await() }
+
+            // 3. Turn the computer off while the LAN upgrade probe is still suspended.
+            // Must cancel the probe and close the active Tailscale client BEFORE releaseLanProbe completes.
+            val turnOffJob = hosts.requestSetTurnedOff(host.fingerprint, turnedOff = true)
+            withTimeout(3_000L) {
+                turnOffJob.join()
+                reorderJob.join()
+            }
+            assertFalse(releaseLanProbe.isCompleted)
+            assertTrue(localStore.isTurnedOff(host.fingerprint))
+            assertNull(hosts.activeHostClient())
+            assertEquals(null to HostConnectionState.Disconnected, hosts.activeConnectionState.value)
+
+            // 4. Turn back on (Tailscale connects in the race), then disable Tailscale so reconcileActiveHost
+            // starts dialing the blocked LAN fallback; Turning off cancels that reconnect immediately too.
+            lanProbeStartedRef.set(null)
+            withTimeout(5_000L) { hosts.requestSetTurnedOff(host.fingerprint, turnedOff = false).join() }
+            withTimeout(5_000L) {
+                hosts.activeConnectionState.first {
+                    val conn = it.second as? HostConnectionState.Connected
+                    it.first == host.fingerprint && conn != null && conn.route == RouteKind.Tailscale
+                }
+            }
+
+            val fallbackProbeStarted = CompletableDeferred<Unit>()
+            lanProbeStartedRef.set(fallbackProbeStarted)
+            val disableTsJob = hosts.requestSetRouteEnabled(host.fingerprint, RouteKind.Tailscale, enabled = false)
+            withTimeout(3_000L) { fallbackProbeStarted.await() }
+
+            val secondTurnOffJob = hosts.requestSetTurnedOff(host.fingerprint, turnedOff = true)
+            withTimeout(3_000L) {
+                secondTurnOffJob.join()
+                disableTsJob.join()
+            }
+            assertFalse(releaseLanProbe.isCompleted)
+            assertNull(hosts.activeHostClient())
+            assertEquals(null to HostConnectionState.Disconnected, hosts.activeConnectionState.value)
+
+            // 5. Repeated OnLanPermissionGranted calls return distinct Job completions.
+            val permJob1 = hosts.requestOnLocalNetworkPermissionGranted()
+            val permJob2 = hosts.requestOnLocalNetworkPermissionGranted()
+            assertTrue(permJob1 !== permJob2)
+            withTimeout(3_000L) {
+                permJob1.join()
+                permJob2.join()
+            }
         } finally {
             scope.cancel()
         }
