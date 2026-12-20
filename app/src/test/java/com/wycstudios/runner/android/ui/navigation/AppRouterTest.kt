@@ -1,0 +1,105 @@
+package com.wycstudios.runner.android.ui.navigation
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.util.Base64
+
+class AppRouterTest {
+
+    private val validSecret = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(24) { 0x5A })
+    private val validUri = "runner://pair?v=1&fp=2f4b9d0138ac1232931f&k=$validSecret&n=Mac+Studio&lan=192.168.1.42"
+
+    @Test
+    fun initialRootRespectsPairedAndSkippedState() {
+        assertEquals(
+            Destination.FirstLaunch,
+            AppRouter(hasPairedComputers = false, hasSkippedOnboarding = false).current,
+        )
+        assertEquals(
+            Destination.Sessions,
+            AppRouter(hasPairedComputers = false, hasSkippedOnboarding = true).current,
+        )
+        assertEquals(
+            Destination.Sessions,
+            AppRouter(hasPairedComputers = true, hasSkippedOnboarding = false).current,
+        )
+    }
+
+    @Test
+    fun skipOnboardingTransitionsToSessionsRoot() {
+        val router = AppRouter(hasPairedComputers = false, hasSkippedOnboarding = false)
+        router.skipOnboarding()
+        assertEquals(Destination.Sessions, router.current)
+        assertFalse(router.state.value.canGoBack)
+    }
+
+    @Test
+    fun deepLinkOpensConfirmPairingDeduplicatesIntentKeyAndRedactsErrors() {
+        val router = AppRouter(hasPairedComputers = false, hasSkippedOnboarding = false)
+
+        val first = router.handlePairingDeepLink(validUri, intentKey = "intent-1")
+        assertTrue(first.isSuccess)
+        val confirm = router.current as Destination.ConfirmPairingLink
+        assertEquals("2f4b 9d01 38ac 1232 931f", confirm.link.fingerprint)
+        assertEquals("Mac Studio", confirm.link.name)
+
+        // Popping back and replaying the same intentKey (e.g. Activity recreation) does not re-open.
+        assertTrue(router.popBack())
+        assertEquals(Destination.FirstLaunch, router.current)
+        router.handlePairingDeepLink(validUri, intentKey = "intent-1")
+        assertEquals(Destination.FirstLaunch, router.current)
+
+        // Invalid deep link sets a redacted error without leaking secret k=.
+        val badUri = "runner://pair?v=99&fp=2f4b9d0138ac1232931f&k=$validSecret&lan=192.168.1.42"
+        val badRes = router.handlePairingDeepLink(badUri, intentKey = "intent-2")
+        assertTrue(badRes.isFailure)
+        val err = router.state.value.deepLinkError
+        assertNotNull(err)
+        assertFalse(err!!.contains(validSecret))
+        router.clearDeepLinkError()
+        assertNull(router.state.value.deepLinkError)
+    }
+
+    @Test
+    fun pairingCompletionAndSessionsStateTransitionsWorkCleanly() {
+        val router = AppRouter(hasPairedComputers = true, hasSkippedOnboarding = false)
+        val fp = "2f4b 9d01 38ac 1232 931f"
+
+        // Re-pair from ComputerDetail returns to ComputerDetail cleanly.
+        router.navigate(Destination.SettingsIndex)
+        router.navigate(Destination.Computers)
+        router.navigate(Destination.ComputerDetail(fp))
+        router.navigate(Destination.QrScanner(expectedFingerprint = fp))
+        router.onPairingCompleted(fp, returnToComputerDetail = true)
+        assertEquals(Destination.ComputerDetail(fp), router.current)
+
+        // Normal pairing resets to Sessions root.
+        router.onPairingCompleted(fp, returnToComputerDetail = false)
+        assertEquals(Destination.Sessions, router.current)
+
+        // View switcher, search, project expand/collapse, and mission rollup toggles.
+        router.setSessionsView(SessionsView.Active)
+        assertEquals(SessionsView.Active, router.state.value.sessionsView)
+
+        router.openSearch()
+        router.setSearchQuery("runner")
+        assertTrue(router.state.value.searchActive)
+        assertEquals("runner", router.state.value.searchQuery)
+
+        router.toggleProjectCollapsed("p1")
+        assertTrue("p1" in router.state.value.collapsedProjects)
+        router.expandProject("p1")
+        assertEquals(SessionsView.Projects, router.state.value.sessionsView)
+        assertFalse(router.state.value.searchActive)
+        assertFalse("p1" in router.state.value.collapsedProjects)
+
+        router.toggleRollupExpanded("tab:t1")
+        assertTrue("tab:t1" in router.state.value.expandedRollups)
+        router.toggleRollupExpanded("tab:t1")
+        assertFalse("tab:t1" in router.state.value.expandedRollups)
+    }
+}

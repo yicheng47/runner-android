@@ -88,6 +88,7 @@ class Hosts(
     val openSessionsHost: StateFlow<String?> = _openSessionsHost.asStateFlow()
 
     private val _activeConnection = MutableStateFlow<Pair<String?, HostConnectionState>>(null to HostConnectionState.Disconnected)
+    val activeConnectionState: StateFlow<Pair<String?, HostConnectionState>> = _activeConnection.asStateFlow()
     private val _standbyProbes = MutableStateFlow<Map<String, StandbyProbeSnapshot>>(emptyMap())
 
     @Volatile
@@ -603,18 +604,48 @@ class Hosts(
         localStore.setRouteEnabled(fingerprint, route, enabled)
         if (_openSessionsHost.value == fingerprint) {
             reconcileActiveHost()
+            if (enabled) {
+                if (activeClient == null) {
+                    openHost(fingerprint)
+                } else {
+                    probeHigherRouteForActiveHost()
+                }
+            }
         }
     }
 
     suspend fun setTurnedOff(fingerprint: String, turnedOff: Boolean) {
         localStore.setTurnedOff(fingerprint, turnedOff)
-        if (turnedOff && _openSessionsHost.value == fingerprint) {
-            reconcileActiveHost()
+        if (_openSessionsHost.value == fingerprint) {
+            if (turnedOff) {
+                reconcileActiveHost()
+            } else if (activeClient == null) {
+                openHost(fingerprint)
+            }
         }
     }
 
     fun setRouteOrder(fingerprint: String, order: List<RouteKind>) {
         localStore.setRouteOrder(fingerprint, order)
+    }
+
+    suspend fun reorderRoutes(fingerprint: String, order: List<RouteKind>) {
+        localStore.setRouteOrder(fingerprint, order)
+        if (_openSessionsHost.value == fingerprint && activeClient != null) {
+            probeHigherRouteForActiveHost()
+        }
+    }
+
+    suspend fun resetRoutePolicy(fingerprint: String) {
+        localStore.setRoutePolicy(fingerprint, null)
+        if (_openSessionsHost.value == fingerprint) {
+            reconcileActiveHost()
+            if (activeClient == null) {
+                openHost(fingerprint)
+            } else {
+                probeHigherRouteForActiveHost()
+            }
+        }
     }
 
     suspend fun syncAccountHosts(): Result<List<Computer>> {

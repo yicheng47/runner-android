@@ -1,6 +1,7 @@
 package com.wycstudios.runner.android.stores
 
 import com.wycstudios.runner.android.models.companion.ActionRequest
+import com.wycstudios.runner.android.models.companion.ActionTarget
 import com.wycstudios.runner.android.models.companion.AnswerRequest
 import com.wycstudios.runner.android.models.companion.AttachRequest
 import com.wycstudios.runner.android.models.companion.AttachResult
@@ -16,20 +17,26 @@ import com.wycstudios.runner.android.models.companion.FeedAppended
 import com.wycstudios.runner.android.models.companion.FeedEntry
 import com.wycstudios.runner.android.models.companion.FeedPage
 import com.wycstudios.runner.android.models.companion.FeedRequest
+import com.wycstudios.runner.android.models.companion.FolderPage
 import com.wycstudios.runner.android.models.companion.HostMessage
 import com.wycstudios.runner.android.models.companion.InputRequest
+import com.wycstudios.runner.android.models.companion.MissionCreatedResult
 import com.wycstudios.runner.android.models.companion.MissionRequest
+import com.wycstudios.runner.android.models.companion.MissionResumedResult
 import com.wycstudios.runner.android.models.companion.Output
 import com.wycstudios.runner.android.models.companion.Overview
 import com.wycstudios.runner.android.models.companion.OverviewRequest
 import com.wycstudios.runner.android.models.companion.PostRequest
+import com.wycstudios.runner.android.models.companion.ProjectCreatedResult
 import com.wycstudios.runner.android.models.companion.Resized
+import com.wycstudios.runner.android.models.companion.SessionCreatedResult
 import com.wycstudios.runner.android.models.companion.SessionRequest
 import com.wycstudios.runner.android.models.companion.Snapshot
 import com.wycstudios.runner.android.models.companion.StatusPush
 import com.wycstudios.runner.android.models.companion.TerminalBytes
 import com.wycstudios.runner.android.models.companion.ViewportRequest
 import com.wycstudios.runner.android.models.companion.Welcome
+import com.wycstudios.runner.android.models.companion.WorktreeSpec
 import com.wycstudios.runner.android.models.companion.terminalChunks
 import com.wycstudios.runner.android.services.connection.HostClient
 import com.wycstudios.runner.android.services.connection.HostConnectionState
@@ -339,6 +346,166 @@ class HostStore(
             .mapCatching { element ->
                 CompanionJson.decodeFromJsonElement<Catalog>(element).also { _catalog.value = it }
             }
+    }
+
+    suspend fun ping(): Result<Int> {
+        val client = boundClient ?: return Result.failure(IllegalStateException("Host is not connected."))
+        return client.ping()
+    }
+
+    suspend fun listFolders(path: String? = null): Result<FolderPage> {
+        val client = boundClient ?: return Result.failure(IllegalStateException("Host is not connected."))
+        return client.request { id -> ClientMessage.Action(ActionRequest.Folders(id = id, path = path)) }
+            .mapCatching { element -> CompanionJson.decodeFromJsonElement<FolderPage>(element) }
+    }
+
+    suspend fun startChat(
+        role: String? = null,
+        runtime: String? = null,
+        model: String? = null,
+        effort: String? = null,
+        speed: String? = null,
+        project: String? = null,
+        cwd: String? = null,
+        worktree: WorktreeSpec? = null,
+        cols: Int = 80,
+        rows: Int = 24,
+    ): Result<SessionCreatedResult> {
+        val client = boundClient ?: return Result.failure(IllegalStateException("Host is not connected."))
+        return client.request { id ->
+            ClientMessage.Action(
+                ActionRequest.StartChat(
+                    id = id,
+                    role = role,
+                    runtime = runtime,
+                    model = model,
+                    effort = effort,
+                    speed = speed,
+                    project = project,
+                    cwd = cwd,
+                    worktree = worktree,
+                    cols = cols,
+                    rows = rows,
+                ),
+            )
+        }.mapCatching { element -> CompanionJson.decodeFromJsonElement<SessionCreatedResult>(element) }
+    }
+
+    suspend fun startShell(
+        project: String? = null,
+        cwd: String? = null,
+        worktree: WorktreeSpec? = null,
+        cols: Int = 80,
+        rows: Int = 24,
+    ): Result<SessionCreatedResult> {
+        val client = boundClient ?: return Result.failure(IllegalStateException("Host is not connected."))
+        return client.request { id ->
+            ClientMessage.Action(
+                ActionRequest.StartShell(
+                    id = id,
+                    project = project,
+                    cwd = cwd,
+                    worktree = worktree,
+                    cols = cols,
+                    rows = rows,
+                ),
+            )
+        }.mapCatching { element -> CompanionJson.decodeFromJsonElement<SessionCreatedResult>(element) }
+    }
+
+    suspend fun startMission(
+        crew: String,
+        title: String,
+        goal: String? = null,
+        project: String? = null,
+        cwd: String? = null,
+        worktree: WorktreeSpec? = null,
+        cols: Int = 80,
+        rows: Int = 24,
+    ): Result<MissionCreatedResult> {
+        val client = boundClient ?: return Result.failure(IllegalStateException("Host is not connected."))
+        return client.request { id ->
+            ClientMessage.Action(
+                ActionRequest.StartMission(
+                    id = id,
+                    crew = crew,
+                    project = project,
+                    title = title,
+                    goal = goal,
+                    cwd = cwd,
+                    worktree = worktree,
+                    cols = cols,
+                    rows = rows,
+                ),
+            )
+        }.mapCatching { element -> CompanionJson.decodeFromJsonElement<MissionCreatedResult>(element) }
+    }
+
+    suspend fun createProject(name: String, path: String? = null): Result<ProjectCreatedResult> {
+        val client = boundClient ?: return Result.failure(IllegalStateException("Host is not connected."))
+        return client.request { id ->
+            ClientMessage.Action(ActionRequest.CreateProject(id = id, name = name, path = path))
+        }.mapCatching { element -> CompanionJson.decodeFromJsonElement<ProjectCreatedResult>(element) }
+    }
+
+    suspend fun renameTarget(target: ActionTarget, name: String): Result<Unit> {
+        val client = boundClient ?: return Result.failure(IllegalStateException("Host is not connected."))
+        return client.request { id ->
+            ClientMessage.Action(ActionRequest.Rename(id = id, target = target, name = name))
+        }.map { }
+    }
+
+    suspend fun pinTarget(target: ActionTarget, pinned: Boolean): Result<Unit> {
+        val client = boundClient ?: return Result.failure(IllegalStateException("Host is not connected."))
+        return client.request { id ->
+            ClientMessage.Action(ActionRequest.Pin(id = id, target = target, pinned = pinned))
+        }.map { }
+    }
+
+    suspend fun archiveTarget(target: ActionTarget, withMissions: Boolean = false): Result<Unit> {
+        val client = boundClient ?: return Result.failure(IllegalStateException("Host is not connected."))
+        return client.request { id ->
+            ClientMessage.Action(ActionRequest.Archive(id = id, target = target, withMissions = withMissions))
+        }.map { }
+    }
+
+    suspend fun stopSession(sessionId: String): Result<Unit> {
+        val client = boundClient ?: return Result.failure(IllegalStateException("Host is not connected."))
+        return client.request { id ->
+            ClientMessage.Action(ActionRequest.Stop(id = id, session = sessionId))
+        }.map { }
+    }
+
+    suspend fun resumeSession(sessionId: String, cols: Int = 80, rows: Int = 24): Result<Unit> {
+        val client = boundClient ?: return Result.failure(IllegalStateException("Host is not connected."))
+        return client.request { id ->
+            ClientMessage.Action(ActionRequest.Resume(id = id, session = sessionId, cols = cols, rows = rows))
+        }.map { }
+    }
+
+    suspend fun stopMission(missionId: String): Result<Unit> {
+        val client = boundClient ?: return Result.failure(IllegalStateException("Host is not connected."))
+        return client.request { id ->
+            ClientMessage.Action(ActionRequest.StopMission(id = id, mission = missionId))
+        }.map { }
+    }
+
+    suspend fun resumeMission(
+        missionId: String,
+        cols: Int = 80,
+        rows: Int = 24,
+    ): Result<MissionResumedResult> {
+        val client = boundClient ?: return Result.failure(IllegalStateException("Host is not connected."))
+        return client.request { id ->
+            ClientMessage.Action(ActionRequest.ResumeMission(id = id, mission = missionId, cols = cols, rows = rows))
+        }.mapCatching { element -> CompanionJson.decodeFromJsonElement<MissionResumedResult>(element) }
+    }
+
+    suspend fun markViewed(sessionId: String): Result<Unit> {
+        val client = boundClient ?: return Result.failure(IllegalStateException("Host is not connected."))
+        return client.request { id ->
+            ClientMessage.Action(ActionRequest.MarkViewed(id = id, session = sessionId))
+        }.map { }
     }
 
     /**

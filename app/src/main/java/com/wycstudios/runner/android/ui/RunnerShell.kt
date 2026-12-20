@@ -1,0 +1,257 @@
+package com.wycstudios.runner.android.ui
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.material3.Surface
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Modifier
+import com.wycstudios.runner.android.RunnerContainer
+import com.wycstudios.runner.android.stores.AccountState
+import com.wycstudios.runner.android.ui.computers.ComputerDetailScreen
+import com.wycstudios.runner.android.ui.computers.ComputersScreen
+import com.wycstudios.runner.android.ui.navigation.Destination
+import com.wycstudios.runner.android.ui.onboarding.ConfirmPairingScreen
+import com.wycstudios.runner.android.ui.onboarding.FirstLaunchScreen
+import com.wycstudios.runner.android.ui.onboarding.HubSignInScreen
+import com.wycstudios.runner.android.ui.onboarding.PairWithPinScreen
+import com.wycstudios.runner.android.ui.onboarding.QrScannerScreen
+import com.wycstudios.runner.android.ui.sessions.MissionStubScreen
+import com.wycstudios.runner.android.ui.sessions.SessionStubScreen
+import com.wycstudios.runner.android.ui.sessions.SessionsScreen
+import com.wycstudios.runner.android.ui.settings.AppearanceScreen
+import com.wycstudios.runner.android.ui.settings.SettingsAboutScreen
+import com.wycstudios.runner.android.ui.settings.SettingsAccountScreen
+import com.wycstudios.runner.android.ui.settings.SettingsBackgroundPreviewScreen
+import com.wycstudios.runner.android.ui.settings.SettingsHelpScreen
+import com.wycstudios.runner.android.ui.settings.SettingsIndexScreen
+import com.wycstudios.runner.android.ui.settings.TerminalSettingsScreen
+import com.wycstudios.runner.android.ui.theme.RunnerThemeTokens
+
+@Composable
+fun RunnerShell(container: RunnerContainer) {
+    val colors = RunnerThemeTokens.colors
+    val navState by container.router.state.collectAsState()
+    val accountState by container.accountStore.state.collectAsState()
+    val computers by container.hosts.computers.collectAsState()
+    val prefs by container.preferencesStore.preferences.collectAsState()
+
+    val isSignedIn = accountState is AccountState.SignedIn
+    val router = container.router
+
+    BackHandler(enabled = navState.searchActive || navState.canGoBack) {
+        if (navState.searchActive && navState.current == Destination.Sessions) {
+            router.closeSearch()
+        } else {
+            router.popBack()
+        }
+    }
+
+    Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = colors.bg,
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .safeDrawingPadding(),
+        ) {
+            when (val dest = navState.current) {
+                Destination.FirstLaunch -> FirstLaunchScreen(
+                    deepLinkError = navState.deepLinkError,
+                    onDismissDeepLinkError = { router.clearDeepLinkError() },
+                    onPairComputer = { router.navigate(Destination.QrScanner()) },
+                    onSkip = {
+                        container.preferencesStore.setHasSkippedOnboarding(true)
+                        router.skipOnboarding()
+                    },
+                    onSignIn = { router.navigate(Destination.HubSignIn) },
+                )
+
+                Destination.Sessions -> SessionsScreen(
+                    hosts = container.hosts,
+                    router = router,
+                    navState = navState,
+                    isSignedIn = isSignedIn,
+                )
+
+                is Destination.QrScanner -> QrScannerScreen(
+                    onBack = { router.popBack() },
+                    onLinkParsed = { link ->
+                        router.navigate(
+                            Destination.ConfirmPairingLink(
+                                link = link,
+                                expectedFingerprint = dest.expectedFingerprint,
+                            ),
+                        )
+                    },
+                )
+
+                is Destination.ConfirmPairingLink -> ConfirmPairingScreen(
+                    link = dest.link,
+                    expectedFingerprint = dest.expectedFingerprint,
+                    alreadyPaired = container.localComputerStore.get(dest.link.fingerprint) != null,
+                    isSignedIn = isSignedIn,
+                    onBack = { router.popBack() },
+                    onPasteDifferentLink = {
+                        router.replaceTop(Destination.QrScanner(expectedFingerprint = dest.expectedFingerprint))
+                    },
+                    onSignIn = { router.navigate(Destination.HubSignIn) },
+                    onPair = { link -> container.hosts.pairWithLink(link) },
+                    onPairedSuccess = { computer ->
+                        router.onPairingCompleted(
+                            fingerprint = computer.fingerprint,
+                            returnToComputerDetail = dest.expectedFingerprint != null,
+                        )
+                    },
+                )
+
+                is Destination.PairWithPin -> PairWithPinScreen(
+                    fingerprint = dest.fingerprint,
+                    computerName = dest.computerName,
+                    onClose = { router.popBack() },
+                    onScanQrInstead = {
+                        router.replaceTop(Destination.QrScanner(expectedFingerprint = dest.fingerprint))
+                    },
+                    onSubmitPin = { pin ->
+                        container.hosts.pairWithRelayPin(
+                            fingerprint = dest.fingerprint,
+                            relayHostId = dest.relayHostId,
+                            pin = pin,
+                            displayName = dest.computerName,
+                        )
+                    },
+                    onPairedSuccess = { computer ->
+                        router.onPairingCompleted(
+                            fingerprint = computer.fingerprint,
+                            returnToComputerDetail = dest.returnToDetail,
+                        )
+                    },
+                )
+
+                Destination.HubSignIn -> HubSignInScreen(
+                    accountStore = container.accountStore,
+                    deviceName = prefs.deviceName,
+                    onBack = { router.popBack() },
+                    onSignedIn = {
+                        container.hosts.syncAccountHosts()
+                        if (navState.backStack.firstOrNull() == Destination.FirstLaunch) {
+                            container.preferencesStore.setHasSkippedOnboarding(true)
+                            router.resetToSessions()
+                            router.navigate(Destination.Computers)
+                        } else {
+                            router.popBack()
+                        }
+                    },
+                )
+
+                is Destination.SessionStub -> {
+                    val hostName = computers.firstOrNull { it.fingerprint == dest.hostFingerprint }?.name ?: "Computer"
+                    SessionStubScreen(
+                        hostName = hostName,
+                        hostStore = container.hosts.hostStoreFor(dest.hostFingerprint),
+                        sessionId = dest.sessionId,
+                        tabId = dest.tabId,
+                        onBack = { router.popBack() },
+                    )
+                }
+
+                is Destination.MissionStub -> {
+                    val hostName = computers.firstOrNull { it.fingerprint == dest.hostFingerprint }?.name ?: "Computer"
+                    MissionStubScreen(
+                        hostName = hostName,
+                        hostStore = container.hosts.hostStoreFor(dest.hostFingerprint),
+                        missionId = dest.missionId,
+                        onBack = { router.popBack() },
+                        onOpenAgentSession = { sessionId ->
+                            router.navigate(Destination.SessionStub(dest.hostFingerprint, sessionId, null))
+                        },
+                    )
+                }
+
+                Destination.SettingsIndex -> SettingsIndexScreen(
+                    accountStore = container.accountStore,
+                    hosts = container.hosts,
+                    preferencesStore = container.preferencesStore,
+                    onBack = { router.popBack() },
+                    onNavigate = { router.navigate(it) },
+                )
+
+                Destination.SettingsAccount -> SettingsAccountScreen(
+                    accountStore = container.accountStore,
+                    hosts = container.hosts,
+                    onBack = { router.popBack() },
+                    onSignIn = { router.navigate(Destination.HubSignIn) },
+                )
+
+                Destination.Computers -> ComputersScreen(
+                    hosts = container.hosts,
+                    isSignedIn = isSignedIn,
+                    onBack = { router.popBack() },
+                    onScanQr = { router.navigate(Destination.QrScanner()) },
+                    onOpenComputerDetail = { fp -> router.navigate(Destination.ComputerDetail(fp)) },
+                    onPairWithPin = { comp ->
+                        val relayId = comp.relayHostId
+                        if (relayId != null) {
+                            router.navigate(
+                                Destination.PairWithPin(
+                                    fingerprint = comp.fingerprint,
+                                    relayHostId = relayId,
+                                    computerName = comp.name,
+                                ),
+                            )
+                        }
+                    },
+                )
+
+                is Destination.ComputerDetail -> ComputerDetailScreen(
+                    fingerprint = dest.fingerprint,
+                    hosts = container.hosts,
+                    preferencesStore = container.preferencesStore,
+                    isSignedIn = isSignedIn,
+                    onBack = { router.popBack() },
+                    onScanQrForComputer = {
+                        router.navigate(Destination.QrScanner(expectedFingerprint = dest.fingerprint))
+                    },
+                    onRepairWithPin = { relayId, name ->
+                        router.navigate(
+                            Destination.PairWithPin(
+                                fingerprint = dest.fingerprint,
+                                relayHostId = relayId,
+                                computerName = name,
+                                returnToDetail = true,
+                            ),
+                        )
+                    },
+                    onForgotten = { router.popBack() },
+                )
+
+                Destination.SettingsAppearance -> AppearanceScreen(
+                    preferencesStore = container.preferencesStore,
+                    onBack = { router.popBack() },
+                )
+
+                Destination.SettingsTerminal -> TerminalSettingsScreen(
+                    preferencesStore = container.preferencesStore,
+                    onBack = { router.popBack() },
+                )
+
+                Destination.SettingsBackgroundPreview -> SettingsBackgroundPreviewScreen(
+                    preferencesStore = container.preferencesStore,
+                    onBack = { router.popBack() },
+                )
+
+                Destination.SettingsAbout -> SettingsAboutScreen(
+                    onBack = { router.popBack() },
+                )
+
+                Destination.SettingsHelp -> SettingsHelpScreen(
+                    onBack = { router.popBack() },
+                )
+            }
+        }
+    }
+}

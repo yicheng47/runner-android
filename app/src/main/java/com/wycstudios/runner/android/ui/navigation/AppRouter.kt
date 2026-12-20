@@ -1,0 +1,251 @@
+package com.wycstudios.runner.android.ui.navigation
+
+import com.wycstudios.runner.android.models.PairingLink
+import com.wycstudios.runner.android.models.SecretRedactor
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+
+enum class SessionsView(val label: String) {
+    Projects("Projects"),
+    Active("Active"),
+    Crews("Crews"),
+    Roles("Roles"),
+}
+
+sealed interface Destination {
+    data object FirstLaunch : Destination
+    data object Sessions : Destination
+    data class QrScanner(val expectedFingerprint: String? = null) : Destination
+    data class ConfirmPairingLink(
+        val link: PairingLink,
+        val expectedFingerprint: String? = null,
+    ) : Destination
+
+    data class PairWithPin(
+        val fingerprint: String,
+        val relayHostId: String,
+        val computerName: String,
+        val returnToDetail: Boolean = false,
+    ) : Destination
+
+    data object HubSignIn : Destination
+    data class SessionStub(
+        val hostFingerprint: String,
+        val sessionId: String,
+        val tabId: String? = null,
+    ) : Destination
+
+    data class MissionStub(
+        val hostFingerprint: String,
+        val missionId: String,
+    ) : Destination
+
+    data object SettingsIndex : Destination
+    data object SettingsAccount : Destination
+    data object Computers : Destination
+    data class ComputerDetail(val fingerprint: String) : Destination
+    data object SettingsAppearance : Destination
+    data object SettingsTerminal : Destination
+    data object SettingsBackgroundPreview : Destination
+    data object SettingsAbout : Destination
+    data object SettingsHelp : Destination
+}
+
+data class AppNavState(
+    val backStack: List<Destination>,
+    val sessionsView: SessionsView = SessionsView.Projects,
+    val searchActive: Boolean = false,
+    val searchQuery: String = "",
+    val teamFilterQuery: String = "",
+    val collapsedProjects: Set<String> = emptySet(),
+    val expandedRollups: Set<String> = emptySet(),
+    val deepLinkError: String? = null,
+) {
+    val current: Destination
+        get() = backStack.last()
+
+    val canGoBack: Boolean
+        get() = backStack.size > 1
+}
+
+/**
+ * Process-scoped navigation and UI projection state held in [RunnerContainer] above [MainActivity]
+ * so orientation changes, fold/unfold transitions, and Activity recreation preserve navigation,
+ * search state, expanded rollups, and in-progress pairing flows.
+ */
+class AppRouter(
+    hasPairedComputers: Boolean,
+    hasSkippedOnboarding: Boolean,
+) {
+    private val initialRoot: Destination =
+        if (hasPairedComputers || hasSkippedOnboarding) Destination.Sessions else Destination.FirstLaunch
+
+    private val _state = MutableStateFlow(AppNavState(backStack = listOf(initialRoot)))
+    val state: StateFlow<AppNavState> = _state.asStateFlow()
+
+    private val consumedIntentKeys = LinkedHashSet<String>()
+
+    val current: Destination
+        get() = _state.value.current
+
+    fun navigate(destination: Destination) {
+        _state.update { cur ->
+            if (cur.backStack.lastOrNull() == destination) return@update cur
+            cur.copy(backStack = cur.backStack + destination)
+        }
+    }
+
+    fun replaceTop(destination: Destination) {
+        _state.update { cur ->
+            val prefix = if (cur.backStack.size > 1) cur.backStack.dropLast(1) else emptyList()
+            cur.copy(backStack = prefix + destination)
+        }
+    }
+
+    fun popBack(): Boolean {
+        var popped = false
+        _state.update { cur ->
+            if (cur.backStack.size <= 1) {
+                cur
+            } else {
+                popped = true
+                cur.copy(backStack = cur.backStack.dropLast(1))
+            }
+        }
+        return popped
+    }
+
+    fun skipOnboarding() {
+        _state.update { cur ->
+            cur.copy(
+                backStack = listOf(Destination.Sessions),
+                deepLinkError = null,
+            )
+        }
+    }
+
+    fun resetToSessions() {
+        _state.update { cur ->
+            cur.copy(
+                backStack = listOf(Destination.Sessions),
+                searchActive = false,
+                searchQuery = "",
+                deepLinkError = null,
+            )
+        }
+    }
+
+    fun onPairingCompleted(fingerprint: String, returnToComputerDetail: Boolean = false) {
+        _state.update { cur ->
+            if (returnToComputerDetail) {
+                val base = cur.backStack.dropLastWhile {
+                    it is Destination.ConfirmPairingLink ||
+                        it is Destination.QrScanner ||
+                        it is Destination.PairWithPin
+                }
+                val hasDetail = base.lastOrNull() == Destination.ComputerDetail(fingerprint)
+                val targetStack = if (hasDetail) base else listOf(Destination.Sessions, Destination.SettingsIndex, Destination.Computers, Destination.ComputerDetail(fingerprint))
+                cur.copy(backStack = targetStack, deepLinkError = null)
+            } else {
+                cur.copy(
+                    backStack = listOf(Destination.Sessions),
+                    searchActive = false,
+                    searchQuery = "",
+                    deepLinkError = null,
+                )
+            }
+        }
+    }
+
+    fun handlePairingDeepLink(rawUri: String, intentKey: String? = null): Result<PairingLink> {
+        if (intentKey != null) {
+            synchronized(consumedIntentKeys) {
+                if (!consumedIntentKeys.add(intentKey)) {
+                    return PairingLink.parse(rawUri)
+                }
+            }
+        }
+        val parsed = PairingLink.parse(rawUri)
+        parsed.fold(
+            onSuccess = { link ->
+                _state.update { cur ->
+                    val nextStack = cur.backStack
+                        .dropLastWhile { it is Destination.ConfirmPairingLink } +
+                        Destination.ConfirmPairingLink(link = link)
+                    cur.copy(backStack = nextStack, deepLinkError = null)
+                }
+            },
+            onFailure = { err ->
+                val message = SecretRedactor.redact(err.message ?: "Invalid pairing link.")
+                _state.update { cur -> cur.copy(deepLinkError = message) }
+            },
+        )
+        return parsed
+    }
+
+    fun clearDeepLinkError() {
+        _state.update { it.copy(deepLinkError = null) }
+    }
+
+    fun setSessionsView(view: SessionsView) {
+        _state.update { cur ->
+            cur.copy(
+                sessionsView = view,
+                searchActive = false,
+                searchQuery = "",
+                teamFilterQuery = "",
+            )
+        }
+    }
+
+    fun openSearch() {
+        _state.update { it.copy(searchActive = true) }
+    }
+
+    fun closeSearch() {
+        _state.update { it.copy(searchActive = false, searchQuery = "") }
+    }
+
+    fun setSearchQuery(query: String) {
+        _state.update { it.copy(searchQuery = query) }
+    }
+
+    fun setTeamFilterQuery(query: String) {
+        _state.update { it.copy(teamFilterQuery = query) }
+    }
+
+    fun toggleProjectCollapsed(projectId: String) {
+        _state.update { cur ->
+            val next = if (projectId in cur.collapsedProjects) {
+                cur.collapsedProjects - projectId
+            } else {
+                cur.collapsedProjects + projectId
+            }
+            cur.copy(collapsedProjects = next)
+        }
+    }
+
+    fun expandProject(projectId: String) {
+        _state.update { cur ->
+            cur.copy(
+                sessionsView = SessionsView.Projects,
+                searchActive = false,
+                searchQuery = "",
+                collapsedProjects = cur.collapsedProjects - projectId,
+            )
+        }
+    }
+
+    fun toggleRollupExpanded(parentKey: String) {
+        _state.update { cur ->
+            val next = if (parentKey in cur.expandedRollups) {
+                cur.expandedRollups - parentKey
+            } else {
+                cur.expandedRollups + parentKey
+            }
+            cur.copy(expandedRollups = next)
+        }
+    }
+}

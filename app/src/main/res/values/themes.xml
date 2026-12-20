@@ -6,5 +6,5 @@
         <item name="android:navigationBarColor">@android:color/transparent</item>
     </style>
 
-    <color name="runner_canvas">#0C0D10</color>
+    <color name="runner_canvas">#1C1D23</color>
 </resources>

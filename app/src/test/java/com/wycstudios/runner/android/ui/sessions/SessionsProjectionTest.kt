@@ -1,0 +1,243 @@
+package com.wycstudios.runner.android.ui.sessions
+
+import com.wycstudios.runner.android.models.companion.Ask
+import com.wycstudios.runner.android.models.companion.Catalog
+import com.wycstudios.runner.android.models.companion.CatalogCrew
+import com.wycstudios.runner.android.models.companion.CatalogRole
+import com.wycstudios.runner.android.models.companion.CatalogSlot
+import com.wycstudios.runner.android.models.companion.Checkout
+import com.wycstudios.runner.android.models.companion.CheckoutKind
+import com.wycstudios.runner.android.models.companion.LinkedChat
+import com.wycstudios.runner.android.models.companion.Member
+import com.wycstudios.runner.android.models.companion.Mission
+import com.wycstudios.runner.android.models.companion.MissionPhase
+import com.wycstudios.runner.android.models.companion.MissionState
+import com.wycstudios.runner.android.models.companion.Overview
+import com.wycstudios.runner.android.models.companion.Pane
+import com.wycstudios.runner.android.models.companion.Project
+import com.wycstudios.runner.android.models.companion.Session
+import com.wycstudios.runner.android.models.companion.SessionKind
+import com.wycstudios.runner.android.models.companion.SessionStatus
+import com.wycstudios.runner.android.models.companion.SidebarNode
+import com.wycstudios.runner.android.models.companion.SidebarNodeKind
+import com.wycstudios.runner.android.models.companion.Status
+import com.wycstudios.runner.android.models.companion.Tab
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class SessionsProjectionTest {
+
+    private fun sampleOverview(): Overview {
+        val projects = listOf(
+            Project("p-runner", "runner"),
+            Project("p-quill", "quill"),
+        )
+        val sessions = mapOf(
+            "s-pin" to Session(
+                kind = SessionKind.Chat,
+                title = "Release coordinator",
+                roleHandle = "ops",
+                runtime = "codex",
+                status = SessionStatus(status = Status.Idle, unread = false),
+            ),
+            "s-frontman" to Session(
+                kind = SessionKind.Chat,
+                title = "Frontman",
+                roleHandle = "frontman",
+                runtime = "claude",
+                status = SessionStatus(status = Status.Idle, unread = false),
+            ),
+            "s-auth" to Session(
+                kind = SessionKind.Chat,
+                title = "Auth & relay hardening",
+                roleHandle = "architect",
+                runtime = "codex",
+                checkout = Checkout.Git(
+                    top = "/repos/runner",
+                    mainCheckout = "/repos/runner",
+                    kind = CheckoutKind.Linked,
+                    managed = true,
+                    branch = "feat-auth",
+                ),
+                status = SessionStatus(status = Status.Working, unread = false),
+            ),
+            "s-shell-active" to Session(
+                kind = SessionKind.Shell,
+                title = "~/repos/runner",
+                cwd = "/repos/runner",
+                status = SessionStatus(status = Status.Idle, unread = false),
+            ),
+            "s-shell-stopped" to Session(
+                kind = SessionKind.Shell,
+                title = "~/Downloads",
+                cwd = "/Downloads",
+                status = SessionStatus(status = Status.Stopped, unread = false),
+            ),
+            "s-quill" to Session(
+                kind = SessionKind.Chat,
+                title = "EPUB import crash",
+                runtime = "codex",
+                status = SessionStatus(status = Status.Working, unread = true),
+            ),
+            "s-m1-coder" to Session(
+                kind = SessionKind.Agent,
+                title = "coder",
+                roleHandle = "coder",
+                status = SessionStatus(status = Status.NeedsYou, unread = true),
+            ),
+            "s-m2-coder" to Session(
+                kind = SessionKind.Agent,
+                title = "coder",
+                roleHandle = "coder",
+                status = SessionStatus(status = Status.Working, unread = false),
+            ),
+        )
+        val tabs = listOf(
+            Tab("t-pin", null, "Release coordinator", pinned = true, panes = Pane.Leaf("s-pin"), shells = emptyList()),
+            Tab("t-frontman", "p-runner", "Frontman", pinned = false, panes = Pane.Leaf("s-frontman"), shells = emptyList()),
+            Tab("t-auth", "p-runner", "Auth & relay hardening", pinned = false, panes = Pane.Leaf("s-auth"), shells = emptyList()),
+            Tab("t-shell-active", "p-runner", "~/repos/runner", pinned = false, panes = Pane.Leaf("s-shell-active"), shells = emptyList()),
+            Tab("t-quill", "p-quill", "EPUB import crash", pinned = false, panes = Pane.Leaf("s-quill"), shells = emptyList()),
+            Tab("t-recent-stopped", null, "~/Downloads", pinned = false, panes = Pane.Leaf("s-shell-stopped"), shells = emptyList()),
+        )
+        val missions = listOf(
+            Mission(
+                id = "m-search",
+                project = "p-runner",
+                title = "Search performance",
+                crew = "neon trio",
+                state = MissionState.Running,
+                pinned = false,
+                members = listOf(Member("coder", "s-m1-coder", lead = true)),
+                asks = listOf(Ask("q1", "coder", "Approve benchmark?")),
+                shells = emptyList(),
+                linkedChat = LinkedChat("s-frontman", "Frontman", archived = false, reports = true),
+                phase = MissionPhase.NeedsYou,
+                checkout = Checkout.Git("/repos/runner", "/repos/runner", CheckoutKind.Linked, true, branch = "feat-search-perf"),
+            ),
+            Mission(
+                id = "m-repaint",
+                project = "p-runner",
+                title = "#1025 Repaint fix",
+                crew = "neon trio",
+                state = MissionState.Running,
+                pinned = false,
+                members = listOf(Member("coder", "s-m2-coder", lead = true)),
+                asks = emptyList(),
+                shells = emptyList(),
+                linkedChat = LinkedChat("s-frontman", "Frontman", archived = false, reports = true),
+                phase = MissionPhase.Working,
+            ),
+            Mission(
+                id = "m-standalone",
+                project = "p-runner",
+                title = "Standalone release",
+                crew = "release crew",
+                state = MissionState.Running,
+                pinned = false,
+                members = emptyList(),
+                asks = emptyList(),
+                shells = emptyList(),
+                linkedChat = LinkedChat("s-frontman", "Frontman", archived = true, reports = false),
+                phase = MissionPhase.Working,
+            ),
+        )
+        val sidebar = listOf(
+            SidebarNode(SidebarNodeKind.Project, "p-runner", null, position = 0),
+            SidebarNode(SidebarNodeKind.Project, "p-quill", null, position = 1),
+            SidebarNode(SidebarNodeKind.Tab, "t-pin", null, position = 0, pinnedPosition = 0),
+            SidebarNode(SidebarNodeKind.Tab, "t-frontman", "p-runner", position = 0),
+            SidebarNode(SidebarNodeKind.Tab, "t-auth", "p-runner", position = 1),
+            SidebarNode(SidebarNodeKind.Mission, "m-standalone", "p-runner", position = 2),
+            SidebarNode(SidebarNodeKind.Tab, "t-shell-active", "p-runner", position = 3),
+        )
+        return Overview(projects = projects, tabs = tabs, missions = missions, sessions = sessions, sidebar = sidebar)
+    }
+
+    @Test
+    fun projectsProjectionGroupsPinnedProjectsRollupsAndRecents() {
+        val proj = SessionsProjector.projectProjects(
+            overview = sampleOverview(),
+            collapsedProjects = setOf("p-quill"),
+        )
+
+        assertEquals(listOf("Release coordinator"), proj.pinned.map { it.title })
+        assertEquals(listOf("runner", "quill"), proj.projects.map { it.name })
+        assertEquals(listOf("~/Downloads"), proj.recents.map { it.title })
+
+        val runner = proj.projects[0]
+        assertEquals(
+            listOf("Frontman", "Auth & relay hardening", "Standalone release", "~/repos/runner"),
+            runner.items.map { it.title },
+        )
+
+        val frontman = runner.items[0] as SessionListItem.TabRow
+        assertEquals(2, frontman.linkedMissions.size)
+        assertEquals(listOf("Search performance", "#1025 Repaint fix"), frontman.linkedMissions.map { it.title })
+        assertNotNull(frontman.rollup)
+        assertEquals(2, frontman.rollup!!.count)
+        assertEquals(RollupTone.NeedsYou, frontman.rollup!!.tone)
+
+        val auth = runner.items[1] as SessionListItem.TabRow
+        assertEquals("feat-auth", auth.branch)
+        assertEquals("architect", auth.roleHandle)
+
+        // Archived linkedChat mission stays standalone rather than rolling up under Frontman.
+        assertTrue(runner.items[2] is SessionListItem.MissionRow)
+
+        val quill = proj.projects[1]
+        assertTrue(quill.collapsed)
+        assertEquals(Status.Working, quill.summaryStatus)
+    }
+
+    @Test
+    fun activeProjectionSeparatesTerminalsAndExcludesStopped() {
+        val active = SessionsProjector.projectActive(sampleOverview())
+
+        // Stopped ~/Downloads shell is excluded; live ~/repos/runner shell goes to terminals.
+        assertEquals(listOf("~/repos/runner"), active.terminals.map { it.title })
+        assertTrue(active.active.none { it.title == "~/Downloads" })
+        // Working items sort ahead of idle items.
+        assertEquals(Status.Working, active.active.first().status)
+    }
+
+    @Test
+    fun searchProjectionMatchesAcrossSessionsMissionsBranchesAndProjects() {
+        val ov = sampleOverview()
+        val byProject = SessionsProjector.projectSearch(ov, "runner")
+        assertTrue(byProject.results.any { it is SearchResultItem.ProjectMatch && it.name == "runner" })
+        assertTrue(byProject.results.any { it is SearchResultItem.SessionMatch && it.item.title == "Frontman" })
+
+        val byBranch = SessionsProjector.projectSearch(ov, "feat-search-perf")
+        assertEquals(1, byBranch.totalCount)
+        assertEquals("Search performance", (byBranch.results.first() as SearchResultItem.SessionMatch).item.title)
+
+        val byRole = SessionsProjector.projectSearch(ov, "architect")
+        assertEquals(1, byRole.totalCount)
+        assertEquals("Auth & relay hardening", (byRole.results.first() as SearchResultItem.SessionMatch).item.title)
+    }
+
+    @Test
+    fun crewsAndRolesFilterMatchesNameSlotsAndRuntime() {
+        val catalog = Catalog(
+            roles = listOf(
+                CatalogRole("r1", "Coder", "coder", "claude", "opus-4.5", "high"),
+                CatalogRole("r2", "Reviewer", "reviewer", "codex", "gpt-5.4", "high"),
+            ),
+            runtimes = emptyList(),
+            accounts = emptyList(),
+            activeAccount = "",
+            crews = listOf(
+                CatalogCrew("c1", "neon trio", listOf(CatalogSlot("coder", "r1", true), CatalogSlot("reviewer", "r2", false))),
+                CatalogCrew("c2", "solo ops", listOf(CatalogSlot("ops", "r3", true))),
+            ),
+            projects = emptyList(),
+            recentFolders = emptyList(),
+        )
+
+        assertEquals(listOf("neon trio"), SessionsProjector.projectCrews(catalog, "reviewer").map { it.name })
+        assertEquals(listOf("Reviewer"), SessionsProjector.projectRoles(catalog, "codex").map { it.name })
+    }
+}
