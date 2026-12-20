@@ -1,0 +1,637 @@
+package com.wycstudios.runner.android.stores
+
+import com.wycstudios.runner.android.models.Account
+import com.wycstudios.runner.android.models.DirectEndpoint
+import com.wycstudios.runner.android.models.DirectEndpointTestResult
+import com.wycstudios.runner.android.models.DirectProbeFailureKind
+import com.wycstudios.runner.android.models.Fingerprint
+import com.wycstudios.runner.android.models.PairingLink
+import com.wycstudios.runner.android.models.RELAY_CLIENT_SUBPROTOCOL
+import com.wycstudios.runner.android.models.RouteKind
+import com.wycstudios.runner.android.models.Secret
+import com.wycstudios.runner.android.models.companion.ClientMessage
+import com.wycstudios.runner.android.models.companion.ClipboardPush
+import com.wycstudios.runner.android.models.companion.Closed
+import com.wycstudios.runner.android.models.companion.ClosedReason
+import com.wycstudios.runner.android.models.companion.Closing
+import com.wycstudios.runner.android.models.companion.ClosingReason
+import com.wycstudios.runner.android.models.companion.Controller
+import com.wycstudios.runner.android.models.companion.FeedAppended
+import com.wycstudios.runner.android.models.companion.FeedContent
+import com.wycstudios.runner.android.models.companion.FeedEntry
+import com.wycstudios.runner.android.models.companion.HostMessage
+import com.wycstudios.runner.android.models.companion.NeedsYouReason
+import com.wycstudios.runner.android.models.companion.Output
+import com.wycstudios.runner.android.models.companion.Overview
+import com.wycstudios.runner.android.models.companion.Resized
+import com.wycstudios.runner.android.models.companion.Session
+import com.wycstudios.runner.android.models.companion.SessionKind
+import com.wycstudios.runner.android.models.companion.SessionStatus
+import com.wycstudios.runner.android.models.companion.Snapshot
+import com.wycstudios.runner.android.models.companion.Status
+import com.wycstudios.runner.android.models.companion.StatusPush
+import com.wycstudios.runner.android.models.companion.TerminalBytes
+import com.wycstudios.runner.android.services.account.AccountService
+import com.wycstudios.runner.android.services.account.HttpJsonResponse
+import com.wycstudios.runner.android.services.account.JsonHttpClient
+import com.wycstudios.runner.android.services.channel.ChannelReject
+import com.wycstudios.runner.android.services.channel.HostFingerprintMismatchException
+import com.wycstudios.runner.android.services.channel.X25519KeyPair
+import com.wycstudios.runner.android.services.connection.DirectRoute
+import com.wycstudios.runner.android.services.connection.HostClient
+import com.wycstudios.runner.android.services.connection.HostConnectionState
+import com.wycstudios.runner.android.services.connection.RelayCloseCode
+import com.wycstudios.runner.android.services.connection.RelayRoute
+import com.wycstudios.runner.android.services.connection.RouteDialFailure
+import com.wycstudios.runner.android.services.connection.RouteDialResult
+import com.wycstudios.runner.android.services.connection.RouteTarget
+import com.wycstudios.runner.android.services.connection.WebSocketDialRequest
+import com.wycstudios.runner.android.services.connection.WebSocketDialResult
+import com.wycstudios.runner.android.services.connection.WebSocketDialer
+import com.wycstudios.runner.android.services.keystore.AccountCredential
+import com.wycstudios.runner.android.services.keystore.LocalComputerStore
+import com.wycstudios.runner.android.services.keystore.PairedHostKeys
+import com.wycstudios.runner.android.services.keystore.RelayRef
+import com.wycstudios.runner.android.testsupport.FakeRunnerHost
+import com.wycstudios.runner.android.testsupport.FakeWebSocketPair
+import com.wycstudios.runner.android.testsupport.InMemorySecretStore
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.util.Base64
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+
+class ConnectionAndStoresTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    private val unusedHttp = object : JsonHttpClient {
+        override suspend fun postJson(url: String, bodyJson: String, bearerToken: Secret?): Result<HttpJsonResponse> =
+            error("Hosted HTTP should not be invoked in offline direct tests")
+    }
+
+    private fun testScope() = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    private fun makePairingSecret(): Secret =
+        Secret(Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(24) { 0x33 }))
+
+    private fun pairKeysFor(host: FakeRunnerHost): PairedHostKeys {
+        val clientPair = X25519KeyPair.generate()
+        host.allowedClientKeys.add(Fingerprint.encodeKey(clientPair.publicKeyCopy()))
+        return PairedHostKeys.fromRaw(
+            fingerprint = host.fingerprint,
+            clientPrivateKey = clientPair.privateKeyCopy(),
+            hostPublicKey = host.hostKeyPair.publicKeyCopy(),
+            pairedAt = "2026-12-20T00:00:00Z",
+        )
+    }
+
+    @Test
+    fun directAndRelayRouteFormattingHeadersRetryAfterAndCloseCodes(): Unit = runBlocking {
+        assertEquals("ws://192.168.1.42:41920/runner/v1/channel", DirectRoute.buildRequest(DirectEndpoint("192.168.1.42", 41920)).url)
+        assertEquals("ws://[fd7a:115c:a1e0::1]:41920/runner/v1/channel", DirectRoute.buildRequest(DirectEndpoint("fd7a:115c:a1e0::1", 41920)).url)
+
+        val cred = Secret("rhc_" + "x".repeat(43))
+        val relayReq = RelayRoute.buildRequest("https://runner.example", "42", cred).getOrThrow()
+        assertEquals("wss://runner.example/relay/client?host=42", relayReq.url)
+        assertEquals(RELAY_CLIENT_SUBPROTOCOL, relayReq.subprotocol)
+        assertEquals("Bearer ${cred.value}", relayReq.headers["Authorization"])
+        assertFalse(relayReq.toString().contains(cred.value))
+
+        // HTTP 429 honors Retry-After (and defaults to 60s when absent).
+        val rateLimited = RelayRoute.classifyHttpRefusal(429, 17L)
+        assertEquals(17L, rateLimited.retryAfterSeconds)
+        assertEquals("rate_limited", rateLimited.code)
+        assertEquals(60L, RelayRoute.classifyHttpRefusal(429, null).retryAfterSeconds)
+
+        // Relay close codes 4401, 4404, 4409, 4426, 4429 classify cleanly.
+        val scope = testScope()
+        try {
+            val expectedCodes = listOf(
+                4401 to RelayCloseCode.Unauthenticated,
+                4404 to RelayCloseCode.NotFound,
+                4409 to RelayCloseCode.Offline,
+                4426 to RelayCloseCode.UnsupportedVersion,
+                4429 to RelayCloseCode.ChannelLimit,
+            )
+            for ((code, expected) in expectedCodes) {
+                assertEquals(expected, RelayCloseCode.fromCode(code))
+                val dialer = object : WebSocketDialer {
+                    override suspend fun connect(request: WebSocketDialRequest): WebSocketDialResult {
+                        val pair = FakeWebSocketPair()
+                        pair.server.close(code, "")
+                        return WebSocketDialResult.Connected(pair.client, RELAY_CLIENT_SUBPROTOCOL)
+                    }
+                }
+                val host = FakeRunnerHost()
+                val keys = pairKeysFor(host)
+                val client = HostClient(host.fingerprint, dialer, scope, closeSettleTimeoutMs = 50L)
+                val res = client.connect(
+                    listOf(RouteTarget.Relay("https://runner.example", "42", cred)),
+                    keys,
+                )
+                assertTrue("Expected failure for close code $code", res.isFailure)
+                val state = client.state.value
+                if (code == 4401) {
+                    assertTrue(state is HostConnectionState.RelaySignedOut)
+                } else {
+                    assertEquals(expected, (state as HostConnectionState.Error).relayCloseCode)
+                }
+                client.close()
+            }
+
+            // Relay dialer HTTP refusal propagation
+            val refusedDialer = object : WebSocketDialer {
+                override suspend fun connect(request: WebSocketDialRequest) = WebSocketDialResult.HttpRefused(429, 30L)
+            }
+            val refused = RelayRoute.dial(refusedDialer, "https://runner.example", "42", cred) as RouteDialResult.Failed
+            assertEquals(30L, (refused.failure as RouteDialFailure.RelayHttpRefused).retryAfterSeconds)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun sequentialPairingVersusConcurrentReconnectRaceAndHigherRouteUpgrade(): Unit = runBlocking {
+        val scope = testScope()
+        try {
+            val secret = makePairingSecret()
+            val host = FakeRunnerHost(pairingSecret = secret.value)
+            val dialOrder = CopyOnWriteArrayList<String>()
+            val concurrentActive = AtomicInteger(0)
+            val maxConcurrentDuringPair = AtomicInteger(0)
+
+            val pairDialer = object : WebSocketDialer {
+                override suspend fun connect(request: WebSocketDialRequest): WebSocketDialResult {
+                    val now = concurrentActive.incrementAndGet()
+                    maxConcurrentDuringPair.accumulateAndGet(now, ::maxOf)
+                    dialOrder.add(request.url)
+                    try {
+                        return if (request.url.contains("192.168.1.42")) {
+                            delay(40)
+                            WebSocketDialResult.Failed(SocketTimeoutException("lan down"), DirectProbeFailureKind.TimedOut)
+                        } else {
+                            WebSocketDialResult.Connected(host.acceptConnection(scope))
+                        }
+                    } finally {
+                        concurrentActive.decrementAndGet()
+                    }
+                }
+            }
+
+            val secretStore = InMemorySecretStore()
+            val localStore = LocalComputerStore(tempFolder.newFolder("pair-seq"))
+            val prefs = PreferencesStore(tempFolder.newFolder("pair-prefs"))
+            val accountStore = AccountStore(secretStore, AccountService(unusedHttp))
+            val hosts = Hosts(secretStore, localStore, accountStore, prefs, pairDialer, scope, closeSettleTimeoutMs = 50L)
+
+            val link = PairingLink(
+                fingerprint = host.fingerprint,
+                secret = secret,
+                name = "Studio",
+                lan = "192.168.1.42",
+                tailscale = "100.64.0.9",
+            )
+            val paired = hosts.pairWithLink(link).getOrThrow()
+            assertEquals(host.fingerprint, paired.fingerprint)
+            assertEquals(1, maxConcurrentDuringPair.get())
+            assertEquals(
+                listOf("ws://192.168.1.42:41920/runner/v1/channel", "ws://100.64.0.9:41920/runner/v1/channel"),
+                dialOrder.toList(),
+            )
+            assertEquals(RouteKind.Tailscale, (hosts.activeHostClient()?.state?.value as HostConnectionState.Connected).route)
+            assertNotNull(secretStore.getHostKeys(host.fingerprint))
+
+            // Verify fingerprint mismatch fails pairing and does not overwrite keys.
+            val impostor = FakeRunnerHost(pairingSecret = secret.value)
+            val impostorDialer = object : WebSocketDialer {
+                override suspend fun connect(request: WebSocketDialRequest) =
+                    WebSocketDialResult.Connected(impostor.acceptConnection(scope))
+            }
+            val mismatchClient = HostClient(host.fingerprint, impostorDialer, scope, closeSettleTimeoutMs = 50L)
+            val mismatchErr = mismatchClient.pair(
+                routes = listOf(RouteTarget.Direct(RouteKind.Lan, DirectEndpoint("192.168.1.42", 41920))),
+                keys = X25519KeyPair.generate(),
+                mode = com.wycstudios.runner.android.services.channel.PairMode.Link,
+                secret = secret,
+                deviceName = "Pixel",
+                expectedHostFingerprint = host.fingerprint,
+            ).exceptionOrNull()
+            assertTrue(mismatchErr is HostFingerprintMismatchException)
+            mismatchClient.close()
+
+            // Now test concurrent reconnect race: LAN slow (300ms), Relay fast (10ms) -> Relay wins first.
+            val cred = Secret("rhc_" + "b".repeat(43))
+            val raceConcurrent = AtomicInteger(0)
+            val maxRaceConcurrent = AtomicInteger(0)
+            var lanFast = false
+            val raceDialer = object : WebSocketDialer {
+                override suspend fun connect(request: WebSocketDialRequest): WebSocketDialResult {
+                    val now = raceConcurrent.incrementAndGet()
+                    maxRaceConcurrent.accumulateAndGet(now, ::maxOf)
+                    try {
+                        return when {
+                            request.url.contains("192.168.1.42") -> {
+                                if (!lanFast) delay(300)
+                                WebSocketDialResult.Connected(host.acceptConnection(scope))
+                            }
+                            request.url.contains("/relay/client") -> {
+                                delay(10)
+                                WebSocketDialResult.Connected(host.acceptConnection(scope), RELAY_CLIENT_SUBPROTOCOL)
+                            }
+                            else -> {
+                                delay(300)
+                                WebSocketDialResult.Failed(ConnectException("refused"), DirectProbeFailureKind.ConnectionRefused)
+                            }
+                        }
+                    } finally {
+                        raceConcurrent.decrementAndGet()
+                    }
+                }
+            }
+
+            val keys = secretStore.getHostKeys(host.fingerprint)!!
+            val clock = AtomicLong(1_000L)
+            val client = HostClient(
+                fingerprint = host.fingerprint,
+                dialer = raceDialer,
+                parentScope = scope,
+                clockMs = { clock.get() },
+                closeSettleTimeoutMs = 50L,
+            )
+            val orderedTargets = listOf(
+                RouteTarget.Direct(RouteKind.Lan, DirectEndpoint("192.168.1.42", 41920)),
+                RouteTarget.Direct(RouteKind.Tailscale, DirectEndpoint("100.64.0.9", 41920)),
+                RouteTarget.Relay("https://runner.example", "42", cred),
+            )
+            client.connect(orderedTargets, keys).getOrThrow()
+            assertTrue("Reconnect race should dial concurrently", maxRaceConcurrent.get() >= 2)
+            assertEquals(RouteKind.Relay, (client.state.value as HostConnectionState.Connected).route)
+
+            // Ping RTT measurement with controlled clock
+            val pingDeferred = scope.run {
+                clock.set(2_000L)
+                val origHandler = host.onClientMessage
+                host.onClientMessage = { msg, reply ->
+                    if (msg is ClientMessage.Ping) clock.set(2_014L)
+                    origHandler(msg, reply)
+                }
+                client.ping()
+            }
+            assertEquals(14, pingDeferred.getOrThrow())
+            assertEquals(14, (client.state.value as HostConnectionState.Connected).rttMs)
+
+            // Bind a HostStore with a draft and verify higher-route upgrade preserves HostStore state!
+            val hostStore = HostStore(host.fingerprint, scope, viewportDebounceMs = 30L)
+            hostStore.bindClient(client)
+            hostStore.updateDraft("s1", "unsent CJK draft 你好")
+
+            // LAN recovers -> higher-route probe upgrades Relay -> LAN seamlessly.
+            lanFast = true
+            val upgraded = client.probeHigherPriorityRoutes(orderedTargets, keys)
+            assertEquals(RouteKind.Lan, upgraded)
+            assertEquals(RouteKind.Lan, (client.state.value as HostConnectionState.Connected).route)
+            assertEquals("unsent CJK draft 你好", hostStore.terminals.value["s1"]?.draftText)
+
+            client.disconnect()
+            assertEquals(HostConnectionState.Disconnected, client.state.value)
+            client.close()
+            hosts.openHost(null)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun closingTransitionsAndPlaintextRejectNonWipe(): Unit = runBlocking {
+        val scope = testScope()
+        try {
+            val host = FakeRunnerHost()
+            val keys = pairKeysFor(host)
+            val dialer = object : WebSocketDialer {
+                override suspend fun connect(request: WebSocketDialRequest) =
+                    WebSocketDialResult.Connected(host.acceptConnection(scope))
+            }
+
+            // 1. Closing(Paused) transitions to Paused
+            val clientPaused = HostClient(host.fingerprint, dialer, scope, closeSettleTimeoutMs = 50L)
+            clientPaused.connect(listOf(RouteTarget.Direct(RouteKind.Lan, DirectEndpoint("192.168.1.42", 41920))), keys).getOrThrow()
+            host.activeServerSessions.last().sendMessage(HostMessage.ClosingNotice(Closing(ClosingReason.Paused)))
+            waitUntil { clientPaused.state.value is HostConnectionState.Paused }
+            assertEquals(ClosingReason.Paused, (clientPaused.state.value as HostConnectionState.Paused).reason)
+            clientPaused.close()
+
+            // 2. Closing(RouteDisabled) transitions to RouteDisabled(Lan)
+            val clientDisabled = HostClient(host.fingerprint, dialer, scope, closeSettleTimeoutMs = 50L)
+            clientDisabled.connect(listOf(RouteTarget.Direct(RouteKind.Lan, DirectEndpoint("192.168.1.42", 41920))), keys).getOrThrow()
+            host.activeServerSessions.last().sendMessage(HostMessage.ClosingNotice(Closing(ClosingReason.RouteDisabled)))
+            waitUntil { clientDisabled.state.value is HostConnectionState.RouteDisabled }
+            assertEquals(RouteKind.Lan, (clientDisabled.state.value as HostConnectionState.RouteDisabled).route)
+            clientDisabled.close()
+
+            // 3. Plaintext reject (UnknownDevice) surfaces Revoked and NEVER wipes saved keys in SecretStore!
+            val secretStore = InMemorySecretStore()
+            secretStore.putHostKeys(keys)
+            val localStore = LocalComputerStore(tempFolder.newFolder("reject-dir"))
+            localStore.upsertPaired(host.fingerprint, "Studio", "2026-12-20T00:00:00Z", lan = DirectEndpoint("192.168.1.42", 41920))
+            val prefs = PreferencesStore(tempFolder.newFolder("reject-prefs"))
+            val hosts = Hosts(secretStore, localStore, AccountStore(secretStore, AccountService(unusedHttp)), prefs, dialer, scope, closeSettleTimeoutMs = 50L)
+
+            host.rejectAllConnectsWith = ChannelReject.UnknownDevice
+            val openRes = hosts.openHost(host.fingerprint)
+            assertTrue(openRes.isFailure)
+            assertTrue(hosts.activeHostClient()?.state?.value is HostConnectionState.Revoked)
+            // Saved keys MUST still be present!
+            assertNotNull(secretStore.getHostKeys(host.fingerprint))
+            assertNotNull(localStore.get(host.fingerprint))
+            hosts.openHost(null)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun singleActiveHostStandby4SlotCapZeroRelayProbesAndVerifiedTestAndSave(): Unit = runBlocking {
+        val scope = testScope()
+        try {
+            val secretStore = InMemorySecretStore()
+            val cred = Secret("rhc_" + "c".repeat(43))
+            secretStore.putAccountCredential(
+                AccountCredential("https://runner.example", "10", cred, Account("jason", "Jason")),
+            )
+            val localStore = LocalComputerStore(tempFolder.newFolder("hosts-dir"))
+            val prefs = PreferencesStore(tempFolder.newFolder("hosts-prefs"))
+            val accountStore = AccountStore(secretStore, AccountService(unusedHttp))
+
+            // Create 9 computers: 1 active + 8 standby (all have LAN + Relay configured).
+            val fakeHosts = (0 until 9).map { idx ->
+                val h = FakeRunnerHost(
+                    welcome = com.wycstudios.runner.android.models.companion.Welcome(
+                        version = 1,
+                        name = "Host-$idx",
+                        runnerVersion = "0.22.0",
+                        platform = "macos",
+                    ),
+                )
+                val k = pairKeysFor(h)
+                secretStore.putHostKeys(k)
+                localStore.upsertPaired(
+                    fingerprint = h.fingerprint,
+                    name = "Host-$idx",
+                    pairedAt = "2026-12-20T00:00:00Z",
+                    relay = RelayRef(hostId = "${100 + idx}", origin = "https://runner.example"),
+                    lan = DirectEndpoint("192.168.1.${10 + idx}", 41920),
+                )
+                h
+            }
+            val hostByIp = fakeHosts.mapIndexed { idx, h -> "192.168.1.${10 + idx}" to h }.toMap()
+            val impostor = FakeRunnerHost()
+
+            val activeProbes = AtomicInteger(0)
+            val maxConcurrentProbes = AtomicInteger(0)
+            val relayDialsDuringStandby = AtomicInteger(0)
+            var probingStandby = false
+
+            val dialer = object : WebSocketDialer {
+                override suspend fun connect(request: WebSocketDialRequest): WebSocketDialResult {
+                    if (probingStandby && request.url.contains("/relay/client")) {
+                        relayDialsDuringStandby.incrementAndGet()
+                    }
+                    if (request.url.contains("192.168.99.99")) {
+                        return WebSocketDialResult.Connected(impostor.acceptConnection(scope))
+                    }
+                    if (request.url.contains("192.168.88.88")) {
+                        return WebSocketDialResult.Connected(fakeHosts[0].acceptConnection(scope))
+                    }
+                    val ip = hostByIp.keys.firstOrNull { request.url.contains(it) }
+                        ?: return WebSocketDialResult.Failed(ConnectException("unknown"), DirectProbeFailureKind.ConnectionRefused)
+                    if (probingStandby) {
+                        val cur = activeProbes.incrementAndGet()
+                        maxConcurrentProbes.accumulateAndGet(cur, ::maxOf)
+                        try {
+                            delay(50)
+                            return WebSocketDialResult.Connected(hostByIp[ip]!!.acceptConnection(scope))
+                        } finally {
+                            activeProbes.decrementAndGet()
+                        }
+                    }
+                    return WebSocketDialResult.Connected(hostByIp[ip]!!.acceptConnection(scope))
+                }
+            }
+
+            val hosts = Hosts(
+                secretStore = secretStore,
+                localStore = localStore,
+                accountStore = accountStore,
+                preferencesStore = prefs,
+                dialer = dialer,
+                scope = scope,
+                closeSettleTimeoutMs = 50L,
+            )
+
+            // Single-active-host enforcement: open Host 0, then switch to Host 1.
+            hosts.openHost(fakeHosts[0].fingerprint).getOrThrow()
+            assertEquals(fakeHosts[0].fingerprint, hosts.openSessionsHost.value)
+            val client0 = hosts.activeHostClient()!!
+            assertTrue(client0.state.value is HostConnectionState.Connected)
+
+            hosts.hostStoreFor(fakeHosts[0].fingerprint).updateDraft("term-a", "keep-my-draft")
+
+            hosts.openHost(fakeHosts[1].fingerprint).getOrThrow()
+            assertEquals(fakeHosts[1].fingerprint, hosts.openSessionsHost.value)
+            // Previous Host 0 client MUST be closed (single active host invariant), while HostStore persists!
+            assertEquals(HostConnectionState.Disconnected, client0.state.value)
+            assertEquals("keep-my-draft", hosts.hostStoreFor(fakeHosts[0].fingerprint).terminals.value["term-a"]?.draftText)
+
+            // Standby probes across the 8 non-active hosts: max 4 concurrent, 0 Relay dials!
+            probingStandby = true
+            val standbyResults = hosts.probeStandbyHosts()
+            probingStandby = false
+            assertEquals(8, standbyResults.size)
+            assertFalse(fakeHosts[1].fingerprint in standbyResults)
+            assertTrue("Standby probes must never exceed 4 concurrent slots, was ${maxConcurrentProbes.get()}", maxConcurrentProbes.get() <= 4)
+            assertEquals("Standby probes must make 0 Relay dials", 0, relayDialsDuringStandby.get())
+            assertTrue(standbyResults.values.all { it.reachableRoute == RouteKind.Lan })
+
+            // Verified Test & Save: impostor IP fails with HostMismatch and does NOT overwrite saved endpoint.
+            val badSave = hosts.testAndSaveDirectEndpoint(
+                fingerprint = fakeHosts[0].fingerprint,
+                route = RouteKind.Lan,
+                address = "192.168.99.99",
+                port = 41920,
+            )
+            assertTrue(badSave is DirectEndpointTestResult.Failed)
+            assertEquals(DirectProbeFailureKind.HostMismatch, (badSave as DirectEndpointTestResult.Failed).kind)
+            assertEquals(DirectEndpoint("192.168.1.10", 41920), localStore.get(fakeHosts[0].fingerprint)?.lan?.endpoint)
+
+            // Verified Test & Save: real host on new IP succeeds and persists!
+            val goodSave = hosts.testAndSaveDirectEndpoint(
+                fingerprint = fakeHosts[0].fingerprint,
+                route = RouteKind.Lan,
+                address = "192.168.88.88",
+                port = 41920,
+            )
+            assertTrue(goodSave is DirectEndpointTestResult.Reachable)
+            assertEquals(DirectEndpoint("192.168.88.88", 41920), localStore.get(fakeHosts[0].fingerprint)?.lan?.endpoint)
+
+            hosts.openHost(null)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun hostStoreContinuityReplayCreditReceiptsClipboardAndDebouncedViewport(): Unit = runBlocking {
+        val scope = testScope()
+        try {
+            val host = FakeRunnerHost()
+            val keys = pairKeysFor(host)
+            val dialer = object : WebSocketDialer {
+                override suspend fun connect(request: WebSocketDialRequest) =
+                    WebSocketDialResult.Connected(host.acceptConnection(scope))
+            }
+            val client = HostClient(
+                fingerprint = host.fingerprint,
+                dialer = dialer,
+                parentScope = scope,
+                closeSettleTimeoutMs = 50L,
+                deferTerminalHandled = true,
+            )
+            val store = HostStore(host.fingerprint, scope, viewportDebounceMs = 60L)
+            store.bindClient(client)
+            store.setManualReceiptMode("s1", enabled = true)
+
+            client.connect(listOf(RouteTarget.Direct(RouteKind.Lan, DirectEndpoint("192.168.1.42", 41920))), keys).getOrThrow()
+            val serverSession = host.activeServerSessions.single()
+
+            // Overview + Status update + Feed dedup
+            val overview = Overview(
+                projects = emptyList(),
+                tabs = emptyList(),
+                missions = emptyList(),
+                sessions = mapOf(
+                    "s1" to Session(
+                        kind = SessionKind.Chat,
+                        title = "Main",
+                        status = SessionStatus(status = Status.Idle, unread = false),
+                    ),
+                ),
+            )
+            serverSession.sendMessage(HostMessage.OverviewPush(overview))
+            serverSession.sendMessage(
+                HostMessage.Status(
+                    StatusPush("s1", SessionStatus(status = Status.NeedsYou, reason = NeedsYouReason.Approval, unread = true)),
+                ),
+            )
+            serverSession.sendMessage(
+                HostMessage.Feed(
+                    FeedAppended(
+                        mission = "m1",
+                        entries = listOf(
+                            FeedEntry("e1", "2026-12-20T00:00:00Z", "coder", emptyList(), FeedContent.Message("hello")),
+                            FeedEntry("e1", "2026-12-20T00:00:00Z", "coder", emptyList(), FeedContent.Message("hello")),
+                        ),
+                    ),
+                ),
+            )
+            waitUntil {
+                store.overview.value?.sessions?.get("s1")?.status?.status == Status.NeedsYou &&
+                    store.feeds.value["m1"]?.entries?.size == 1
+            }
+
+            // Snapshot + manual receipt backpressure -> Output arrives only after ack!
+            store.updateDraft("s1", "draft-survives-reconnect")
+            serverSession.sendMessage(
+                HostMessage.SnapshotPush(
+                    Snapshot(
+                        session = "s1",
+                        seq = 10,
+                        cols = 100,
+                        rows = 30,
+                        data = TerminalBytes("hello ".toByteArray()),
+                        more = false,
+                        precedingChar = "a",
+                        unfinishedLen = 1,
+                    ),
+                ),
+            )
+            serverSession.sendMessage(
+                HostMessage.OutputPush(
+                    Output(session = "s1", seq = 11, data = TerminalBytes("world".toByteArray())),
+                ),
+            )
+            waitUntil { store.terminals.value["s1"]?.lastSeq == 10L }
+            assertEquals(1, store.terminals.value["s1"]?.unackedReceipts)
+            val snapReceipt = store.terminals.value["s1"]!!.pendingReceipts.single()
+            assertEquals(snapReceipt, store.terminals.value["s1"]!!.replayChunks.last().receipt)
+            // Because deferTerminalHandled=true paused incoming reads, seq 11 waits until seq 10 is parsed!
+            delay(40)
+            assertEquals(10L, store.terminals.value["s1"]?.lastSeq)
+            assertTrue(store.acknowledgeTerminalParsed(snapReceipt, 6))
+
+            waitUntil { store.terminals.value["s1"]?.lastSeq == 11L }
+            val outReceipt = store.terminals.value["s1"]!!.pendingReceipts.single()
+            assertTrue(store.acknowledgeTerminalParsed(outReceipt, 5))
+            val term = store.terminals.value["s1"]!!
+            assertEquals("hello world", term.flattenedReplayBytes().toString(Charsets.UTF_8))
+            assertEquals(11L, term.ackedCreditBytes)
+            assertEquals("a", term.precedingChar)
+            assertEquals(1, term.unfinishedLen)
+
+            // Resized + chunked Clipboard + Closed
+            serverSession.sendMessage(HostMessage.ResizedPush(Resized("s1", 12, 120, 40, 10, 20, Controller.You)))
+            serverSession.sendMessage(HostMessage.Clipboard(ClipboardPush("s1", "clipboard", "part1-", offset = 0, more = true)))
+            serverSession.sendMessage(HostMessage.Clipboard(ClipboardPush("s1", "clipboard", "part2", offset = 6, more = false)))
+            waitUntil { store.terminals.value["s1"]?.clipboardText == "part1-part2" }
+            assertEquals(120, store.terminals.value["s1"]?.cols)
+            assertEquals(Controller.You, store.terminals.value["s1"]?.controller)
+
+            // Debounced viewport resize sends only the final settled size!
+            store.scheduleViewportResize("s1", 80, 24)
+            store.scheduleViewportResize("s1", 90, 28)
+            store.scheduleViewportResize("s1", 110, 36)
+            waitUntil { host.receivedClientMessages.any { it is ClientMessage.Viewport } }
+            delay(80)
+            val viewports = host.receivedClientMessages.filterIsInstance<ClientMessage.Viewport>()
+            assertEquals(1, viewports.size)
+            assertEquals(110, viewports.single().request.cols)
+            assertEquals(36, viewports.single().request.rows)
+
+            // Closed preserves draftText & replay buffer
+            serverSession.sendMessage(HostMessage.ClosedPush(Closed("s1", ClosedReason.Stopped)))
+            waitUntil { store.terminals.value["s1"]?.closedReason == ClosedReason.Stopped }
+            assertFalse(store.terminals.value["s1"]!!.attached)
+            assertEquals("draft-survives-reconnect", store.terminals.value["s1"]!!.draftText)
+
+            client.disconnect()
+            client.close()
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    private suspend fun waitUntil(timeoutMs: Long = 2_000L, predicate: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (!predicate()) {
+            if (System.currentTimeMillis() >= deadline) {
+                throw AssertionError("Condition was not met within ${timeoutMs}ms")
+            }
+            delay(10)
+        }
+    }
+}
