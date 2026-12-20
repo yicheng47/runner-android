@@ -1,77 +1,74 @@
 package com.wycstudios.runner.android
 
+import android.content.Intent
 import android.graphics.Color
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawingPadding
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
-import androidx.compose.material3.adaptive.currentWindowAdaptiveInfoV2
-import androidx.compose.runtime.Composable
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
-import androidx.window.core.layout.WindowSizeClass
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import com.wycstudios.runner.android.ui.RunnerShell
 import com.wycstudios.runner.android.ui.theme.RunnerTheme
+import com.wycstudios.runner.android.ui.theme.RunnerThemes
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
-            navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
-        )
+        val container = (application as RunnerApp).container
+        if (savedInstanceState == null) {
+            dispatchPairingIntent(intent, container)
+        }
+
         setContent {
-            RunnerTheme {
-                RunnerPlaceholderScreen()
+            val prefs by container.preferencesStore.preferences.collectAsState()
+            val systemDark = isSystemInDarkTheme()
+            val resolvedSpec = RunnerThemes.resolve(
+                mode = prefs.appearanceMode,
+                systemDark = systemDark,
+                darkThemeId = prefs.darkThemeId,
+                lightThemeId = prefs.lightThemeId,
+            )
+
+            LaunchedEffect(resolvedSpec.isLight) {
+                val barStyle = if (resolvedSpec.isLight) {
+                    SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+                } else {
+                    SystemBarStyle.dark(Color.TRANSPARENT)
+                }
+                enableEdgeToEdge(
+                    statusBarStyle = barStyle,
+                    navigationBarStyle = barStyle,
+                )
+            }
+
+            RunnerTheme(
+                spec = resolvedSpec,
+                uiTextSizeSp = prefs.uiTextSizeSp,
+            ) {
+                RunnerShell(container = container)
             }
         }
     }
-}
 
-@Composable
-private fun RunnerPlaceholderScreen() {
-    val windowSizeClass = currentWindowAdaptiveInfoV2().windowSizeClass
-    val modeLabel = when {
-        windowSizeClass.isWidthAtLeastBreakpoint(WindowSizeClass.WIDTH_DP_EXPANDED_LOWER_BOUND) ->
-            "Expanded (Foldable / Tablet cockpit)"
-        windowSizeClass.isWidthAtLeastBreakpoint(WindowSizeClass.WIDTH_DP_MEDIUM_LOWER_BOUND) ->
-            "Medium (Fold 8 inner / split)"
-        else ->
-            "Compact (Phone / Fold 8 cover)"
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val container = (application as RunnerApp).container
+        dispatchPairingIntent(intent, container)
     }
 
-    Surface(
-        modifier = Modifier.fillMaxSize(),
-        color = MaterialTheme.colorScheme.background,
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .safeDrawingPadding()
-                .padding(24.dp),
-            verticalArrangement = Arrangement.Center,
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            Text(
-                text = "Runner",
-                style = MaterialTheme.typography.headlineMedium,
-                color = MaterialTheme.colorScheme.onBackground,
-            )
-            Text(
-                text = modeLabel,
-                modifier = Modifier.padding(top = 8.dp),
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+    private fun dispatchPairingIntent(intent: Intent?, container: RunnerContainer) {
+        if (intent?.action != Intent.ACTION_VIEW) return
+        val data = intent.data ?: return
+        if (!data.scheme.equals("runner", ignoreCase = true) || !data.host.equals("pair", ignoreCase = true)) {
+            return
         }
+        val raw = data.toString()
+        val intentKey = "${System.identityHashCode(intent)}:${raw.hashCode()}"
+        container.router.handlePairingDeepLink(rawUri = raw, intentKey = intentKey)
     }
 }

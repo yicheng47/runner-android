@@ -26,10 +26,16 @@ import com.wycstudios.runner.android.services.keystore.PairedHostKeys
 import com.wycstudios.runner.android.services.keystore.RelayRef
 import com.wycstudios.runner.android.services.keystore.SecretStore
 import com.wycstudios.runner.android.services.keystore.SecretStoreException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -45,7 +51,16 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import java.time.Instant
+import kotlin.coroutines.EmptyCoroutineContext
+
+const val LOCAL_NETWORK_PERMISSION_ERROR: String =
+    "Local network permission is required to reach this computer over LAN."
+
+class LocalNetworkPermissionRequiredException(
+    message: String = LOCAL_NETWORK_PERMISSION_ERROR,
+) : IllegalStateException(message)
 
 data class StandbyProbeSnapshot(
     val reachableRoute: RouteKind? = null,
@@ -78,16 +93,39 @@ class Hosts(
     private val helloBuild: String = BuildConfig.VERSION_NAME,
     private val deferTerminalHandled: Boolean = true,
     val relayCooldown: RelayCooldownTracker = RelayCooldownTracker(clockMs),
+    private val canUseLan: () -> Boolean = { true },
+    private val ioDispatcher: CoroutineDispatcher? = null,
 ) {
     private val reconcileMutex = Mutex()
     private val standbyProbeSemaphore = Semaphore(STANDBY_PROBE_CONCURRENCY)
     private val storesLock = Any()
     private val hostStores = LinkedHashMap<String, HostStore>()
 
+    private sealed class HostIntent {
+        val done: CompletableDeferred<Unit> = CompletableDeferred()
+
+        data class OpenHost(val fingerprint: String?, val generation: Long) : HostIntent()
+        data class EnsureOpen(val generation: Long) : HostIntent()
+        data class ReconcileRouteChange(val fingerprint: String, val enabled: Boolean) : HostIntent()
+        data class ReconcileTurnedOff(val fingerprint: String, val turnedOff: Boolean) : HostIntent()
+        data class ReorderRoutes(val fingerprint: String) : HostIntent()
+        data class ResetPolicy(val fingerprint: String) : HostIntent()
+        class OnLanPermissionGranted : HostIntent()
+    }
+
+    private val policyWriteChannel = Channel<Pair<() -> Unit, HostIntent>>(capacity = Channel.UNLIMITED)
+    private val intentChannel = Channel<HostIntent>(capacity = Channel.UNLIMITED)
+    private val dialLock = Any()
+    private var inFlightDialJob: Job? = null
+    private var inFlightDialTarget: String? = null
+    private var latestOpenGeneration: Long = 0L
+    private var pendingEnsureOpenJob: Job? = null
+
     private val _openSessionsHost = MutableStateFlow<String?>(null)
     val openSessionsHost: StateFlow<String?> = _openSessionsHost.asStateFlow()
 
     private val _activeConnection = MutableStateFlow<Pair<String?, HostConnectionState>>(null to HostConnectionState.Disconnected)
+    val activeConnectionState: StateFlow<Pair<String?, HostConnectionState>> = _activeConnection.asStateFlow()
     private val _standbyProbes = MutableStateFlow<Map<String, StandbyProbeSnapshot>>(emptyMap())
 
     @Volatile
@@ -108,24 +146,39 @@ class Hosts(
                     reconcileActiveHost()
                 }
         }
+        scope.launch(ioDispatcher ?: EmptyCoroutineContext) {
+            processPolicyWrites()
+        }
+        scope.launch {
+            processIntentQueue()
+        }
     }
 
     val computers: StateFlow<List<Computer>> = combine(
         localStore.directory,
         accountStore.state,
         preferencesStore.preferences,
-        _activeConnection,
-        _standbyProbes,
-    ) { localDir, accountState, _, activeConn, standbyMap ->
-        buildComputerProjection(localDir.computers, accountState, activeConn, standbyMap)
+        _openSessionsHost,
+        combine(_activeConnection, _standbyProbes) { a, b -> a to b },
+    ) { localDir, accountState, prefs, openFp, (activeConn, standbyMap) ->
+        buildComputerProjection(
+            localMap = localDir.computers,
+            accountState = accountState,
+            globalDefaultPriority = prefs.defaultRoutePriority,
+            openHostFp = openFp,
+            activeConnection = activeConn,
+            standbyMap = standbyMap,
+        )
     }.stateIn(
         scope = scope,
         started = SharingStarted.Eagerly,
         initialValue = buildComputerProjection(
-            localStore.current.computers,
-            accountStore.state.value,
-            _activeConnection.value,
-            _standbyProbes.value,
+            localMap = localStore.current.computers,
+            accountState = accountStore.state.value,
+            globalDefaultPriority = preferencesStore.current.defaultRoutePriority,
+            openHostFp = _openSessionsHost.value,
+            activeConnection = _activeConnection.value,
+            standbyMap = _standbyProbes.value,
         ),
     )
 
@@ -142,6 +195,208 @@ class Hosts(
      */
     suspend fun openHost(fingerprint: String?): Result<Unit> = reconcileMutex.withLock {
         openHostLocked(fingerprint)
+    }
+
+    /**
+     * Application-scoped serialized host transition and route-edit entry points.
+     * Local route writes persist off the UI thread on [policyWriteChannel] in strict FIFO order
+     * before queueing network reconciliation so rapid edits never drop writes, UI switches never
+     * stall on disk I/O or slow network dials, and route reorders never cancel an in-flight dial.
+     */
+    fun requestOpenHost(fingerprint: String?): Job {
+        val gen = synchronized(dialLock) {
+            if (inFlightDialTarget != fingerprint) {
+                inFlightDialJob?.cancel()
+            }
+            ++latestOpenGeneration
+        }
+        return enqueuePolicyWrite(HostIntent.OpenHost(fingerprint, gen)) {}
+    }
+
+    fun requestEnsureOpenHost(): Job = synchronized(dialLock) {
+        val existing = pendingEnsureOpenJob
+        if (existing != null && existing.isActive) {
+            return@synchronized existing
+        }
+        if (_openSessionsHost.value != null) {
+            return@synchronized inFlightDialJob ?: CompletableDeferred(Unit)
+        }
+        enqueuePolicyWrite(HostIntent.EnsureOpen(latestOpenGeneration)) {}.also { pendingEnsureOpenJob = it }
+    }
+
+    fun requestSetRouteEnabled(fingerprint: String, route: RouteKind, enabled: Boolean): Job =
+        enqueuePolicyWrite(HostIntent.ReconcileRouteChange(fingerprint, enabled)) {
+            localStore.setRouteEnabled(fingerprint, route, enabled)
+            if (!enabled) {
+                pruneStandbyProbeForDisabledRoute(fingerprint, route)
+            }
+        }
+
+    fun requestSetTurnedOff(fingerprint: String, turnedOff: Boolean): Job =
+        enqueuePolicyWrite(HostIntent.ReconcileTurnedOff(fingerprint, turnedOff)) {
+            localStore.setTurnedOff(fingerprint, turnedOff)
+            if (turnedOff) {
+                _standbyProbes.update { it - fingerprint }
+                cancelInFlightDial(onlyIfTarget = fingerprint)
+            }
+        }
+
+    fun requestReorderRoutes(fingerprint: String, order: List<RouteKind>): Job =
+        enqueuePolicyWrite(HostIntent.ReorderRoutes(fingerprint)) {
+            localStore.setRouteOrder(fingerprint, order)
+        }
+
+    fun requestResetRoutePolicy(fingerprint: String): Job =
+        enqueuePolicyWrite(HostIntent.ResetPolicy(fingerprint)) {
+            localStore.setRoutePolicy(fingerprint, null)
+        }
+
+    fun requestOnLocalNetworkPermissionGranted(): Job =
+        enqueuePolicyWrite(HostIntent.OnLanPermissionGranted()) {}
+
+    fun requestProbeStandbyHosts(): Job = scope.launch {
+        probeStandbyHosts()
+    }
+
+    fun requestSyncAccountHosts(): Job = scope.launch {
+        syncAccountHosts()
+    }
+
+    private fun enqueuePolicyWrite(intent: HostIntent, write: () -> Unit): Job {
+        policyWriteChannel.trySend(write to intent)
+        return intent.done
+    }
+
+    private suspend fun processPolicyWrites() {
+        for ((write, intent) in policyWriteChannel) {
+            try {
+                write()
+                intentChannel.trySend(intent)
+            } catch (err: Throwable) {
+                intent.done.completeExceptionally(err)
+                if (err is CancellationException) throw err
+            }
+        }
+    }
+
+    private fun cancelInFlightDial(onlyIfTarget: String? = null) {
+        synchronized(dialLock) {
+            if (onlyIfTarget == null) {
+                latestOpenGeneration++
+                inFlightDialJob?.cancel()
+            } else if (inFlightDialTarget == onlyIfTarget) {
+                inFlightDialJob?.cancel()
+            }
+        }
+    }
+
+    private suspend fun runTrackableDial(targetFp: String?, block: suspend () -> Unit) {
+        val job = scope.launch(start = CoroutineStart.LAZY) { block() }
+        synchronized(dialLock) {
+            inFlightDialTarget = targetFp
+            inFlightDialJob = job
+        }
+        job.start()
+        try {
+            job.join()
+        } finally {
+            synchronized(dialLock) {
+                if (inFlightDialJob === job) {
+                    inFlightDialJob = null
+                    inFlightDialTarget = null
+                }
+            }
+        }
+    }
+
+    private suspend fun processIntentQueue() {
+        for (intent in intentChannel) {
+            try {
+                when (intent) {
+                    is HostIntent.OpenHost -> {
+                        val isLatest = synchronized(dialLock) { intent.generation == latestOpenGeneration }
+                        if (isLatest) {
+                            runTrackableDial(intent.fingerprint) {
+                                openHost(intent.fingerprint)
+                            }
+                        }
+                    }
+                    is HostIntent.EnsureOpen -> {
+                        val isLatest = synchronized(dialLock) { intent.generation == latestOpenGeneration }
+                        if (isLatest && _openSessionsHost.value == null) {
+                            val paired = localStore.current.computers
+                            if (paired.isNotEmpty()) {
+                                val candidate = paired.entries.firstOrNull { !it.value.isTurnedOff }?.key
+                                    ?: paired.keys.first()
+                                runTrackableDial(candidate) { openHost(candidate) }
+                            }
+                        }
+                    }
+                    is HostIntent.ReconcileRouteChange -> {
+                        if (_openSessionsHost.value == intent.fingerprint) {
+                            runTrackableDial(intent.fingerprint) {
+                                reconcileActiveHost()
+                                if (intent.enabled && !localStore.isTurnedOff(intent.fingerprint)) {
+                                    if (activeClient == null) {
+                                        openHost(intent.fingerprint)
+                                    } else {
+                                        probeHigherRouteForActiveHost()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    is HostIntent.ReconcileTurnedOff -> {
+                        if (_openSessionsHost.value == intent.fingerprint) {
+                            if (intent.turnedOff) {
+                                reconcileActiveHost()
+                            } else if (activeClient == null && !localStore.isTurnedOff(intent.fingerprint)) {
+                                runTrackableDial(intent.fingerprint) { openHost(intent.fingerprint) }
+                            }
+                        }
+                    }
+                    is HostIntent.ReorderRoutes -> {
+                        if (_openSessionsHost.value == intent.fingerprint &&
+                            activeClient != null &&
+                            !localStore.isTurnedOff(intent.fingerprint)
+                        ) {
+                            runTrackableDial(intent.fingerprint) {
+                                probeHigherRouteForActiveHost()
+                            }
+                        }
+                    }
+                    is HostIntent.ResetPolicy -> {
+                        if (_openSessionsHost.value == intent.fingerprint) {
+                            runTrackableDial(intent.fingerprint) {
+                                reconcileActiveHost()
+                                if (!localStore.isTurnedOff(intent.fingerprint)) {
+                                    if (activeClient == null) {
+                                        openHost(intent.fingerprint)
+                                    } else {
+                                        probeHigherRouteForActiveHost()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    is HostIntent.OnLanPermissionGranted -> {
+                        val fp = _openSessionsHost.value
+                        if (fp != null && !localStore.isTurnedOff(fp)) {
+                            runTrackableDial(fp) {
+                                if (activeClient == null || activeClient?.state?.value !is HostConnectionState.Connected) {
+                                    openHost(fp)
+                                } else {
+                                    probeHigherRouteForActiveHost()
+                                }
+                            }
+                        }
+                        requestProbeStandbyHosts()
+                    }
+                }
+            } finally {
+                intent.done.complete(Unit)
+            }
+        }
     }
 
     /**
@@ -185,6 +440,7 @@ class Hosts(
         }
         val local = localStore.get(fingerprint)
             ?: return Result.failure(IllegalStateException("Computer is not paired."))
+        _standbyProbes.update { it - fingerprint }
         if (local.isTurnedOff) {
             closeActiveClientLocked()
             _openSessionsHost.value = fingerprint
@@ -199,7 +455,15 @@ class Hosts(
         if (targets.isEmpty()) {
             closeActiveClientLocked()
             _openSessionsHost.value = fingerprint
-            return Result.failure(IllegalStateException("No enabled routes available for this computer."))
+            val lanBlockedByPermission = local.lan != null &&
+                RouteKind.Lan !in local.routeOverride?.disabled.orEmpty() &&
+                !canUseLan()
+            return if (lanBlockedByPermission) {
+                _activeConnection.value = fingerprint to HostConnectionState.Error(LOCAL_NETWORK_PERMISSION_ERROR)
+                Result.failure(LocalNetworkPermissionRequiredException())
+            } else {
+                Result.failure(IllegalStateException("No enabled routes available for this computer."))
+            }
         }
 
         val allowedKinds = targets.mapTo(HashSet()) { it.kind }
@@ -212,6 +476,7 @@ class Hosts(
         }
         closeActiveClientLocked()
         _openSessionsHost.value = fingerprint
+        _standbyProbes.update { it - fingerprint }
         return connectNewClientLocked(fingerprint, targets, keys)
     }
 
@@ -225,7 +490,16 @@ class Hosts(
         store.bindClient(client)
         attachActiveClientLocked(client)
 
-        val result = client.connect(targets, keys)
+        val result = try {
+            client.connect(targets, keys)
+        } catch (ce: CancellationException) {
+            withContext(NonCancellable) {
+                if (activeClient === client) {
+                    closeActiveClientLocked()
+                }
+            }
+            throw ce
+        }
         result.onSuccess { welcome ->
             localStore.recordWelcomeMetadata(
                 fingerprint = fingerprint,
@@ -244,91 +518,108 @@ class Hosts(
      * Pairs using a `runner://pair` QR code / link (`PairMode.Link`, `0x08`).
      * Enforces canonical account origin before ever attaching a Relay Bearer token: skips a
      * mismatched Relay route when direct routes are present and fails Relay-only mismatches
-     * without dialing.
+     * without dialing. Restores the previous active host on failure or cancellation, and respects
+     * saved route/turned-off policies after re-pairing.
      */
-    suspend fun pairWithLink(link: PairingLink): Result<Computer> = reconcileMutex.withLock {
-        val targets = buildPairingTargetsFromLink(link).getOrElse { err ->
-            return Result.failure(err)
-        }
-        closeActiveClientLocked()
+    suspend fun pairWithLink(link: PairingLink): Result<Computer> {
+        cancelInFlightDial()
+        return reconcileMutex.withLock {
+            val previousOpenFp = _openSessionsHost.value
+            val previousWasConnected = activeClient?.fingerprint == previousOpenFp &&
+                activeClient?.state?.value is HostConnectionState.Connected
+            val targets = buildPairingTargetsFromLink(link).getOrElse { err ->
+                return@withLock Result.failure(err)
+            }
+            val clientKeys = try {
+                secretStore.getHostKeys(link.fingerprint)?.clientKeyPair() ?: X25519KeyPair.generate()
+            } catch (err: SecretStoreException) {
+                return@withLock Result.failure(err)
+            }
+            closeActiveClientLocked()
 
-        val clientKeys = try {
-            secretStore.getHostKeys(link.fingerprint)?.clientKeyPair() ?: X25519KeyPair.generate()
-        } catch (err: SecretStoreException) {
-            return Result.failure(err)
-        }
-        val client = createClient(link.fingerprint)
-        val store = hostStoreFor(link.fingerprint)
-        store.bindClient(client)
-        attachActiveClientLocked(client)
-        _openSessionsHost.value = link.fingerprint
+            val client = createClient(link.fingerprint)
+            val store = hostStoreFor(link.fingerprint)
+            store.bindClient(client)
+            attachActiveClientLocked(client)
+            _openSessionsHost.value = link.fingerprint
 
-        val deviceName = preferencesStore.current.deviceName
-        val pairResult = client.pair(
-            routes = targets,
-            keys = clientKeys,
-            mode = PairMode.Link,
-            secret = link.secret,
-            deviceName = deviceName,
-            expectedHostFingerprint = link.fingerprint,
-        )
-        return pairResult.fold(
-            onSuccess = { paired ->
-                val timestamp = nowIso()
-                try {
-                    secretStore.putHostKeys(
-                        PairedHostKeys.fromRaw(
-                            fingerprint = paired.hostFingerprint,
-                            clientPrivateKey = clientKeys.privateKeyCopy(),
-                            hostPublicKey = paired.hostPublicKey,
-                            pairedAt = timestamp,
-                        ),
+            val deviceName = preferencesStore.current.deviceName
+            val pairResult = try {
+                client.pair(
+                    routes = targets,
+                    keys = clientKeys,
+                    mode = PairMode.Link,
+                    secret = link.secret,
+                    deviceName = deviceName,
+                    expectedHostFingerprint = link.fingerprint,
+                )
+            } catch (ce: CancellationException) {
+                clientKeys.zeroize()
+                withContext(NonCancellable) {
+                    restorePreviousHostAfterPairingAbortLocked(previousOpenFp, link.fingerprint, previousWasConnected)
+                }
+                throw ce
+            }
+
+            pairResult.fold(
+                onSuccess = { paired ->
+                    val timestamp = nowIso()
+                    val savedKeys = PairedHostKeys.fromRaw(
+                        fingerprint = paired.hostFingerprint,
+                        clientPrivateKey = clientKeys.privateKeyCopy(),
+                        hostPublicKey = paired.hostPublicKey,
+                        pairedAt = timestamp,
                     )
-                } catch (err: SecretStoreException) {
+                    try {
+                        secretStore.putHostKeys(savedKeys)
+                    } catch (err: SecretStoreException) {
+                        clientKeys.zeroize()
+                        restorePreviousHostAfterPairingAbortLocked(previousOpenFp, link.fingerprint, previousWasConnected)
+                        return@withLock Result.failure(err)
+                    }
                     clientKeys.zeroize()
-                    closeActiveClientLocked()
-                    return Result.failure(err)
-                }
-                clientKeys.zeroize()
-                val canonicalLinkOrigin = OriginValidator.canonicalOrigin(link.origin).getOrNull()
-                val relayRef = if (link.relayHostId != null && canonicalLinkOrigin != null) {
-                    RelayRef(hostId = link.relayHostId, origin = canonicalLinkOrigin)
-                } else {
-                    null
-                }
-                localStore.upsertPaired(
-                    fingerprint = paired.hostFingerprint,
-                    name = paired.welcome.name.ifBlank { link.name ?: paired.hostFingerprint },
-                    pairedAt = timestamp,
-                    relay = relayRef,
-                    lan = link.lanEndpoint(),
-                    tailscale = link.tailscaleEndpoint(),
-                    lastSeenAt = timestamp,
-                )
-                localStore.recordWelcomeMetadata(
-                    fingerprint = paired.hostFingerprint,
-                    name = paired.welcome.name,
-                    platform = paired.welcome.platform,
-                    runnerVersion = paired.welcome.runnerVersion,
-                    lan = paired.welcome.lan,
-                    tailscale = paired.welcome.tailscale,
-                    lastSeenAt = timestamp,
-                )
-                val projected = computers.value.firstOrNull { it.fingerprint == paired.hostFingerprint }
-                    ?: Computer(id = paired.hostFingerprint, fingerprint = paired.hostFingerprint, name = paired.welcome.name, paired = true)
-                Result.success(projected)
-            },
-            onFailure = { err ->
-                clientKeys.zeroize()
-                closeActiveClientLocked()
-                Result.failure(err)
-            },
-        )
+                    val canonicalLinkOrigin = OriginValidator.canonicalOrigin(link.origin).getOrNull()
+                    val relayRef = if (link.relayHostId != null && canonicalLinkOrigin != null) {
+                        RelayRef(hostId = link.relayHostId, origin = canonicalLinkOrigin)
+                    } else {
+                        null
+                    }
+                    localStore.upsertPaired(
+                        fingerprint = paired.hostFingerprint,
+                        name = paired.welcome.name.ifBlank { link.name ?: paired.hostFingerprint },
+                        pairedAt = timestamp,
+                        relay = relayRef,
+                        lan = link.lanEndpoint(),
+                        tailscale = link.tailscaleEndpoint(),
+                        lastSeenAt = timestamp,
+                    )
+                    localStore.recordWelcomeMetadata(
+                        fingerprint = paired.hostFingerprint,
+                        name = paired.welcome.name,
+                        platform = paired.welcome.platform,
+                        runnerVersion = paired.welcome.runnerVersion,
+                        lan = paired.welcome.lan,
+                        tailscale = paired.welcome.tailscale,
+                        lastSeenAt = timestamp,
+                    )
+                    enforcePolicyAfterPairingLocked(paired.hostFingerprint, paired.route, savedKeys)
+                    val projected = computers.value.firstOrNull { it.fingerprint == paired.hostFingerprint }
+                        ?: Computer(id = paired.hostFingerprint, fingerprint = paired.hostFingerprint, name = paired.welcome.name, paired = true)
+                    Result.success(projected)
+                },
+                onFailure = { err ->
+                    clientKeys.zeroize()
+                    restorePreviousHostAfterPairingAbortLocked(previousOpenFp, link.fingerprint, previousWasConnected)
+                    Result.failure(err)
+                },
+            )
+        }
     }
 
     /**
      * Pairs via 6-digit PIN over Relay (`PairMode.Pin`, `0x03`). Strictly requires the canonical
-     * signed-in account origin before dialing and preserves previously saved direct routes.
+     * signed-in account origin before dialing, preserves previously saved direct routes, restores
+     * the previous host on failure or cancellation, and respects saved route/turned-off policies.
      */
     suspend fun pairWithRelayPin(
         fingerprint: String,
@@ -336,97 +627,150 @@ class Hosts(
         pin: String,
         origin: String? = null,
         displayName: String? = null,
-    ): Result<Computer> = reconcileMutex.withLock {
-        if (!Fingerprint.isValid(fingerprint)) {
-            return Result.failure(IllegalArgumentException("Invalid host fingerprint."))
-        }
-        if (relayHostId.toULongOrNull() == null) {
-            return Result.failure(IllegalArgumentException("Invalid relay host ID."))
-        }
-        if (!PinValidator.isValidFormat(pin)) {
-            return Result.failure(IllegalArgumentException("The PIN must be exactly six digits."))
-        }
-        val accountCred = accountStore.currentCredential()
-            ?: return Result.failure(IllegalStateException("Sign in to Runner Hub to pair over Relay."))
-        val canonicalAccountOrigin = OriginValidator.canonicalOrigin(accountCred.origin).getOrElse {
-            return Result.failure(IllegalStateException("Saved account has an invalid origin."))
-        }
-        if (origin != null) {
-            val canonicalRequested = OriginValidator.canonicalOrigin(origin).getOrElse { err ->
-                return Result.failure(err)
+    ): Result<Computer> {
+        cancelInFlightDial()
+        return reconcileMutex.withLock {
+            val previousOpenFp = _openSessionsHost.value
+            val previousWasConnected = activeClient?.fingerprint == previousOpenFp &&
+                activeClient?.state?.value is HostConnectionState.Connected
+            if (!Fingerprint.isValid(fingerprint)) {
+                return@withLock Result.failure(IllegalArgumentException("Invalid host fingerprint."))
             }
-            if (canonicalRequested != canonicalAccountOrigin) {
-                return Result.failure(
-                    IllegalArgumentException("Relay origin does not match the signed-in account."),
-                )
+            if (relayHostId.toULongOrNull() == null) {
+                return@withLock Result.failure(IllegalArgumentException("Invalid relay host ID."))
             }
-        }
-        closeActiveClientLocked()
-
-        val clientKeys = X25519KeyPair.generate()
-        val client = createClient(fingerprint)
-        val store = hostStoreFor(fingerprint)
-        store.bindClient(client)
-        attachActiveClientLocked(client)
-        _openSessionsHost.value = fingerprint
-
-        val target = RouteTarget.Relay(
-            origin = canonicalAccountOrigin,
-            relayHostId = relayHostId,
-            credential = accountCred.credential,
-        )
-        val pairResult = client.pair(
-            routes = listOf(target),
-            keys = clientKeys,
-            mode = PairMode.Pin,
-            secret = Secret(pin),
-            deviceName = preferencesStore.current.deviceName,
-            expectedHostFingerprint = fingerprint,
-        )
-        return pairResult.fold(
-            onSuccess = { paired ->
-                val timestamp = nowIso()
-                try {
-                    secretStore.putHostKeys(
-                        PairedHostKeys.fromRaw(
-                            fingerprint = paired.hostFingerprint,
-                            clientPrivateKey = clientKeys.privateKeyCopy(),
-                            hostPublicKey = paired.hostPublicKey,
-                            pairedAt = timestamp,
-                        ),
-                    )
-                } catch (err: SecretStoreException) {
-                    clientKeys.zeroize()
-                    closeActiveClientLocked()
-                    return Result.failure(err)
+            if (!PinValidator.isValidFormat(pin)) {
+                return@withLock Result.failure(IllegalArgumentException("The PIN must be exactly six digits."))
+            }
+            val accountCred = accountStore.currentCredential()
+                ?: return@withLock Result.failure(IllegalStateException("Sign in to Runner Hub to pair over Relay."))
+            val canonicalAccountOrigin = OriginValidator.canonicalOrigin(accountCred.origin).getOrElse {
+                return@withLock Result.failure(IllegalStateException("Saved account has an invalid origin."))
+            }
+            if (origin != null) {
+                val canonicalRequested = OriginValidator.canonicalOrigin(origin).getOrElse { err ->
+                    return@withLock Result.failure(err)
                 }
-                clientKeys.zeroize()
-                localStore.upsertPaired(
-                    fingerprint = paired.hostFingerprint,
-                    name = paired.welcome.name.ifBlank { displayName ?: paired.hostFingerprint },
-                    pairedAt = timestamp,
-                    relay = RelayRef(hostId = relayHostId, origin = canonicalAccountOrigin),
-                    lastSeenAt = timestamp,
+                if (canonicalRequested != canonicalAccountOrigin) {
+                    return@withLock Result.failure(
+                        IllegalArgumentException("Relay origin does not match the signed-in account."),
+                    )
+                }
+            }
+            closeActiveClientLocked()
+
+            val clientKeys = X25519KeyPair.generate()
+            val client = createClient(fingerprint)
+            val store = hostStoreFor(fingerprint)
+            store.bindClient(client)
+            attachActiveClientLocked(client)
+            _openSessionsHost.value = fingerprint
+
+            val target = RouteTarget.Relay(
+                origin = canonicalAccountOrigin,
+                relayHostId = relayHostId,
+                credential = accountCred.credential,
+            )
+            val pairResult = try {
+                client.pair(
+                    routes = listOf(target),
+                    keys = clientKeys,
+                    mode = PairMode.Pin,
+                    secret = Secret(pin),
+                    deviceName = preferencesStore.current.deviceName,
+                    expectedHostFingerprint = fingerprint,
                 )
-                localStore.recordWelcomeMetadata(
-                    fingerprint = paired.hostFingerprint,
-                    name = paired.welcome.name,
-                    platform = paired.welcome.platform,
-                    runnerVersion = paired.welcome.runnerVersion,
-                    lan = paired.welcome.lan,
-                    tailscale = paired.welcome.tailscale,
-                    lastSeenAt = timestamp,
-                )
-                val projected = computers.value.firstOrNull { it.fingerprint == paired.hostFingerprint }
-                    ?: Computer(id = paired.hostFingerprint, fingerprint = paired.hostFingerprint, name = paired.welcome.name, paired = true)
-                Result.success(projected)
-            },
-            onFailure = { err ->
+            } catch (ce: CancellationException) {
                 clientKeys.zeroize()
-                closeActiveClientLocked()
-                Result.failure(err)
-            },
-        )
+                withContext(NonCancellable) {
+                    restorePreviousHostAfterPairingAbortLocked(previousOpenFp, fingerprint, previousWasConnected)
+                }
+                throw ce
+            }
+
+            pairResult.fold(
+                onSuccess = { paired ->
+                    val timestamp = nowIso()
+                    val savedKeys = PairedHostKeys.fromRaw(
+                        fingerprint = paired.hostFingerprint,
+                        clientPrivateKey = clientKeys.privateKeyCopy(),
+                        hostPublicKey = paired.hostPublicKey,
+                        pairedAt = timestamp,
+                    )
+                    try {
+                        secretStore.putHostKeys(savedKeys)
+                    } catch (err: SecretStoreException) {
+                        clientKeys.zeroize()
+                        restorePreviousHostAfterPairingAbortLocked(previousOpenFp, fingerprint, previousWasConnected)
+                        return@withLock Result.failure(err)
+                    }
+                    clientKeys.zeroize()
+                    localStore.upsertPaired(
+                        fingerprint = paired.hostFingerprint,
+                        name = paired.welcome.name.ifBlank { displayName ?: paired.hostFingerprint },
+                        pairedAt = timestamp,
+                        relay = RelayRef(hostId = relayHostId, origin = canonicalAccountOrigin),
+                        lastSeenAt = timestamp,
+                    )
+                    localStore.recordWelcomeMetadata(
+                        fingerprint = paired.hostFingerprint,
+                        name = paired.welcome.name,
+                        platform = paired.welcome.platform,
+                        runnerVersion = paired.welcome.runnerVersion,
+                        lan = paired.welcome.lan,
+                        tailscale = paired.welcome.tailscale,
+                        lastSeenAt = timestamp,
+                    )
+                    enforcePolicyAfterPairingLocked(paired.hostFingerprint, paired.route, savedKeys)
+                    val projected = computers.value.firstOrNull { it.fingerprint == paired.hostFingerprint }
+                        ?: Computer(id = paired.hostFingerprint, fingerprint = paired.hostFingerprint, name = paired.welcome.name, paired = true)
+                    Result.success(projected)
+                },
+                onFailure = { err ->
+                    clientKeys.zeroize()
+                    restorePreviousHostAfterPairingAbortLocked(previousOpenFp, fingerprint, previousWasConnected)
+                    Result.failure(err)
+                },
+            )
+        }
+    }
+
+    private suspend fun restorePreviousHostAfterPairingAbortLocked(
+        previousOpenFp: String?,
+        attemptedFp: String,
+        previousWasConnected: Boolean,
+    ) {
+        closeActiveClientLocked()
+        if (previousOpenFp != null && localStore.get(previousOpenFp) != null) {
+            _openSessionsHost.value = previousOpenFp
+            val shouldReconnect = (previousOpenFp != attemptedFp || previousWasConnected) &&
+                !localStore.isTurnedOff(previousOpenFp)
+            if (shouldReconnect) {
+                requestOpenHost(previousOpenFp)
+            }
+        } else {
+            _openSessionsHost.value = null
+        }
+    }
+
+    private suspend fun enforcePolicyAfterPairingLocked(
+        fingerprint: String,
+        pairedRoute: RouteKind,
+        savedKeys: PairedHostKeys,
+    ) {
+        val savedLocal = localStore.get(fingerprint) ?: return
+        if (savedLocal.isTurnedOff) {
+            closeActiveClientLocked()
+            return
+        }
+        val allowedTargets = buildOrderedTargets(fingerprint, savedLocal)
+        val allowedKinds = allowedTargets.mapTo(HashSet()) { it.kind }
+        if (pairedRoute !in allowedKinds) {
+            closeActiveClientLocked()
+            if (allowedTargets.isNotEmpty()) {
+                connectNewClientLocked(fingerprint, allowedTargets, savedKeys)
+            }
+        }
     }
 
     /**
@@ -458,6 +802,7 @@ class Hosts(
      */
     suspend fun probeStandbyHosts(): Map<String, StandbyProbeSnapshot> = coroutineScope {
         val activeFp = _openSessionsHost.value
+        val lanAllowed = canUseLan()
         val candidates = localStore.current.computers.entries
             .filter { (fp, local) -> fp != activeFp && !local.isTurnedOff }
             .mapNotNull { (fp, local) ->
@@ -465,7 +810,7 @@ class Hosts(
                 val directRoutes = local.effectiveRoutes(
                     globalPriority = preferencesStore.current.defaultRoutePriority,
                     signedIn = false,
-                ).filter { it != RouteKind.Relay }
+                ).filter { it != RouteKind.Relay && (it != RouteKind.Lan || lanAllowed) }
                 if (directRoutes.isEmpty()) return@mapNotNull null
                 Triple(fp, local, directRoutes to keys)
             }
@@ -527,7 +872,8 @@ class Hosts(
             }
         }.awaitAll().toMap()
 
-        _standbyProbes.update { current -> current + results }
+        val eligibleFps = candidates.mapTo(HashSet()) { it.first }
+        _standbyProbes.update { current -> current.filterKeys { it in eligibleFps } + results }
         results
     }
 
@@ -541,6 +887,12 @@ class Hosts(
         address: String,
         port: Int,
     ): DirectEndpointTestResult {
+        if (route == RouteKind.Lan && !canUseLan()) {
+            return DirectEndpointTestResult.Failed(
+                kind = DirectProbeFailureKind.Unreachable,
+                message = LOCAL_NETWORK_PERMISSION_ERROR,
+            )
+        }
         val normalized = DirectEndpoint.normalize(route, address, port).getOrElse { err ->
             return DirectEndpointTestResult.Failed(
                 kind = DirectProbeFailureKind.Unreachable,
@@ -601,20 +953,71 @@ class Hosts(
 
     suspend fun setRouteEnabled(fingerprint: String, route: RouteKind, enabled: Boolean) {
         localStore.setRouteEnabled(fingerprint, route, enabled)
+        if (!enabled) {
+            pruneStandbyProbeForDisabledRoute(fingerprint, route)
+        }
         if (_openSessionsHost.value == fingerprint) {
             reconcileActiveHost()
+            if (enabled) {
+                if (activeClient == null) {
+                    openHost(fingerprint)
+                } else {
+                    probeHigherRouteForActiveHost()
+                }
+            }
         }
     }
 
     suspend fun setTurnedOff(fingerprint: String, turnedOff: Boolean) {
         localStore.setTurnedOff(fingerprint, turnedOff)
-        if (turnedOff && _openSessionsHost.value == fingerprint) {
-            reconcileActiveHost()
+        if (turnedOff) {
+            _standbyProbes.update { it - fingerprint }
+        }
+        if (_openSessionsHost.value == fingerprint) {
+            if (turnedOff) {
+                reconcileActiveHost()
+            } else if (activeClient == null) {
+                openHost(fingerprint)
+            }
+        }
+    }
+
+    private fun pruneStandbyProbeForDisabledRoute(fingerprint: String, route: RouteKind) {
+        _standbyProbes.update { current ->
+            val prev = current[fingerprint] ?: return@update current
+            val clearedReachable = if (prev.reachableRoute == route) null else prev.reachableRoute
+            val clearedRtt = if (prev.reachableRoute == route) null else prev.rttMs
+            val next = prev.copy(
+                reachableRoute = clearedReachable,
+                rttMs = clearedRtt,
+                lanDiagnostic = if (route == RouteKind.Lan) null else prev.lanDiagnostic,
+                tailscaleDiagnostic = if (route == RouteKind.Tailscale) null else prev.tailscaleDiagnostic,
+            )
+            current + (fingerprint to next)
         }
     }
 
     fun setRouteOrder(fingerprint: String, order: List<RouteKind>) {
         localStore.setRouteOrder(fingerprint, order)
+    }
+
+    suspend fun reorderRoutes(fingerprint: String, order: List<RouteKind>) {
+        localStore.setRouteOrder(fingerprint, order)
+        if (_openSessionsHost.value == fingerprint && activeClient != null) {
+            probeHigherRouteForActiveHost()
+        }
+    }
+
+    suspend fun resetRoutePolicy(fingerprint: String) {
+        localStore.setRoutePolicy(fingerprint, null)
+        if (_openSessionsHost.value == fingerprint) {
+            reconcileActiveHost()
+            if (activeClient == null) {
+                openHost(fingerprint)
+            } else {
+                probeHigherRouteForActiveHost()
+            }
+        }
     }
 
     suspend fun syncAccountHosts(): Result<List<Computer>> {
@@ -646,22 +1049,25 @@ class Hosts(
      * local directory row. If secure storage is unavailable, surfaces the failure and keeps the
      * local entry intact so the user can retry without Hub sync recreating a half-deleted entry.
      */
-    suspend fun forgetComputer(fingerprint: String): Result<Unit> = reconcileMutex.withLock {
-        if (_openSessionsHost.value == fingerprint) {
-            closeActiveClientLocked()
-            _openSessionsHost.value = null
+    suspend fun forgetComputer(fingerprint: String): Result<Unit> {
+        cancelInFlightDial(onlyIfTarget = fingerprint)
+        return reconcileMutex.withLock {
+            if (_openSessionsHost.value == fingerprint) {
+                closeActiveClientLocked()
+                _openSessionsHost.value = null
+            }
+            try {
+                secretStore.deleteHostKeys(fingerprint)
+            } catch (err: SecretStoreException) {
+                return@withLock Result.failure(err)
+            }
+            localStore.remove(fingerprint)
+            synchronized(storesLock) {
+                hostStores.remove(fingerprint)?.unbindClient(preserveState = false)
+            }
+            _standbyProbes.update { it - fingerprint }
+            Result.success(Unit)
         }
-        try {
-            secretStore.deleteHostKeys(fingerprint)
-        } catch (err: SecretStoreException) {
-            return@withLock Result.failure(err)
-        }
-        localStore.remove(fingerprint)
-        synchronized(storesLock) {
-            hostStores.remove(fingerprint)?.unbindClient(preserveState = false)
-        }
-        _standbyProbes.update { it - fingerprint }
-        Result.success(Unit)
     }
 
     private fun isRouteCurrentlyAllowed(fingerprint: String, target: RouteTarget): Boolean {
@@ -713,15 +1119,20 @@ class Hosts(
 
     private suspend fun closeActiveClientLocked() {
         val existing = activeClient ?: return
-        activeClient = null
-        activeStateJob?.cancel()
-        activeStateJob = null
-        existing.disconnect()
-        existing.close()
-        synchronized(storesLock) {
-            hostStores[existing.fingerprint]?.unbindClient(preserveState = true)
+        withContext(NonCancellable) {
+            activeClient = null
+            activeStateJob?.cancel()
+            activeStateJob = null
+            try {
+                existing.disconnect()
+            } finally {
+                existing.close()
+                synchronized(storesLock) {
+                    hostStores[existing.fingerprint]?.unbindClient(preserveState = true)
+                }
+                _activeConnection.value = null to HostConnectionState.Disconnected
+            }
         }
-        _activeConnection.value = null to HostConnectionState.Disconnected
     }
 
     private fun buildOrderedTargets(fingerprint: String, local: LocalComputer): List<RouteTarget> {
@@ -745,9 +1156,10 @@ class Hosts(
             relayHostIdOverride = relayHostId,
             accountOrigin = canonicalAccountOrigin,
         )
+        val lanAllowed = canUseLan()
         return routes.mapNotNull { kind ->
             when (kind) {
-                RouteKind.Lan -> local.lan?.let { RouteTarget.Direct(RouteKind.Lan, it.endpoint) }
+                RouteKind.Lan -> if (lanAllowed) local.lan?.let { RouteTarget.Direct(RouteKind.Lan, it.endpoint) } else null
                 RouteKind.Tailscale -> local.tailscale?.let { RouteTarget.Direct(RouteKind.Tailscale, it.endpoint) }
                 RouteKind.Relay -> {
                     if (accountCred != null && canonicalAccountOrigin != null && relayHostId != null) {
@@ -769,8 +1181,12 @@ class Hosts(
             OriginValidator.canonicalOrigin(it.origin).getOrNull()
         }
 
+        val lanAllowed = canUseLan()
         val targets = ArrayList<RouteTarget>(3)
-        link.lanEndpoint()?.let { targets.add(RouteTarget.Direct(RouteKind.Lan, it)) }
+        var lanBlocked = false
+        link.lanEndpoint()?.let {
+            if (lanAllowed) targets.add(RouteTarget.Direct(RouteKind.Lan, it)) else lanBlocked = true
+        }
         link.tailscaleEndpoint()?.let { targets.add(RouteTarget.Direct(RouteKind.Tailscale, it)) }
 
         val relayId = link.relayHostId
@@ -785,12 +1201,12 @@ class Hosts(
         }
 
         if (targets.isEmpty()) {
-            return if (originMismatch) {
-                Result.failure(
+            return when {
+                lanBlocked -> Result.failure(LocalNetworkPermissionRequiredException())
+                originMismatch -> Result.failure(
                     IllegalArgumentException("Pairing link relay origin does not match the signed-in account."),
                 )
-            } else {
-                Result.failure(
+                else -> Result.failure(
                     IllegalStateException("No usable routes in pairing link (sign in for Relay-only links)."),
                 )
             }
@@ -801,6 +1217,8 @@ class Hosts(
     private fun buildComputerProjection(
         localMap: Map<String, LocalComputer>,
         accountState: AccountState,
+        globalDefaultPriority: List<RouteKind>,
+        openHostFp: String?,
         activeConnection: Pair<String?, HostConnectionState>,
         standbyMap: Map<String, StandbyProbeSnapshot>,
     ): List<Computer> {
@@ -809,22 +1227,38 @@ class Hosts(
         val relayByFp = relayHosts.associateBy { it.fingerprint }
         val result = ArrayList<Computer>(localMap.size + relayHosts.size)
         val seen = HashSet<String>()
+        val lanAllowed = canUseLan()
 
         for ((fp, local) in localMap) {
             seen.add(fp)
             val relayHost = relayByFp[fp]
-            val isActive = activeConnection.first == fp
-            val connState = if (isActive) activeConnection.second else null
+            val isSelectedOpen = openHostFp == fp
+            val isActiveConn = activeConnection.first == fp
+            val connState = if (isActiveConn) activeConnection.second else null
             val connected = connState as? HostConnectionState.Connected
-            val standby = standbyMap[fp]
+            val standby = if (!isSelectedOpen && !local.isTurnedOff) standbyMap[fp] else null
+            val allowedDirectRoutes = if (local.isTurnedOff) {
+                emptySet()
+            } else {
+                local.effectiveRoutes(
+                    globalPriority = globalDefaultPriority,
+                    signedIn = false,
+                ).filter { it != RouteKind.Relay && (it != RouteKind.Lan || lanAllowed) }.toSet()
+            }
+            val validStandbyRoute = standby?.reachableRoute?.takeIf { it in allowedDirectRoutes }
+            val validStandbyRtt = if (validStandbyRoute != null) standby.rttMs else null
+
             val matchingLocalRelayId = local.relay
                 ?.takeIf { signedIn == null || it.origin == signedIn.origin }
                 ?.hostId
             val relayId = relayHost?.relayHostId ?: matchingLocalRelayId
+            val relayDisabled = RouteKind.Relay in local.routeOverride?.disabled.orEmpty()
+            val relayOnline = !local.isTurnedOff && !relayDisabled && signedIn != null && relayId != null && relayHost?.online == true
+
             val online = when {
                 connected != null -> true
-                !local.isTurnedOff && standby?.reachableRoute != null -> true
-                !local.isTurnedOff && relayHost?.online == true -> true
+                validStandbyRoute != null -> true
+                relayOnline -> true
                 else -> false
             }
             result.add(
@@ -846,14 +1280,14 @@ class Hosts(
                         relayHostIdOverride = relayId,
                         accountOrigin = signedIn?.origin,
                     ),
-                    activeRoute = connected?.route ?: standby?.reachableRoute,
-                    activeRttMs = connected?.rttMs ?: standby?.rttMs,
+                    activeRoute = connected?.route ?: validStandbyRoute,
+                    activeRttMs = if (connected != null) connected.rttMs else validStandbyRtt,
                     lanEndpoint = local.lan?.endpoint,
                     tailscaleEndpoint = local.tailscale?.endpoint,
                     lanAutoLearned = local.lan?.autoLearned,
                     tailscaleAutoLearned = local.tailscale?.autoLearned,
-                    lanDiagnostic = standby?.lanDiagnostic,
-                    tailscaleDiagnostic = standby?.tailscaleDiagnostic,
+                    lanDiagnostic = standby?.lanDiagnostic?.takeIf { RouteKind.Lan in allowedDirectRoutes },
+                    tailscaleDiagnostic = standby?.tailscaleDiagnostic?.takeIf { RouteKind.Tailscale in allowedDirectRoutes },
                     routePinned = local.routeOverride != null && !local.routeOverride.useDefault,
                     routeOverride = local.routeOverride,
                 ),

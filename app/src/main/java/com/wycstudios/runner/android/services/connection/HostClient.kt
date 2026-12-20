@@ -884,6 +884,7 @@ class HostClient(
         } catch (err: Throwable) {
             conn.cancel()
             channel.close()
+            if (err is CancellationException) throw err
             Result.failure(err)
         }
     }
@@ -934,6 +935,7 @@ class HostClient(
         } catch (err: Throwable) {
             conn.cancel()
             channel.close()
+            if (err is CancellationException) throw err
             Result.failure(err)
         }
     }
