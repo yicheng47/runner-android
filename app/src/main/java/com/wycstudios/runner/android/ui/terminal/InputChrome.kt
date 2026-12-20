@@ -17,12 +17,17 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.wycstudios.runner.android.stores.AppPreferences
 import com.wycstudios.runner.android.terminal.ALT
 import com.wycstudios.runner.android.terminal.CTRL
 import com.wycstudios.runner.android.ui.components.RunnerIcons
@@ -83,6 +88,38 @@ internal fun DraftPanel(
     }
 }
 
+private data class KeyIconSpec(
+    val icon: ImageVector,
+    val contentDescription: String,
+)
+
+private val KEY_BAR_ICONS: Map<String, KeyIconSpec> = mapOf(
+    "tab" to KeyIconSpec(RunnerIcons.Tab, "Tab"),
+    "shiftTab" to KeyIconSpec(RunnerIcons.ShiftTab, "Shift+Tab"),
+    "return" to KeyIconSpec(RunnerIcons.Return, "Return"),
+    "paste" to KeyIconSpec(RunnerIcons.Clipboard, "Paste"),
+    "up" to KeyIconSpec(RunnerIcons.ArrowUp, "Up"),
+    "down" to KeyIconSpec(RunnerIcons.ArrowDown, "Down"),
+    "left" to KeyIconSpec(RunnerIcons.ArrowLeft, "Left"),
+    "right" to KeyIconSpec(RunnerIcons.ArrowRight, "Right"),
+)
+
+private val MORE_MENU_TOKENS: List<String> =
+    AppPreferences.ALL_KEY_BAR_TOKENS.filterNot { it == "ctrl" || it == "alt" }
+
+private fun keyBarMenuLabel(token: String): String = when (token) {
+    "esc" -> "Esc"
+    "tab" -> "Tab"
+    "shiftTab" -> "Shift+Tab"
+    "return" -> "Return"
+    "paste" -> "Paste"
+    "up" -> "Up"
+    "down" -> "Down"
+    "left" -> "Left"
+    "right" -> "Right"
+    else -> token
+}
+
 @Composable
 internal fun KeyBar(
     keys: List<String>,
@@ -97,50 +134,150 @@ internal fun KeyBar(
     val colors = RunnerThemeTokens.colors
     val shape = if (docked) RectangleShape else CircleShape
     var more by remember { mutableStateOf(false) }
-    val labels = mapOf("up" to "↑", "down" to "↓", "left" to "←", "right" to "→", "return" to "↵", "tab" to "⇥")
-    Row(Modifier.fillMaxWidth().padding(if (docked) 0.dp else 10.dp).height(if (docked) 44.dp else 50.dp)
-        .alpha(if (enabled) 1f else .45f).clip(shape).background(colors.panel)
-        .border(1.dp, colors.lineStrong, shape).padding(horizontal = 5.dp),
-        verticalAlignment = Alignment.CenterVertically) {
-        IconButton(onClick = onDraft, enabled = enabled,
-            modifier = Modifier.size(38.dp).background(colors.raised, CircleShape)) {
+    val keyTextStyle = remember {
+        TextStyle(
+            fontSize = 14.sp,
+            fontWeight = FontWeight.Medium,
+            lineHeight = 16.sp,
+            platformStyle = PlatformTextStyle(includeFontPadding = false),
+        )
+    }
+    val modBadgeStyle = remember {
+        TextStyle(
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Medium,
+            lineHeight = 16.sp,
+            platformStyle = PlatformTextStyle(includeFontPadding = false),
+        )
+    }
+    val hiddenMods = mods and
+        (if ("ctrl" in keys) CTRL.inv() else -1) and
+        (if ("alt" in keys) ALT.inv() else -1)
+
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(if (docked) 0.dp else 10.dp)
+            .height(if (docked) 44.dp else 50.dp)
+            .alpha(if (enabled) 1f else .45f)
+            .clip(shape)
+            .background(colors.panel)
+            .border(1.dp, colors.lineStrong, shape)
+            .padding(horizontal = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        IconButton(
+            onClick = onDraft,
+            enabled = enabled,
+            modifier = Modifier
+                .size(38.dp)
+                .background(colors.raised, CircleShape),
+        ) {
             Icon(RunnerIcons.Edit, "Draft", Modifier.size(18.dp), tint = colors.fg)
         }
         BoxWithConstraints(Modifier.weight(1f)) {
             Row(
-                Modifier.horizontalScroll(rememberScrollState()).widthIn(min = maxWidth),
+                Modifier
+                    .horizontalScroll(rememberScrollState())
+                    .widthIn(min = maxWidth),
                 horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
                 keys.forEach { token ->
-                    Box(Modifier.size(40.dp).clickable(enabled = enabled) { onKey(token) }, contentAlignment = Alignment.Center) {
-                        if (token == "paste") Icon(RunnerIcons.Copy, "Paste", Modifier.size(17.dp), tint = colors.fg)
-                        else Text(labels[token] ?: token, color = colors.fg, fontSize = if (token in labels) 18.sp else 14.sp)
+                    val modifierFlag = when (token) {
+                        "ctrl" -> CTRL
+                        "alt" -> ALT
+                        else -> 0
+                    }
+                    val armed = modifierFlag != 0 && (mods and modifierFlag) != 0
+                    val iconSpec = KEY_BAR_ICONS[token]
+                    Box(
+                        modifier = Modifier
+                            .height(38.dp)
+                            .defaultMinSize(minWidth = 36.dp)
+                            .clip(RoundedCornerShape(19.dp))
+                            .background(if (armed) colors.accentTint else Color.Transparent)
+                            .clickable(enabled = enabled) {
+                                if (modifierFlag != 0) onToggle(modifierFlag) else onKey(token)
+                            }
+                            .padding(horizontal = 6.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (iconSpec != null) {
+                            Icon(iconSpec.icon, iconSpec.contentDescription, Modifier.size(18.dp), tint = colors.fg)
+                        } else {
+                            Text(
+                                text = token,
+                                color = if (armed) colors.accent else colors.fg,
+                                style = keyTextStyle,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
                     }
                 }
             }
         }
         Box {
-            Box(Modifier.size(38.dp).clip(CircleShape).background(if (mods == 0) colors.panel else colors.accentTint)
-                .clickable(enabled = enabled) { more = true }, contentAlignment = Alignment.Center) {
-                Text(when (mods) { CTRL -> "Ctrl"; ALT -> "Alt"; 0 -> "•••"; else -> "^⌥" },
-                    color = if (mods == 0) colors.fg else colors.accent, fontSize = 13.sp)
+            Box(
+                modifier = Modifier
+                    .size(38.dp)
+                    .clip(CircleShape)
+                    .background(if (hiddenMods == 0) Color.Transparent else colors.accentTint)
+                    .clickable(enabled = enabled) { more = true },
+                contentAlignment = Alignment.Center,
+            ) {
+                if (hiddenMods == 0) {
+                    Icon(RunnerIcons.MoreHoriz, "More keys", Modifier.size(18.dp), tint = colors.fg)
+                } else {
+                    Text(
+                        text = when (hiddenMods) {
+                            CTRL -> "Ctrl"
+                            ALT -> "Alt"
+                            else -> "^⌥"
+                        },
+                        color = colors.accent,
+                        style = modBadgeStyle,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
             }
             DropdownMenu(expanded = more, onDismissRequest = { more = false }, containerColor = colors.panel) {
                 for ((name, flag) in listOf("Ctrl" to CTRL, "Alt" to ALT)) {
-                    DropdownMenuItem(text = { Text(name) }, trailingIcon = {
-                        if (mods and flag != 0) Icon(RunnerIcons.Check, "Active", tint = colors.accent)
-                    }, onClick = { onToggle(flag); more = false })
+                    DropdownMenuItem(
+                        text = { Text(name, color = colors.fg) },
+                        trailingIcon = {
+                            if (mods and flag != 0) Icon(RunnerIcons.Check, "Active", Modifier.size(16.dp), tint = colors.accent)
+                        },
+                        onClick = { onToggle(flag); more = false },
+                    )
                 }
-                for (token in listOf("up", "down", "left", "right", "tab", "return", "paste") - keys.toSet()) {
-                    DropdownMenuItem(text = { Text(token.replaceFirstChar { it.uppercase() }) },
-                        onClick = { onKey(token); more = false })
+                for (token in MORE_MENU_TOKENS - keys.toSet()) {
+                    val iconSpec = KEY_BAR_ICONS[token]
+                    DropdownMenuItem(
+                        text = { Text(keyBarMenuLabel(token), color = colors.fg) },
+                        leadingIcon = iconSpec?.let { spec ->
+                            { Icon(spec.icon, null, Modifier.size(16.dp), tint = colors.fg2) }
+                        },
+                        onClick = { onKey(token); more = false },
+                    )
                 }
             }
         }
-        IconButton(onClick = onKeyboard, enabled = enabled, modifier = Modifier.size(38.dp)
-            .background(if (docked) colors.raised else colors.accentTint, CircleShape)) {
-            Icon(RunnerIcons.Keyboard, if (docked) "Hide keyboard" else "Show keyboard", Modifier.size(19.dp),
-                tint = if (docked) colors.fg else colors.accent)
+        IconButton(
+            onClick = onKeyboard,
+            enabled = enabled,
+            modifier = Modifier
+                .size(38.dp)
+                .background(if (docked) colors.raised else colors.accentTint, CircleShape),
+        ) {
+            Icon(
+                RunnerIcons.Keyboard,
+                if (docked) "Hide keyboard" else "Show keyboard",
+                Modifier.size(18.dp),
+                tint = if (docked) colors.fg else colors.accent,
+            )
         }
     }
 }

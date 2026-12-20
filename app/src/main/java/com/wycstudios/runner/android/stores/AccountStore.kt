@@ -5,6 +5,7 @@ import com.wycstudios.runner.android.models.Computer
 import com.wycstudios.runner.android.models.DEFAULT_ORIGIN
 import com.wycstudios.runner.android.models.OriginValidator
 import com.wycstudios.runner.android.models.Secret
+import com.wycstudios.runner.android.models.SecretRedactor
 import com.wycstudios.runner.android.services.account.AccountService
 import com.wycstudios.runner.android.services.account.ClientEnrollmentInfo
 import com.wycstudios.runner.android.services.account.EnrollmentState
@@ -121,7 +122,7 @@ class AccountStore(
             synchronized(stateLock) {
                 activeCredential = null
                 generation.incrementAndGet()
-                _state.value = AccountState.SignedOut(lastError = err.message)
+                _state.value = AccountState.SignedOut(lastError = err.message?.let(SecretRedactor::redact))
             }
             return Result.failure(err)
         }
@@ -132,7 +133,7 @@ class AccountStore(
         val resp = service.startClientEnrollment(canonicalOrigin, clientInfo).getOrElse { err ->
             synchronized(stateLock) {
                 if (generation.get() == startGen) {
-                    _state.value = AccountState.SignedOut(lastError = err.message)
+                    _state.value = AccountState.SignedOut(lastError = err.message?.let(SecretRedactor::redact))
                 }
             }
             return Result.failure(err)
@@ -201,7 +202,7 @@ class AccountStore(
                     } catch (err: SecretStoreException) {
                         activeCredential = null
                         generation.incrementAndGet()
-                        _state.value = AccountState.SignedOut(lastError = err.message)
+                        _state.value = AccountState.SignedOut(lastError = err.message?.let(SecretRedactor::redact))
                         return Result.failure(err)
                     }
                     activeCredential = cred
@@ -348,7 +349,10 @@ class AccountStore(
                             } else {
                                 val latest = _state.value as? AccountState.SignedIn
                                 if (latest != null) {
-                                    _state.value = latest.copy(syncing = false, lastError = err.message)
+                                    _state.value = latest.copy(
+                                        syncing = false,
+                                        lastError = err.message?.let(SecretRedactor::redact),
+                                    )
                                 }
                             }
                         }
@@ -441,7 +445,7 @@ class AccountStore(
         val saved = try {
             secretStore.getAccountCredential()
         } catch (err: SecretStoreException) {
-            return AccountState.SignedOut(lastError = err.message) to null
+            return AccountState.SignedOut(lastError = err.message?.let(SecretRedactor::redact)) to null
         } ?: return AccountState.SignedOut() to null
         val canonical = OriginValidator.canonicalOrigin(saved.origin).getOrNull()
             ?: return AccountState.SignedOut(lastError = "Saved account has an invalid origin.") to null

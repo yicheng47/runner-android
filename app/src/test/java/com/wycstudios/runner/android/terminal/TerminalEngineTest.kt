@@ -9,6 +9,7 @@ import com.wycstudios.runner.android.terminal.view.TerminalRow
 import com.wycstudios.runner.android.terminal.view.linkAt
 import com.wycstudios.runner.android.terminal.view.selectedText
 import com.wycstudios.runner.android.terminal.view.visibleTerminalRows
+import com.wycstudios.runner.android.ui.terminal.encodeKeyBarToken
 import com.wycstudios.runner.android.ui.theme.RunnerThemes
 import org.junit.Assert.*
 import org.junit.Test
@@ -41,6 +42,32 @@ class TerminalEngineTest {
         assertEquals("\u001b[200~你好\nworld\u001b[201~", vt.paste("你好\nworld").decodeToString())
         vt.write("\u001b[?1;2004l")
         assertFalse(vt.mode(2004))
+    }
+
+    @Test
+    fun keyBarTokensEncodeShiftTabPunctuationAndCtrlR() = TerminalEngine().use { vt ->
+        assertEquals("\t", encodeKeyBarToken(vt, "tab").decodeToString())
+        assertEquals("\t", encodeKeyBarToken(vt, "^I").decodeToString())
+        assertEquals("\u001b[Z", encodeKeyBarToken(vt, "shiftTab").decodeToString())
+        assertArrayEquals(
+            vt.key(TerminalKey.Tab, ALT or SHIFT),
+            encodeKeyBarToken(vt, "shiftTab", ALT),
+        )
+        assertEquals("|", encodeKeyBarToken(vt, "|").decodeToString())
+        assertEquals("/", encodeKeyBarToken(vt, "/").decodeToString())
+        assertEquals("@", encodeKeyBarToken(vt, "@").decodeToString())
+        assertEquals("~", encodeKeyBarToken(vt, "~").decodeToString())
+        assertEquals("\u001b/", encodeKeyBarToken(vt, "/", ALT).decodeToString())
+        assertEquals("\u001b~", encodeKeyBarToken(vt, "~", ALT).decodeToString())
+        assertEquals("\u0012", encodeKeyBarToken(vt, "^R").decodeToString())
+        assertEquals("\u0003", encodeKeyBarToken(vt, "^C").decodeToString())
+        assertEquals("\u0004", encodeKeyBarToken(vt, "^D").decodeToString())
+        assertEquals("\u001a", encodeKeyBarToken(vt, "^Z").decodeToString())
+        assertEquals("\u000c", encodeKeyBarToken(vt, "^L").decodeToString())
+        assertEquals("hello", encodeKeyBarToken(vt, "paste") { "hello" }.decodeToString())
+        assertTrue(encodeKeyBarToken(vt, "ctrl").isEmpty())
+        assertTrue(encodeKeyBarToken(vt, "alt").isEmpty())
+        assertTrue(encodeKeyBarToken(vt, "unknown").isEmpty())
     }
 
     @Test

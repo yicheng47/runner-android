@@ -82,39 +82,46 @@ object Fingerprint {
 
 object SecretRedactor {
     private const val PAIRING_PREFIX = "runner://pair?"
+    private const val CLIENT_CREDENTIAL_PREFIX = "rcc_"
+    private const val HOST_CREDENTIAL_PREFIX = "rhc_"
+    private val CREDENTIAL_PREFIXES = listOf(CLIENT_CREDENTIAL_PREFIX, HOST_CREDENTIAL_PREFIX)
+    private const val CREDENTIAL_TOKEN_LENGTH = 43
 
-    fun isValidCredential(value: String): Boolean {
-        if (!value.startsWith("rhc_")) return false
-        val token = value.substring(4)
-        return token.length == 43 && token.all {
-            it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '_' || it == '-'
-        }
+    fun isValidCredential(value: String): Boolean =
+        CREDENTIAL_PREFIXES.any { hasValidCredentialBody(value, it) }
+
+    fun isValidClientCredential(value: String): Boolean =
+        hasValidCredentialBody(value, CLIENT_CREDENTIAL_PREFIX)
+
+    private fun hasValidCredentialBody(value: String, prefix: String): Boolean {
+        if (!value.startsWith(prefix)) return false
+        val token = value.substring(prefix.length)
+        return token.length == CREDENTIAL_TOKEN_LENGTH && token.all(::isCredentialTokenChar)
     }
 
+    private fun isCredentialTokenChar(ch: Char): Boolean =
+        ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9' || ch == '_' || ch == '-'
+
     fun redact(value: String): String {
-        val afterRhc = buildString(value.length) {
+        val afterPairing = redactPairingSecrets(value)
+        return buildString(afterPairing.length) {
             var idx = 0
-            while (idx < value.length) {
-                val at = value.indexOf("rhc_", idx)
-                if (at < 0) {
-                    append(value, idx, value.length)
+            while (idx < afterPairing.length) {
+                val match = afterPairing.findAnyOf(CREDENTIAL_PREFIXES, startIndex = idx)
+                if (match == null) {
+                    append(afterPairing, idx, afterPairing.length)
                     break
                 }
-                append(value, idx, at)
+                val (at, prefix) = match
+                append(afterPairing, idx, at)
                 append("[redacted]")
-                var end = at + 4
-                while (end < value.length) {
-                    val ch = value[end]
-                    if (ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9' || ch == '_' || ch == '-') {
-                        end++
-                    } else {
-                        break
-                    }
+                var end = at + prefix.length
+                while (end < afterPairing.length && isCredentialTokenChar(afterPairing[end])) {
+                    end++
                 }
                 idx = end
             }
         }
-        return redactPairingSecrets(afterRhc)
     }
 
     private fun redactPairingSecrets(value: String): String = buildString(value.length) {

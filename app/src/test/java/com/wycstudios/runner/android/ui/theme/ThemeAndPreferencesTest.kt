@@ -124,6 +124,50 @@ class ThemeAndPreferencesTest {
     }
 
     @Test
+    fun defaultKeyRowsMigrateLegacyCtrlIAndPreserveBackwardCompatibleTokens() {
+        assertEquals(
+            listOf("esc", "^C", "ctrl", "tab", "paste", "return"),
+            AppPreferences.DEFAULT_AGENT_KEY_ROW,
+        )
+        assertEquals(
+            listOf("tab", "ctrl", "alt", "^C", "^D", "|"),
+            AppPreferences.DEFAULT_SHELL_KEY_ROW,
+        )
+        assertFalse("^I" in AppPreferences.ALL_KEY_BAR_TOKENS)
+        for (token in listOf("ctrl", "alt", "shiftTab", "^R", "|", "/", "@", "~", "up", "down", "left", "right", "^Z", "^L")) {
+            assertTrue("Expected $token in ALL_KEY_BAR_TOKENS", token in AppPreferences.ALL_KEY_BAR_TOKENS)
+        }
+
+        // Legacy ^I migrates to tab and deduplicates cleanly against an existing tab token.
+        assertEquals(
+            listOf("esc", "^C", "tab", "paste", "return"),
+            AppPreferences.normalizeKeyRow(
+                listOf("esc", "^C", "^I", "paste", "return"),
+                AppPreferences.DEFAULT_AGENT_KEY_ROW,
+            ),
+        )
+        assertEquals(
+            listOf("tab", "^C"),
+            AppPreferences.normalizeKeyRow(
+                listOf("tab", "^I", "^C"),
+                AppPreferences.DEFAULT_SHELL_KEY_ROW,
+            ),
+        )
+        // Legacy directional and control tokens remain valid.
+        val legacySaved = listOf("up", "down", "left", "right", "^Z", "^L")
+        assertEquals(legacySaved, AppPreferences.normalizeKeyRow(legacySaved, AppPreferences.DEFAULT_SHELL_KEY_ROW))
+
+        // Persisted preferences.json with legacy ^I upgrades seamlessly on load.
+        val dir = tempFolder.newFolder("legacy-key-row")
+        File(dir, PreferencesStore.FILE_NAME).writeText(
+            """{"agentKeyRow":["esc","^C","^I","paste","return"],"shellKeyRow":["esc","^I","up","down","^Z","^L"]}""",
+        )
+        val loaded = PreferencesStore(dir, defaultDeviceName = "Pixel 9").current
+        assertEquals(listOf("esc", "^C", "tab", "paste", "return"), loaded.agentKeyRow)
+        assertEquals(listOf("esc", "tab", "up", "down", "^Z", "^L"), loaded.shellKeyRow)
+    }
+
+    @Test
     fun pixelAvatarMatchesDesktopFnv1aHueAndMirroring() {
         assertEquals(AvatarHue.Accent, PixelAvatarSpec.hueForSeed("coder"))
         assertEquals(AvatarHue.Fixed(1), PixelAvatarSpec.hueForSeed("reviewer"))

@@ -230,8 +230,8 @@ class KeystoreAndDirectoryTest {
             fakeHost.hostKeyPair.publicKeyCopy(),
             "2026-12-20T00:00:00Z",
         )
-        val savedCred = AccountCredential("https://runner.example", "10", Secret("rhc_" + "a".repeat(43)), Account("jason", "Jason"))
-        val pending = PendingSignOut("https://runner.example", Secret("rhc_" + "b".repeat(43)))
+        val savedCred = AccountCredential("https://runner.example", "10", Secret("rcc_" + "a".repeat(43)), Account("jason", "Jason"))
+        val pending = PendingSignOut("https://runner.example", Secret("rcc_" + "b".repeat(43)))
 
         vault.putHostKeys(savedKeys)
         vault.putAccountCredential(savedCred)
@@ -351,7 +351,7 @@ class KeystoreAndDirectoryTest {
         val hostKey = X25519KeyPair.generate()
         val fp = Fingerprint.derive(hostKey.publicKeyCopy())
         vault.putHostKeys(PairedHostKeys.fromRaw(fp, clientKey.privateKeyCopy(), hostKey.publicKeyCopy(), "2026-12-20T00:00:00Z"))
-        vault.putAccountCredential(AccountCredential("https://runner.example", "10", Secret("rhc_" + "c".repeat(43)), Account("jason", "Jason")))
+        vault.putAccountCredential(AccountCredential("https://runner.example", "10", Secret("rcc_" + "c".repeat(43)), Account("jason", "Jason")))
 
         val hubHttp = object : JsonHttpClient {
             override suspend fun postJson(url: String, bodyJson: String, bearerToken: Secret?): Result<HttpJsonResponse> =

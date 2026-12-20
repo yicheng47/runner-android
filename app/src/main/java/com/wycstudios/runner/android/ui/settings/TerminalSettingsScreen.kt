@@ -556,7 +556,7 @@ private fun KeyRowEditorSheet(
             )
 
             Text(
-                text = "Tap keys to include or remove them from the ${if (editingAgent) "Agent" else "Shell"} keyboard bar (used by the M3 live terminal).",
+                text = "Tap keys to include or remove them from the ${if (editingAgent) "Agent" else "Shell"} keyboard bar.",
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.fg2,
             )
@@ -567,6 +567,7 @@ private fun KeyRowEditorSheet(
             ) {
                 for (token in AppPreferences.ALL_KEY_BAR_TOKENS) {
                     val included = token in activeKeys
+                    val label = if (token == "shiftTab") "shift+tab" else token
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(10.dp))
@@ -587,7 +588,7 @@ private fun KeyRowEditorSheet(
                             .padding(horizontal = 12.dp, vertical = 8.dp),
                     ) {
                         Text(
-                            text = token,
+                            text = label,
                             style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace),
                             color = if (included) colors.accent else colors.fg2,
                         )
