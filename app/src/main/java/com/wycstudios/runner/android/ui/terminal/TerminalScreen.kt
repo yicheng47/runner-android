@@ -29,7 +29,10 @@ import com.wycstudios.runner.android.services.connection.HostConnectionState
 import com.wycstudios.runner.android.stores.AppPreferences
 import com.wycstudios.runner.android.stores.HostStore
 import com.wycstudios.runner.android.stores.TerminalTypingMode
+import com.wycstudios.runner.android.terminal.ALT
 import com.wycstudios.runner.android.terminal.CTRL
+import com.wycstudios.runner.android.terminal.SHIFT
+import com.wycstudios.runner.android.terminal.TerminalEngine
 import com.wycstudios.runner.android.terminal.TerminalKey
 import com.wycstudios.runner.android.terminal.view.TerminalView
 import com.wycstudios.runner.android.terminal.view.readText
@@ -297,20 +300,23 @@ internal fun TerminalPaneBody(
     fun takeModifiers(): Int = modifiers.also { modifiers = 0 }
 
     fun press(token: String) {
-        val engine = controller.engine
-        val mods = takeModifiers()
-        val bytes = when (token) {
-            "paste" -> engine.paste(clipboard?.readText(context).orEmpty())
-            "esc" -> engine.key(TerminalKey.Escape, mods)
-            "return" -> engine.key(TerminalKey.Enter, mods)
-            "tab" -> engine.key(TerminalKey.Tab, mods)
-            "up" -> engine.key(TerminalKey.Up, mods)
-            "down" -> engine.key(TerminalKey.Down, mods)
-            "left" -> engine.key(TerminalKey.Left, mods)
-            "right" -> engine.key(TerminalKey.Right, mods)
-            else -> engine.text(token.drop(1).lowercase(), mods or CTRL)
+        when (token) {
+            "ctrl" -> {
+                modifiers = modifiers xor CTRL
+                return
+            }
+            "alt" -> {
+                modifiers = modifiers xor ALT
+                return
+            }
         }
-        controller.send(bytes)
+        val bytes = encodeKeyBarToken(
+            engine = controller.engine,
+            token = token,
+            mods = takeModifiers(),
+            clipboardText = { clipboard?.readText(context).orEmpty() },
+        )
+        if (bytes.isNotEmpty()) controller.send(bytes)
     }
 
     LaunchedEffect(enabled, draft, overlay) {
@@ -431,6 +437,30 @@ internal fun TerminalPaneBody(
                 onKeyboard = { view.keyboard(!keyboard) },
             )
         }
+    }
+}
+
+internal fun encodeKeyBarToken(
+    engine: TerminalEngine,
+    token: String,
+    mods: Int = 0,
+    clipboardText: () -> String = { "" },
+): ByteArray = when (token) {
+    "ctrl", "alt" -> byteArrayOf()
+    "paste" -> engine.paste(clipboardText())
+    "esc" -> engine.key(TerminalKey.Escape, mods)
+    "return" -> engine.key(TerminalKey.Enter, mods)
+    "tab", "^I" -> engine.key(TerminalKey.Tab, mods)
+    "shiftTab" -> engine.key(TerminalKey.Tab, mods or SHIFT)
+    "up" -> engine.key(TerminalKey.Up, mods)
+    "down" -> engine.key(TerminalKey.Down, mods)
+    "left" -> engine.key(TerminalKey.Left, mods)
+    "right" -> engine.key(TerminalKey.Right, mods)
+    "|", "/", "@", "~" -> engine.text(token, mods)
+    else -> if (token.startsWith("^") && token.length == 2) {
+        engine.text(token.drop(1).lowercase(), mods or CTRL)
+    } else {
+        byteArrayOf()
     }
 }
 

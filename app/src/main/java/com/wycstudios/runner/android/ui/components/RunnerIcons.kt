@@ -69,9 +69,58 @@ object RunnerIcons {
         moveTo(12f, 19f); lineTo(5f, 12f); lineTo(12f, 5f)
     }
 
-    val ArrowUp: ImageVector = lucideIcon("ArrowUp", strokeWidth = 2.1f) {
+    val ArrowRight: ImageVector = lucideIcon("ArrowRight") {
+        moveTo(5f, 12f); lineTo(19f, 12f)
+        moveTo(12f, 5f); lineTo(19f, 12f); lineTo(12f, 19f)
+    }
+
+    val ArrowUp: ImageVector = lucideIcon("ArrowUp") {
         moveTo(12f, 19f); lineTo(12f, 5f)
         moveTo(5f, 12f); lineTo(12f, 5f); lineTo(19f, 12f)
+    }
+
+    val ArrowDown: ImageVector = lucideIcon("ArrowDown") {
+        moveTo(12f, 5f); lineTo(12f, 19f)
+        moveTo(19f, 12f); lineTo(12f, 19f); lineTo(5f, 12f)
+    }
+
+    val Tab: ImageVector = lucideIcon("Tab") {
+        moveTo(3f, 12f); lineTo(17f, 12f)
+        moveTo(11f, 6f); lineTo(17f, 12f); lineTo(11f, 18f)
+        moveTo(21f, 5f); lineTo(21f, 19f)
+    }
+
+    val ShiftTab: ImageVector = lucideIcon("ShiftTab") {
+        moveTo(3f, 5f); lineTo(3f, 19f)
+        moveTo(13f, 6f); lineTo(7f, 12f); lineTo(13f, 18f)
+        moveTo(7f, 12f); lineTo(21f, 12f)
+    }
+
+    val Return: ImageVector = lucideIcon("Return") {
+        moveTo(9f, 10f); lineTo(4f, 15f); lineTo(9f, 20f)
+        moveTo(20f, 4f); lineTo(20f, 11f)
+        curveTo(20f, 13.21f, 18.21f, 15f, 16f, 15f)
+        lineTo(4f, 15f)
+    }
+
+    val Clipboard: ImageVector = lucideIcon("Clipboard") {
+        moveTo(9f, 2f); lineTo(15f, 2f)
+        curveTo(15.55f, 2f, 16f, 2.45f, 16f, 3f)
+        lineTo(16f, 5f)
+        curveTo(16f, 5.55f, 15.55f, 6f, 15f, 6f)
+        lineTo(9f, 6f)
+        curveTo(8.45f, 6f, 8f, 5.55f, 8f, 5f)
+        lineTo(8f, 3f)
+        curveTo(8f, 2.45f, 8.45f, 2f, 9f, 2f); close()
+        moveTo(16f, 4f); lineTo(18f, 4f)
+        curveTo(19.1f, 4f, 20f, 4.9f, 20f, 6f)
+        lineTo(20f, 20f)
+        curveTo(20f, 21.1f, 19.1f, 22f, 18f, 22f)
+        lineTo(6f, 22f)
+        curveTo(4.9f, 22f, 4f, 21.1f, 4f, 20f)
+        lineTo(4f, 6f)
+        curveTo(4f, 4.9f, 4.9f, 4f, 6f, 4f)
+        lineTo(8f, 4f)
     }
 
     val Radio: ImageVector = lucideIcon("Radio") {
@@ -449,6 +498,12 @@ object RunnerIcons {
         moveTo(12f, 6f); lineTo(12.01f, 6f)
         moveTo(12f, 12f); lineTo(12.01f, 12f)
         moveTo(12f, 18f); lineTo(12.01f, 18f)
+    }
+
+    val MoreHoriz: ImageVector = lucideIcon("MoreHoriz", strokeWidth = 2.4f) {
+        moveTo(5f, 12f); lineTo(5.01f, 12f)
+        moveTo(12f, 12f); lineTo(12.01f, 12f)
+        moveTo(19f, 12f); lineTo(19.01f, 12f)
     }
 
     val Backspace: ImageVector = lucideIcon("Backspace") {

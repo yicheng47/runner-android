@@ -20,6 +20,10 @@ Desktop and mobile QA share the same development app and screen. Android QA asks
 3. QA launches the reviewed Android candidate from its own worktree against the dev host over the route under test. Keep the installed Runner and existing sessions untouched. Use fresh test sessions and archive only those created for the check.
 4. After QA wraps up, the operator quits only the dev app or smoke wrapper they started, unregisters any temporary `.app` wrapper from LaunchServices (`/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u "$smoke_bundle"`), waits for it (and any daemon started solely for the run) to exit, then runs `script/qa-lock release --mission <id> --handle qa`. Leave any pre-existing dev app or daemon with unrelated user sessions running.
 
+## Hosted Hub sign-in QA
+
+Live Hub sign-in and enrollment checks always run against the real hosted Hub (`https://runner.yeelinks.com.cn`, never a local stub or reversed test server), following Runner's [browser approval procedure](https://github.com/yicheng47/runner/blob/main/docs/tests/full-smoke-test.md#browser-approval-for-remote-access-tests). QA approves emulator enrollment codes itself directly in desktop Chrome's already-signed-in test account without asking the maintainer to approve manually, and never switches to a personal account. Prefer Chrome's Hub approval/Add dialog (or paste/set the complete verified Hub URL rather than typing key-by-key, so codes are never submitted to a search engine), verify the enrollment code matches before approving, sign out of disposable enrollments during teardown, and redact enrollment codes, credentials and account details from committed docs and screenshots.
+
 ## Evidence
 
 Keep plans in `docs/tests/<issue>-<slug>.md` when needed. For a feature or bug append each attempt to `docs/tests/runs/<issue>-<slug>-<device>.md`. Reserve `runs/YYYY-MM-DD-<device>.md` for broader smoke or release runs. Keep a run separate from the reusable checks.

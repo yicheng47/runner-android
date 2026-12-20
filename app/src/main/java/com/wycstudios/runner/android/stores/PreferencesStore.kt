@@ -103,21 +103,28 @@ data class AppPreferences(
         val ALL_KEY_BAR_TOKENS: List<String> = listOf(
             "esc",
             "tab",
+            "shiftTab",
+            "ctrl",
+            "alt",
             "^C",
             "^D",
             "^Z",
             "^L",
-            "^I",
+            "^R",
             "paste",
+            "return",
             "up",
             "down",
             "left",
             "right",
-            "return",
+            "|",
+            "/",
+            "@",
+            "~",
         )
 
-        val DEFAULT_AGENT_KEY_ROW: List<String> = listOf("esc", "^C", "^I", "paste", "return")
-        val DEFAULT_SHELL_KEY_ROW: List<String> = listOf("esc", "tab", "^C", "^D", "up", "down")
+        val DEFAULT_AGENT_KEY_ROW: List<String> = listOf("esc", "^C", "ctrl", "tab", "paste", "return")
+        val DEFAULT_SHELL_KEY_ROW: List<String> = listOf("tab", "ctrl", "alt", "^C", "^D", "|")
 
         fun normalizeLineHeight(raw: Float): Float {
             if (!raw.isFinite()) return DEFAULT_TERMINAL_LINE_HEIGHT
@@ -127,7 +134,12 @@ data class AppPreferences(
 
         fun normalizeKeyRow(raw: List<String>, fallback: List<String>): List<String> {
             val cleaned = raw
-                .map { it.trim() }
+                .map { token ->
+                    when (val trimmed = token.trim()) {
+                        "^I" -> "tab"
+                        else -> trimmed
+                    }
+                }
                 .filter { it.isNotEmpty() && it in ALL_KEY_BAR_TOKENS }
                 .distinct()
             return cleaned.ifEmpty { fallback }
