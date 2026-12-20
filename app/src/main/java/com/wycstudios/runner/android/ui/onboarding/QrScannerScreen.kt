@@ -381,10 +381,17 @@ private fun CameraQrPreview(
                             analysis.clearAnalyzer()
                             return@addListener
                         }
+                        val selector = when {
+                            cameraProvider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA) ->
+                                CameraSelector.DEFAULT_BACK_CAMERA
+                            cameraProvider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA) ->
+                                CameraSelector.DEFAULT_FRONT_CAMERA
+                            else -> CameraSelector.DEFAULT_BACK_CAMERA
+                        }
                         cameraProvider.unbindAll()
                         cameraProvider.bindToLifecycle(
                             lifecycleOwner,
-                            CameraSelector.DEFAULT_BACK_CAMERA,
+                            selector,
                             preview,
                             analysis,
                         )
