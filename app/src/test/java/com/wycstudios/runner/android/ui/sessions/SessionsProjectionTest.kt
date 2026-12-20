@@ -361,7 +361,7 @@ class SessionsProjectionTest {
     }
 
     @Test
-    fun sessionAndMissionStubPresentationHandlesEndedSessionsTruthfully() {
+    fun sessionAndMissionStubPresentationHandlesStaleCreateAndEndedTransitionsTruthfully() {
         val shellId = "s-zsh-1"
         val liveShell = Session(
             kind = SessionKind.Shell,
@@ -369,6 +369,24 @@ class SessionsProjectionTest {
             status = SessionStatus(status = Status.Idle, unread = false),
             cwd = "/tmp/work",
         )
+
+        // 1. Stale loaded overview right after creating a shell must stay neutral (not "Session ended").
+        val staleAfterCreate = SessionStubPresentation.project(
+            overviewLoaded = true,
+            sessionId = shellId,
+            session = null,
+            tab = null,
+            lastKnownSession = null,
+            confirmedAbsent = false,
+            refreshFailed = false,
+        )
+        assertEquals("Loading session…", staleAfterCreate.title)
+        assertEquals("loading", staleAfterCreate.statusLabel)
+        assertTrue(staleAfterCreate.isLoading)
+        assertEquals(false, staleAfterCreate.isEnded)
+        assertEquals(false, staleAfterCreate.canToggleRunning)
+
+        // 2. Created shell appears in the refreshed overview.
         val livePres = SessionStubPresentation.project(
             overviewLoaded = true,
             sessionId = shellId,
@@ -380,9 +398,10 @@ class SessionsProjectionTest {
         assertEquals("shell", livePres.kindLabel)
         assertEquals("idle", livePres.statusLabel)
         assertEquals(false, livePres.isEnded)
+        assertEquals(false, livePres.isLoading)
         assertTrue(livePres.canToggleRunning)
 
-        // When a stopped shell disappears from overview, retain known metadata and render a truthful ended state.
+        // 3. When a previously live shell disappears after Stop, retain known metadata and render ended.
         val endedWithCache = SessionStubPresentation.project(
             overviewLoaded = true,
             sessionId = shellId,
@@ -397,13 +416,14 @@ class SessionsProjectionTest {
         assertTrue(endedWithCache.isEnded)
         assertEquals(false, endedWithCache.canToggleRunning)
 
-        // Without cached metadata (e.g. after Activity recreation), never show raw session ID, unknown kind, or idle status.
+        // 4. Cold unseen ID confirmed absent after destination refresh renders ended without raw ID / unknown / idle.
         val endedCold = SessionStubPresentation.project(
             overviewLoaded = true,
-            sessionId = "01MA93YMH3X2FYQNEZA7864KWB",
+            sessionId = "s-ended-cold-1",
             session = null,
             tab = null,
             lastKnownSession = null,
+            confirmedAbsent = true,
         )
         assertEquals("Ended session", endedCold.title)
         assertEquals(null, endedCold.kindLabel)
@@ -412,18 +432,23 @@ class SessionsProjectionTest {
         assertTrue(endedCold.isEnded)
         assertEquals(false, endedCold.canToggleRunning)
 
-        // Before initial overview loads, show loading state with toggle disabled.
-        val loading = SessionStubPresentation.project(
-            overviewLoaded = false,
-            sessionId = shellId,
+        // 5. Cold unseen ID when destination refresh fails stays neutral (does not falsely declare ended).
+        val refreshErr = SessionStubPresentation.project(
+            overviewLoaded = true,
+            sessionId = "s-offline-1",
             session = null,
             tab = null,
+            lastKnownSession = null,
+            confirmedAbsent = false,
+            refreshFailed = true,
         )
-        assertEquals("loading", loading.statusLabel)
-        assertEquals(false, loading.isEnded)
-        assertEquals(false, loading.canToggleRunning)
+        assertEquals("Session unavailable", refreshErr.title)
+        assertEquals("unavailable", refreshErr.statusLabel)
+        assertEquals(false, refreshErr.isEnded)
+        assertEquals(false, refreshErr.isLoading)
+        assertEquals(false, refreshErr.canToggleRunning)
 
-        // Stopped agent chat that stays in overview remains resumable.
+        // 6. Stopped agent chat that stays in overview remains resumable.
         val stoppedChat = Session(
             kind = SessionKind.Chat,
             title = "Frontman",
@@ -439,14 +464,41 @@ class SessionsProjectionTest {
         assertTrue(stoppedChatPres.isStopped)
         assertTrue(stoppedChatPres.canToggleRunning)
 
-        // Mission stub also handles disappearance truthfully.
-        val removedMission = MissionStubPresentation.project(
+        // 7. Mission stub: stale overview after create stays neutral; confirmed absence or failed refresh behaves truthfully.
+        val missionStaleCreate = MissionStubPresentation.project(
             overviewLoaded = true,
-            missionId = "m-gone",
+            missionId = "m-new-1",
             mission = null,
             lastKnownMission = null,
+            confirmedAbsent = false,
+        )
+        assertEquals("Loading mission…", missionStaleCreate.title)
+        assertEquals("loading", missionStaleCreate.stateLabel)
+        assertTrue(missionStaleCreate.isLoading)
+        assertEquals(false, missionStaleCreate.isEnded)
+        assertEquals(false, missionStaleCreate.canToggleRunning)
+
+        val missionRefreshErr = MissionStubPresentation.project(
+            overviewLoaded = true,
+            missionId = "m-offline-1",
+            mission = null,
+            lastKnownMission = null,
+            confirmedAbsent = false,
+            refreshFailed = true,
+        )
+        assertEquals("Mission unavailable", missionRefreshErr.title)
+        assertEquals("unavailable", missionRefreshErr.stateLabel)
+        assertEquals(false, missionRefreshErr.isEnded)
+
+        val removedMission = MissionStubPresentation.project(
+            overviewLoaded = true,
+            missionId = "m-gone-1",
+            mission = null,
+            lastKnownMission = null,
+            confirmedAbsent = true,
         )
         assertEquals("Ended mission", removedMission.title)
+        assertEquals("ended", removedMission.stateLabel)
         assertTrue(removedMission.isEnded)
         assertEquals(false, removedMission.canToggleRunning)
     }

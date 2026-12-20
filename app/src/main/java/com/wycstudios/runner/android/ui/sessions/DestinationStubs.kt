@@ -24,6 +24,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -63,6 +64,7 @@ internal data class SessionStubPresentation(
     val statusLabel: String,
     val unread: Boolean,
     val isEnded: Boolean,
+    val isLoading: Boolean,
     val isStopped: Boolean,
     val canToggleRunning: Boolean,
     val roleHandle: String?,
@@ -80,14 +82,22 @@ internal data class SessionStubPresentation(
             tab: Tab?,
             lastKnownSession: Session? = null,
             lastKnownTabName: String? = null,
+            confirmedAbsent: Boolean = false,
+            refreshFailed: Boolean = false,
         ): SessionStubPresentation {
-            val isEnded = overviewLoaded && session == null
+            val hasSeenLive = lastKnownSession != null
+            val isEnded = overviewLoaded && session == null && (hasSeenLive || confirmedAbsent)
+            val isLoading = session == null && !isEnded && !refreshFailed
             val effective = session ?: lastKnownSession
             val title = tab?.name?.ifBlank { null }
                 ?: session?.title?.ifBlank { null }
                 ?: lastKnownTabName?.ifBlank { null }
                 ?: lastKnownSession?.title?.ifBlank { null }
-                ?: if (isEnded) "Ended session" else sessionId
+                ?: when {
+                    isEnded -> "Ended session"
+                    isLoading -> "Loading session…"
+                    else -> "Session unavailable"
+                }
             val status = when {
                 isEnded -> Status.Stopped
                 session != null -> session.status.status
@@ -95,7 +105,8 @@ internal data class SessionStubPresentation(
             }
             val statusLabel = when {
                 isEnded -> "ended"
-                !overviewLoaded -> "loading"
+                isLoading -> "loading"
+                session == null -> "unavailable"
                 else -> status.wireValue
             }
             return SessionStubPresentation(
@@ -103,9 +114,10 @@ internal data class SessionStubPresentation(
                 kindLabel = effective?.kind?.wireValue,
                 status = status,
                 statusLabel = statusLabel,
-                unread = if (isEnded) false else (session?.status?.unread ?: false),
+                unread = if (session == null) false else session.status.unread,
                 isEnded = isEnded,
-                isStopped = status.effective() == Status.Stopped,
+                isLoading = isLoading,
+                isStopped = session != null && status.effective() == Status.Stopped,
                 canToggleRunning = session != null,
                 roleHandle = effective?.roleHandle?.ifBlank { null },
                 runtime = effective?.runtime?.ifBlank { null },
@@ -120,7 +132,9 @@ internal data class SessionStubPresentation(
 
 internal data class MissionStubPresentation(
     val title: String,
+    val stateLabel: String?,
     val isEnded: Boolean,
+    val isLoading: Boolean,
     val isRunning: Boolean,
     val canToggleRunning: Boolean,
 ) {
@@ -130,14 +144,30 @@ internal data class MissionStubPresentation(
             missionId: String,
             mission: Mission?,
             lastKnownMission: Mission? = null,
+            confirmedAbsent: Boolean = false,
+            refreshFailed: Boolean = false,
         ): MissionStubPresentation {
-            val isEnded = overviewLoaded && mission == null
+            val hasSeenLive = lastKnownMission != null
+            val isEnded = overviewLoaded && mission == null && (hasSeenLive || confirmedAbsent)
+            val isLoading = mission == null && !isEnded && !refreshFailed
             val title = mission?.title?.ifBlank { null }
                 ?: lastKnownMission?.title?.ifBlank { null }
-                ?: if (isEnded) "Ended mission" else missionId
+                ?: when {
+                    isEnded -> "Ended mission"
+                    isLoading -> "Loading mission…"
+                    else -> "Mission unavailable"
+                }
+            val stateLabel = when {
+                isEnded -> "ended"
+                isLoading -> "loading"
+                mission == null -> "unavailable"
+                else -> mission.state.wireValue
+            }
             return MissionStubPresentation(
                 title = title,
+                stateLabel = stateLabel,
                 isEnded = isEnded,
+                isLoading = isLoading,
                 isRunning = mission?.state?.effective() == MissionState.Running,
                 canToggleRunning = mission != null,
             )
@@ -171,12 +201,27 @@ fun SessionStubScreen(
     val terminalState = terminals[sessionId]
     var actionError by remember(sessionId) { mutableStateOf<String?>(null) }
     var actionPending by remember(sessionId) { mutableStateOf(false) }
+    var confirmedAbsent by remember(sessionId) { mutableStateOf(false) }
+    var refreshFailed by remember(sessionId) { mutableStateOf(false) }
 
     val cache = remember(sessionId, tabId) { SessionStubMetadataCache() }
     if (session != null) {
         cache.session = session
     }
     tab?.name?.ifBlank { null }?.let { cache.tabName = it }
+
+    LaunchedEffect(sessionId) {
+        if (hostStore.overview.value?.sessions?.containsKey(sessionId) != true && cache.session == null) {
+            val res = hostStore.refreshOverview()
+            if (res.isSuccess) {
+                if (hostStore.overview.value?.sessions?.containsKey(sessionId) != true) {
+                    confirmedAbsent = true
+                }
+            } else {
+                refreshFailed = true
+            }
+        }
+    }
 
     val presentation = SessionStubPresentation.project(
         overviewLoaded = overview != null,
@@ -185,6 +230,8 @@ fun SessionStubScreen(
         tab = tab,
         lastKnownSession = cache.session,
         lastKnownTabName = cache.tabName,
+        confirmedAbsent = confirmedAbsent,
+        refreshFailed = refreshFailed,
     )
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -224,7 +271,9 @@ fun SessionStubScreen(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            StatusGlyph(status = presentation.status, unread = presentation.unread, size = 18.dp)
+            if (session != null || presentation.isEnded) {
+                StatusGlyph(status = presentation.status, unread = presentation.unread, size = 18.dp)
+            }
             if (presentation.canToggleRunning) {
                 Box(
                     modifier = Modifier
@@ -287,14 +336,14 @@ fun SessionStubScreen(
                             color = colors.fg2,
                         )
                         RunnerSecondaryButton(
-                            text = "Back to Sessions",
+                            text = "Back",
                             onClick = onBack,
                         )
                     }
                 }
             }
 
-            RunnerSectionLabel(text = if (presentation.isEnded) "Session metadata" else "Live session metadata")
+            RunnerSectionLabel(text = if (session != null) "Live session metadata" else "Session metadata")
             RunnerCard {
                 MetadataRow("Computer", hostName)
                 RunnerDivider()
@@ -323,7 +372,7 @@ fun SessionStubScreen(
                 }
             }
 
-            if (!presentation.isEnded) {
+            if (session != null) {
                 RunnerSectionLabel(text = "Draft continuity (retained in HostStore)")
                 RunnerCard {
                     Column(
@@ -384,16 +433,35 @@ fun MissionStubScreen(
     val mission = overview?.missions?.firstOrNull { it.id == missionId }
     var actionError by remember(missionId) { mutableStateOf<String?>(null) }
     var actionPending by remember(missionId) { mutableStateOf(false) }
+    var confirmedAbsent by remember(missionId) { mutableStateOf(false) }
+    var refreshFailed by remember(missionId) { mutableStateOf(false) }
 
     val cache = remember(missionId) { MissionStubMetadataCache() }
     if (mission != null) {
         cache.mission = mission
     }
+
+    LaunchedEffect(missionId) {
+        val present = hostStore.overview.value?.missions?.any { it.id == missionId } == true
+        if (!present && cache.mission == null) {
+            val res = hostStore.refreshOverview()
+            if (res.isSuccess) {
+                if (hostStore.overview.value?.missions?.any { it.id == missionId } != true) {
+                    confirmedAbsent = true
+                }
+            } else {
+                refreshFailed = true
+            }
+        }
+    }
+
     val presentation = MissionStubPresentation.project(
         overviewLoaded = overview != null,
         missionId = missionId,
         mission = mission,
         lastKnownMission = cache.mission,
+        confirmedAbsent = confirmedAbsent,
+        refreshFailed = refreshFailed,
     )
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -490,7 +558,7 @@ fun MissionStubScreen(
                             color = colors.fg2,
                         )
                         RunnerSecondaryButton(
-                            text = "Back to Sessions",
+                            text = "Back",
                             onClick = onBack,
                         )
                     }
@@ -502,9 +570,9 @@ fun MissionStubScreen(
                 MetadataRow("Computer", hostName)
                 RunnerDivider()
                 MetadataRow("Mission ID", missionId, mono = true)
-                if (presentation.isEnded) {
+                if (mission == null && presentation.stateLabel != null) {
                     RunnerDivider()
-                    MetadataRow("State", "ended")
+                    MetadataRow("State", presentation.stateLabel)
                 } else if (mission != null) {
                     RunnerDivider()
                     MetadataRow("Crew", mission.crew)
