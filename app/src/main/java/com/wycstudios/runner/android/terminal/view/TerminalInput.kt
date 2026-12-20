@@ -1,5 +1,7 @@
 package com.wycstudios.runner.android.terminal.view
 
+import android.content.ClipboardManager
+import android.content.Context
 import android.text.InputType
 import android.view.KeyEvent
 import android.view.View
@@ -9,6 +11,9 @@ import com.wycstudios.runner.android.terminal.ALT
 import com.wycstudios.runner.android.terminal.CTRL
 import com.wycstudios.runner.android.terminal.SHIFT
 import com.wycstudios.runner.android.terminal.TerminalKey
+
+internal fun ClipboardManager.readText(context: Context): String? =
+    primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString()
 
 internal class TerminalInput(
     view: View,
@@ -27,7 +32,7 @@ internal class TerminalInput(
 
     override fun commitText(value: CharSequence?, newCursorPosition: Int): Boolean {
         editable?.clear()
-        if (!value.isNullOrEmpty()) text(value.toString().replace('\n', '\r'), 0)
+        if (!value.isNullOrEmpty()) text(value.toString().replace("\r\n", "\r").replace('\n', '\r'), 0)
         return true
     }
 

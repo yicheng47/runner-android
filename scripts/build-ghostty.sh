@@ -41,7 +41,7 @@ if [[ "$1" == host ]]; then
     ext=so
     if [[ "$host" == darwin ]]; then ext=dylib; fi
     cc "${common[@]}" -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/$host" \
-        host/lib/libghostty-vt.a -o "host/librunner_vt.$ext"
+        host/lib/libghostty-vt.a -lm -o "host/librunner_vt.$ext"
     exit
 fi
 

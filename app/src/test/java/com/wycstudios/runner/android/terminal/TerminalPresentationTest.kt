@@ -9,6 +9,16 @@ import org.junit.Test
 
 class TerminalPresentationTest {
     @Test
+    fun resolvingTabAfterLaunchKeepsTheSameTerminalDuringRecreation() {
+        val opened = Destination.Terminal("host", "shell")
+        val resolved = opened.copy(tabId = "tab")
+        assertTrue(opened.isSameSession(resolved))
+        assertFalse(opened.isSameSession(resolved.copy(hostFingerprint = "another")))
+        assertFalse(opened.isSameSession(resolved.copy(sessionId = "another")))
+        assertFalse(opened.isSameSession(Destination.Sessions))
+    }
+
+    @Test
     fun switchingPanesReplacesTopAndAddingAShellPreservesTheOtherBranch() {
         val router = AppRouter(hasPairedComputers = true, hasSkippedOnboarding = false)
         val first = Destination.Terminal("host", "agent", "tab")

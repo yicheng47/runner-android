@@ -48,11 +48,12 @@ internal class TerminalEngine : AutoCloseable {
 
     @Synchronized
     fun snapshot(frame: Snapshot) {
+        if (handle == 0L) return
         if (!snapshotInProgress) resize(frame.cols, frame.rows, frame.cellWidth, frame.cellHeight, true)
         // The host repeats continuation metadata on every chunk. A suffix spanning a
         // boundary is still unfinished, so seeding REP before the last fragment is safe.
         Ghostty.write(handle, frame.data.bytes, if (frame.more) -1 else frame.unfinishedLen,
-            frame.precedingChar?.codePointAt(0) ?: -1)
+            frame.precedingChar?.takeIf { it.isNotEmpty() }?.codePointAt(0) ?: -1)
         snapshotInProgress = frame.more
     }
 
@@ -62,10 +63,14 @@ internal class TerminalEngine : AutoCloseable {
     }
 
     @Synchronized
-    fun output(bytes: ByteArray) = Ghostty.write(handle, bytes, -1, -1)
+    fun output(bytes: ByteArray) {
+        if (handle != 0L) Ghostty.write(handle, bytes, -1, -1)
+    }
 
     @Synchronized
-    fun resized(frame: Resized) = resize(frame.cols, frame.rows, frame.cellWidth, frame.cellHeight, false)
+    fun resized(frame: Resized) {
+        if (handle != 0L) resize(frame.cols, frame.rows, frame.cellWidth, frame.cellHeight, false)
+    }
 
     private fun resize(cols: Int, rows: Int, width: Int, height: Int, reset: Boolean) {
         if (reset) {
@@ -75,7 +80,10 @@ internal class TerminalEngine : AutoCloseable {
             handle = fresh
             applyTheme?.invoke()
         }
-        check(Ghostty.resize(handle, cols, rows, width.coerceAtLeast(1), height.coerceAtLeast(1)))
+        check(Ghostty.resize(
+            handle, cols.coerceIn(1, 65535), rows.coerceIn(1, 65535),
+            width.coerceAtLeast(1), height.coerceAtLeast(1),
+        ))
     }
 
     @Synchronized
@@ -84,8 +92,8 @@ internal class TerminalEngine : AutoCloseable {
         val t = spec.terminal
         val colors = longArrayOf(
             t.foreground, t.background, t.cursor,
-            if (spec.isLight) t.foreground else t.background, t.red, t.green, t.yellow,
-            t.blue, spec.avatar.fixed[1], spec.avatar.fixed[3], if (spec.isLight) t.background else t.foreground,
+            if (spec.isLight) t.selection else t.background, t.red, t.green, t.yellow,
+            t.blue, spec.avatar.fixed[1], spec.avatar.fixed[3], t.foreground,
             t.dim, t.red, t.green, t.yellow, t.blue, spec.avatar.fixed[1], spec.avatar.fixed[3], t.foreground,
         )
         val shape = when (cursor) {

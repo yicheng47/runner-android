@@ -32,6 +32,7 @@ import com.wycstudios.runner.android.stores.TerminalTypingMode
 import com.wycstudios.runner.android.terminal.CTRL
 import com.wycstudios.runner.android.terminal.TerminalKey
 import com.wycstudios.runner.android.terminal.view.TerminalView
+import com.wycstudios.runner.android.terminal.view.readText
 import com.wycstudios.runner.android.ui.components.*
 import com.wycstudios.runner.android.ui.navigation.AppRouter
 import com.wycstudios.runner.android.ui.navigation.Destination
@@ -57,7 +58,7 @@ internal fun TerminalScreen(
     DisposableEffect(controller) {
         onDispose {
             // Navigation survives Activity recreation. Only a route change ends attachment.
-            if (router.state.value.current != destination) host.releaseTerminal(id)
+            if (!destination.isSameSession(router.state.value.current)) host.releaseTerminal(id)
         }
     }
     LaunchedEffect(view) { controller.revision.collect { view.refresh() } }
@@ -126,6 +127,7 @@ internal fun TerminalScreen(
 
     fun switchTo(next: String) {
         panes = false
+        if (next == id) return
         router.replaceTop(destination.copy(sessionId = next, tabId = tab?.id))
     }
 
@@ -135,7 +137,7 @@ internal fun TerminalScreen(
         val engine = controller.engine
         val mods = takeModifiers()
         val bytes = when (token) {
-            "paste" -> engine.paste(clipboard?.primaryClip?.getItemAt(0)?.text?.toString().orEmpty())
+            "paste" -> engine.paste(clipboard?.readText(context).orEmpty())
             "esc" -> engine.key(TerminalKey.Escape, mods)
             "return" -> engine.key(TerminalKey.Enter, mods)
             "tab" -> engine.key(TerminalKey.Tab, mods)
@@ -244,11 +246,11 @@ internal fun TerminalScreen(
         }
         Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
             AndroidView(factory = { view }, modifier = Modifier.fillMaxSize(), update = {
-                it.live = enabled && !draft
                 it.canAttach = state != null && session != null && online && overlay == null && failure == null
                 it.onTap = { view.keyboard(true) }
                 it.onKey = { key, mods -> controller.send(controller.engine.key(key, mods or takeModifiers())) }
                 it.onText = { text, mods -> controller.send(controller.engine.text(text, mods or takeModifiers())) }
+                it.live = enabled && !draft
                 it.configure(prefs, colors.spec)
                 it.viewport()
             })
@@ -264,8 +266,14 @@ internal fun TerminalScreen(
                 onChange = { host.updateDraft(id, it) },
                 onCancel = { draft = false; view.keyboard(false) },
                 onSend = {
-                    controller.send(controller.engine.paste(text) + controller.engine.key(TerminalKey.Enter), text)
-                    draft = false
+                    val paste = controller.engine.paste(text)
+                    val enter = controller.engine.key(TerminalKey.Enter)
+                    if (paste.isNotEmpty() && enter.isNotEmpty()) {
+                        controller.send(paste + enter, text)
+                        draft = false
+                    } else {
+                        controller.error.value = "Could not encode draft"
+                    }
                 })
         } else {
             KeyBar(
@@ -303,7 +311,8 @@ internal fun TerminalScreen(
                     action {
                         runCatching {
                             val created = host.startShell(tab.project, session?.cwd).getOrThrow().session
-                            val current = host.refreshOverview().getOrThrow().tabs.first { it.id == tab.id }
+                            val current = host.refreshOverview().getOrThrow().tabs.firstOrNull { it.id == tab.id }
+                                ?: error("Tab is no longer open")
                             check(id in current.panes.sessionIds()) { "The original pane has closed" }
                             host.updateTab(current, current.panes.splitWith(id, created)).getOrThrow()
                             host.refreshOverview().getOrThrow()

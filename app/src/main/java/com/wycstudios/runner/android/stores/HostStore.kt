@@ -235,7 +235,10 @@ class HostStore(
 
     internal fun consumeClipboard(id: String): String? = synchronized(controllers) {
         val text = _terminals.value[id]?.clipboardText ?: return null
-        _terminals.update { map -> map + (id to map.getValue(id).copy(clipboardText = null)) }
+        _terminals.update { map ->
+            val current = map[id] ?: return@update map
+            map + (id to current.copy(clipboardText = null))
+        }
         text
     }
 
@@ -275,11 +278,13 @@ class HostStore(
                 desiredAttachments.clear()
                 lastRestoredConnectionId = 0L
             }
-            synchronized(controllers) { controllers.keys.toList().forEach { releaseTerminal(it) } }
+            synchronized(controllers) {
+                controllers.keys.toList().forEach { releaseTerminal(it) }
+                _terminals.value = emptyMap()
+            }
             _overview.value = null
             _catalog.value = null
             _feeds.value = emptyMap()
-            _terminals.value = emptyMap()
         } else {
             resetTransportAttachmentsOnDisconnect()
         }

@@ -74,6 +74,41 @@ class TerminalEngineTest {
         assertEquals("https://example.org", vt.link(0, 3))
     }
     @Test
+    fun lightThemesKeepAnsiWhiteVisibleWithDefaultOrAnsiBlackBackground() = TerminalEngine().use { vt ->
+        for (theme in RunnerThemes.LIGHT_THEMES) {
+            vt.theme(theme, TerminalCursorStyle.Block, false)
+            val text = "\u001b[37mW\u001b[40mW"
+            vt.snapshot(Snapshot("s", 1, 32, 4, data = TerminalBytes(text.encodeToByteArray()), more = false))
+            val row = TerminalRow(vt.frame(true)!![1]!!, 32)
+            for (x in 0..1) {
+                assertEquals(theme.id, theme.terminal.foreground.toInt(), row.foreground(x))
+                assertNotEquals(theme.id, row.background(x), row.foreground(x))
+            }
+        }
+    }
+
+    @Test
+    fun malformedGridAndLateFramesLeaveEngineUsableUntilClosed() {
+        val vt = TerminalEngine()
+        val snapshot = Snapshot("s", 1, 0, 0, data = TerminalBytes(), more = false, precedingChar = "")
+        val resize = Resized("s", 2, 0, 0, 0, 0, Controller.You)
+        vt.use {
+            it.snapshot(snapshot)
+            it.resized(resize)
+            val frame = it.frame(true)!!
+            assertEquals(1, frame[0]!![0])
+            assertEquals(2, frame.size)
+            it.resized(resize.copy(cols = 40, rows = 20))
+            it.write("ok")
+            assertEquals(2, it.frame(true)!![0]!![2])
+        }
+        vt.snapshot(snapshot)
+        vt.resized(resize)
+        vt.write("ignored")
+        assertNull(vt.frame(true))
+    }
+
+    @Test
     fun themeColorsStylesAndWideGraphemesSurviveSnapshot() = TerminalEngine().use { vt ->
         for (theme in RunnerThemes.ALL) {
             vt.theme(theme, TerminalCursorStyle.Bar, true)

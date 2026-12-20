@@ -79,7 +79,10 @@ sealed interface Destination {
         val hostFingerprint: String,
         val sessionId: String,
         val tabId: String? = null,
-    ) : Destination
+    ) : Destination {
+        fun isSameSession(other: Destination) = other is Terminal &&
+            hostFingerprint == other.hostFingerprint && sessionId == other.sessionId
+    }
 
     data class MissionStub(
         val hostFingerprint: String,

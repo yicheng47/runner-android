@@ -18,6 +18,7 @@ typedef struct {
 } Engine;
 
 static void destroy(Engine *e) {
+    if (!e) return;
     ghostty_mouse_encoder_free(e->mouse);
     ghostty_key_encoder_free(e->key);
     ghostty_render_state_row_cells_free(e->cells);
@@ -57,7 +58,7 @@ JNIEXPORT jboolean JNICALL JNI(resize)(JNIEnv *env, jobject self, jlong handle,
     if (ghostty_terminal_resize(e->term, cols, rows, width, height)) return false;
     e->size = (GhosttyMouseEncoderSize){
         .size = sizeof(e->size), .cell_width = width, .cell_height = height,
-        .screen_width = cols * width, .screen_height = rows * height,
+        .screen_width = (uint32_t)cols * width, .screen_height = (uint32_t)rows * height,
     };
     ghostty_mouse_encoder_set(e->mouse, GHOSTTY_MOUSE_ENCODER_OPT_SIZE, &e->size);
     return true;
@@ -110,7 +111,7 @@ static jbyteArray bytes(JNIEnv *env, const uint8_t *data, size_t len) {
 JNIEXPORT jbyteArray JNICALL JNI(key)(JNIEnv *env, jobject self, jlong handle,
         jint code, jint mods, jint unshifted) {
     GhosttyKeyEvent event;
-    if (ghostty_key_event_new(NULL, &event)) return NULL;
+    if (ghostty_key_event_new(NULL, &event)) return bytes(env, NULL, 0);
     ghostty_key_event_set_action(event, GHOSTTY_KEY_ACTION_PRESS);
     ghostty_key_event_set_key(event, code);
     ghostty_key_event_set_mods(event, mods);
@@ -127,7 +128,7 @@ JNIEXPORT jbyteArray JNICALL JNI(mouse)(JNIEnv *env, jobject self, jlong handle,
         jint button, jboolean release, jfloat col, jfloat row) {
     Engine *e = VT;
     GhosttyMouseEvent event;
-    if (ghostty_mouse_event_new(NULL, &event)) return NULL;
+    if (ghostty_mouse_event_new(NULL, &event)) return bytes(env, NULL, 0);
     ghostty_mouse_event_set_action(event, release ? GHOSTTY_MOUSE_ACTION_RELEASE : GHOSTTY_MOUSE_ACTION_PRESS);
     ghostty_mouse_event_set_button(event, button);
     ghostty_mouse_event_set_position(event, (GhosttyMousePosition){
@@ -144,14 +145,14 @@ JNIEXPORT jbyteArray JNICALL JNI(mouse)(JNIEnv *env, jobject self, jlong handle,
 JNIEXPORT jbyteArray JNICALL JNI(paste)(JNIEnv *env, jobject self, jlong handle, jbyteArray text) {
     size_t size = (*env)->GetArrayLength(env, text);
     char *data = malloc(size + 1);
-    if (!data) return NULL;
+    if (!data) return bytes(env, NULL, 0);
     (*env)->GetByteArrayRegion(env, text, 0, size, (jbyte *)data);
     size_t len = 0;
     bool bracketed = mode(VT, GHOSTTY_MODE_BRACKETED_PASTE);
     ghostty_paste_encode(data, size, bracketed, NULL, 0, &len);
     uint8_t *out = malloc(len + 1);
-    jbyteArray result = NULL;
-    if (out && !ghostty_paste_encode(data, size, bracketed, out, len, &len)) result = bytes(env, out, len);
+    if (!out || ghostty_paste_encode(data, size, bracketed, out, len, &len)) len = 0;
+    jbyteArray result = bytes(env, out, len);
     free(data);
     free(out);
     return result;

@@ -58,12 +58,21 @@ internal class TerminalView(context: Context, private val controller: TerminalCo
     }
     private lateinit var faces: List<Typeface>
     private var selection: IntRange? = null
+        set(value) {
+            field = value
+            invalidate()
+        }
     private var anchor = 0
     private var actions: ActionMode? = null
     private val scroller = OverScroller(context)
     private var lastY = 0
     private var remainder = 0f
     var live = false
+        set(value) {
+            if (field == value) return
+            field = value
+            if (isAttachedToWindow && hasFocus()) context.getSystemService<InputMethodManager>()?.restartInput(this)
+        }
     var canAttach = false
     var onText: (String, Int) -> Unit = { _, _ -> }
     var onKey: (TerminalKey, Int) -> Unit = { _, _ -> }
@@ -117,6 +126,7 @@ internal class TerminalView(context: Context, private val controller: TerminalCo
         header = frame[0]!!
         if (cols != header[0] || rows.size != frame.size - 1) {
             actions?.finish()
+            selection = null
             cols = header[0]
             rows = arrayOfNulls(frame.size - 1)
             nodes = Array(rows.size) { RenderNode("Terminal row") }
@@ -220,6 +230,7 @@ internal class TerminalView(context: Context, private val controller: TerminalCo
         val ime = context.getSystemService<InputMethodManager>() ?: return
         if (show && live) {
             if (!hasFocus()) requestFocus()
+            if (!ime.isActive(this)) ime.restartInput(this)
             ime.showSoftInput(this, 0)
         } else {
             ime.hideSoftInputFromWindow(windowToken, 0)
@@ -251,7 +262,7 @@ internal class TerminalView(context: Context, private val controller: TerminalCo
     private fun MotionEvent.row() = (y / scale / cellHeight).coerceIn(0f, rows.size - .01f)
     private fun MotionEvent.cell() = row().toInt() * cols + col().toInt()
 
-    private fun scrollByPixels(distance: Float, col: Float, row: Float) {
+    private fun scrollByPixels(distance: Float, col: Float, row: Float, fling: Boolean = false) {
         remainder += distance / (scale * cellHeight)
         val delta = remainder.toInt()
         if (delta == 0) return
@@ -260,6 +271,8 @@ internal class TerminalView(context: Context, private val controller: TerminalCo
         if (wheel == null) {
             engine.scroll(delta)
             refresh()
+        } else if (fling) {
+            scroller.forceFinished(true)
         } else if (wheel.isNotEmpty()) {
             controller.send(ByteArray(wheel.size * abs(delta).coerceAtMost(24)) { wheel[it % wheel.size] })
         }
@@ -311,7 +324,6 @@ internal class TerminalView(context: Context, private val controller: TerminalCo
             while (last + 1 < cols && row.glyphs[last + 1] != " ") last++
             anchor = y * cols + first
             selection = anchor..(y * cols + last)
-            invalidate()
         }
     })
 
@@ -330,7 +342,6 @@ internal class TerminalView(context: Context, private val controller: TerminalCo
                 MotionEvent.ACTION_MOVE -> {
                     val end = event.cell()
                     selection = minOf(anchor, end)..maxOf(anchor, end)
-                    invalidate()
                 }
                 MotionEvent.ACTION_UP -> {
                     actions = startActionMode(selectionActions, ActionMode.TYPE_FLOATING)
@@ -359,7 +370,7 @@ internal class TerminalView(context: Context, private val controller: TerminalCo
 
     override fun computeScroll() {
         if (scroller.computeScrollOffset()) {
-            scrollByPixels((scroller.currY - lastY).toFloat(), 0f, 0f)
+            scrollByPixels((scroller.currY - lastY).toFloat(), 0f, 0f, fling = true)
             lastY = scroller.currY
             postInvalidateOnAnimation()
         }
@@ -377,9 +388,11 @@ internal class TerminalView(context: Context, private val controller: TerminalCo
         override fun onActionItemClicked(mode: ActionMode, item: MenuItem): Boolean {
             val clipboard = context.getSystemService<ClipboardManager>() ?: return false
             if (item.itemId == 1) {
-                clipboard.setPrimaryClip(ClipData.newPlainText("Terminal", rows.selectedText(cols, selection!!)))
+                selection?.let { range ->
+                    clipboard.setPrimaryClip(ClipData.newPlainText("Terminal", rows.selectedText(cols, range)))
+                }
             } else {
-                clipboard.primaryClip?.getItemAt(0)?.text?.let { controller.send(engine.paste(it.toString())) }
+                clipboard.readText(context)?.let { controller.send(engine.paste(it)) }
             }
             mode.finish()
             return true
@@ -388,7 +401,6 @@ internal class TerminalView(context: Context, private val controller: TerminalCo
         override fun onDestroyActionMode(mode: ActionMode) {
             selection = null
             actions = null
-            invalidate()
         }
     }
 }

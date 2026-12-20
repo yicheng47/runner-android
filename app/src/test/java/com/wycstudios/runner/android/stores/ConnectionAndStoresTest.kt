@@ -53,6 +53,7 @@ import com.wycstudios.runner.android.services.keystore.LocalComputerStore
 import com.wycstudios.runner.android.services.keystore.PairedHostKeys
 import com.wycstudios.runner.android.services.keystore.RelayRef
 import com.wycstudios.runner.android.terminal.Grid
+import com.wycstudios.runner.android.terminal.TerminalKey
 import com.wycstudios.runner.android.testsupport.FakeRunnerHost
 import com.wycstudios.runner.android.testsupport.FakeWebSocketPair
 import com.wycstudios.runner.android.testsupport.InMemorySecretStore
@@ -548,9 +549,11 @@ class ConnectionAndStoresTest {
             assertTrue(host.receivedClientMessages.none { it is ClientMessage.Input })
             server.sendMessage(HostMessage.ResizedPush(Resized("s1", 4, 40, 24, 10, 20, Controller.You)))
             waitUntil { terminal.interactive }
-            terminal.send(terminal.engine.paste("你好") + 13.toByte())
+            val draft = store.terminals.value.getValue("s1").draftText
+            terminal.send(terminal.engine.paste(draft) + terminal.engine.key(TerminalKey.Enter), draft)
+            waitUntil { store.terminals.value["s1"]?.draftText == "" }
             waitUntil { host.receivedClientMessages.any { it is ClientMessage.Input } }
-            assertEquals("\u001b[200~你好\u001b[201~\r",
+            assertEquals("\u001b[200~你好\nsecond\u001b[201~\r",
                 host.receivedClientMessages.filterIsInstance<ClientMessage.Input>().single().request.data.bytes.decodeToString())
         } finally {
             store.releaseTerminal("s1")

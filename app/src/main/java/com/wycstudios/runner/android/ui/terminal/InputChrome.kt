@@ -97,11 +97,16 @@ internal fun KeyBar(
             modifier = Modifier.size(38.dp).background(colors.raised, CircleShape)) {
             Icon(RunnerIcons.Edit, "Draft", Modifier.size(18.dp), tint = colors.fg)
         }
-        Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.SpaceEvenly) {
-            keys.forEach { token ->
-                Box(Modifier.size(40.dp).clickable(enabled = enabled) { onKey(token) }, contentAlignment = Alignment.Center) {
-                    if (token == "paste") Icon(RunnerIcons.Copy, "Paste", Modifier.size(17.dp), tint = colors.fg)
-                    else Text(labels[token] ?: token, color = colors.fg, fontSize = if (token in labels) 18.sp else 14.sp)
+        BoxWithConstraints(Modifier.weight(1f)) {
+            Row(
+                Modifier.horizontalScroll(rememberScrollState()).widthIn(min = maxWidth),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+            ) {
+                keys.forEach { token ->
+                    Box(Modifier.size(40.dp).clickable(enabled = enabled) { onKey(token) }, contentAlignment = Alignment.Center) {
+                        if (token == "paste") Icon(RunnerIcons.Copy, "Paste", Modifier.size(17.dp), tint = colors.fg)
+                        else Text(labels[token] ?: token, color = colors.fg, fontSize = if (token in labels) 18.sp else 14.sp)
+                    }
                 }
             }
         }
