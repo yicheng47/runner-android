@@ -6,6 +6,7 @@ import com.wycstudios.runner.android.models.OriginValidator
 import com.wycstudios.runner.android.models.RELAY_CLIENT_SUBPROTOCOL
 import com.wycstudios.runner.android.models.RouteKind
 import com.wycstudios.runner.android.models.Secret
+import com.wycstudios.runner.android.models.SecretRedactor
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ReceiveChannel
@@ -347,7 +348,7 @@ object RelayRoute {
                 RouteKind.Relay,
                 RouteDialFailure.DirectFailure(
                     DirectProbeFailureKind.Unreachable,
-                    err.message ?: "Invalid relay configuration.",
+                    SecretRedactor.redact(err.message ?: "Invalid relay configuration."),
                 ),
             )
         }
@@ -376,7 +377,7 @@ object RelayRoute {
                 RouteKind.Relay,
                 RouteDialFailure.DirectFailure(
                     result.kind,
-                    result.cause.message ?: "Relay unreachable.",
+                    SecretRedactor.redact(result.cause.message ?: "Relay unreachable."),
                 ),
             )
         }

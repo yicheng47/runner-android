@@ -42,6 +42,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.wycstudios.runner.android.BuildConfig
 import com.wycstudios.runner.android.models.DEFAULT_ORIGIN
+import com.wycstudios.runner.android.models.SecretRedactor
 import com.wycstudios.runner.android.services.account.ClientEnrollmentInfo
 import com.wycstudios.runner.android.stores.AccountState
 import com.wycstudios.runner.android.stores.AccountStore
@@ -82,7 +83,7 @@ fun HubSignInScreen(
             pollError = null
             val pollRes = accountStore.pollUntilFinished()
             pollRes.onFailure { err ->
-                pollError = err.message ?: "Sign-in polling failed."
+                pollError = SecretRedactor.redact(err.message ?: "Sign-in polling failed.")
             }
         }
     }
@@ -272,7 +273,9 @@ fun HubSignInScreen(
                                                 )
                                             },
                                             onFailure = { err ->
-                                                localError = err.message ?: "Unable to start sign-in."
+                                                localError = SecretRedactor.redact(
+                                                    err.message ?: "Unable to start sign-in.",
+                                                )
                                             },
                                         )
                                     }

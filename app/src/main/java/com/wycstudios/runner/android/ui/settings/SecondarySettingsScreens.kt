@@ -30,6 +30,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.wycstudios.runner.android.BuildConfig
+import com.wycstudios.runner.android.models.SecretRedactor
 import com.wycstudios.runner.android.stores.AccountState
 import com.wycstudios.runner.android.stores.AccountStore
 import com.wycstudios.runner.android.stores.Hosts
@@ -91,7 +92,7 @@ fun SettingsAccountScreen(
                                     syncing = false
                                     statusMessage = res.fold(
                                         onSuccess = { "Synced ${it.size} account computers." },
-                                        onFailure = { it.message ?: "Sync failed." },
+                                        onFailure = { SecretRedactor.redact(it.message ?: "Sync failed.") },
                                     )
                                 }
                             },
@@ -180,7 +181,7 @@ fun SettingsAccountScreen(
                         confirmSignOut = false
                         scope.launch {
                             val res = accountStore.signOut()
-                            statusMessage = res.exceptionOrNull()?.message
+                            statusMessage = res.exceptionOrNull()?.message?.let(SecretRedactor::redact)
                         }
                     },
                 ) {

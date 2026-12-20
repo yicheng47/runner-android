@@ -1,6 +1,7 @@
 package com.wycstudios.runner.android.stores
 
 import com.wycstudios.runner.android.models.DirectEndpoint
+import com.wycstudios.runner.android.models.DirectProbeFailureKind
 import com.wycstudios.runner.android.models.Fingerprint
 import com.wycstudios.runner.android.models.Secret
 import com.wycstudios.runner.android.services.account.AccountService
@@ -11,6 +12,11 @@ import com.wycstudios.runner.android.services.account.HubRpcException
 import com.wycstudios.runner.android.services.account.JsonHttpClient
 import com.wycstudios.runner.android.services.account.OkHttpJsonHttpClient
 import com.wycstudios.runner.android.services.channel.X25519KeyPair
+import com.wycstudios.runner.android.services.connection.RelayRoute
+import com.wycstudios.runner.android.services.connection.RouteDialResult
+import com.wycstudios.runner.android.services.connection.WebSocketDialRequest
+import com.wycstudios.runner.android.services.connection.WebSocketDialResult
+import com.wycstudios.runner.android.services.connection.WebSocketDialer
 import com.wycstudios.runner.android.services.keystore.AccountCredential
 import com.wycstudios.runner.android.services.keystore.LocalComputerStore
 import com.wycstudios.runner.android.services.keystore.PairedHostKeys
@@ -97,7 +103,7 @@ class AccountStoreTest {
             lan = DirectEndpoint("192.168.1.50", 41920),
         )
 
-        val validCred = "rhc_" + "a".repeat(43)
+        val validCred = "rcc_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_aBcDe"
         var pollCount = 0
         var signOutAttempts = 0
         val fpA = "630d cd29 66c4 3366 9112"
@@ -200,7 +206,7 @@ class AccountStoreTest {
     @Test
     fun enrollmentCanonicalizesOriginAndHttpResponseRedactsBodyAndEnforcesTls() = runTest {
         val secretStore = InMemorySecretStore()
-        val cred = "rhc_" + "z".repeat(43)
+        val cred = "rcc_" + "z".repeat(43)
         val resp = HttpJsonResponse(200, """{"credential":"$cred"}""")
         assertFalse(resp.toString().contains(cred))
         assertTrue(resp.toString().contains("[redacted]"))
@@ -248,8 +254,8 @@ class AccountStoreTest {
         val listA401Gate = CompletableDeferred<Unit>()
         val listA401Started = CompletableDeferred<Unit>()
 
-        val credA = "rhc_" + "a".repeat(43)
-        val credB = "rhc_" + "b".repeat(43)
+        val credA = "rcc_" + "a".repeat(43)
+        val credB = "rcc_" + "b".repeat(43)
         val fpA = "630d cd29 66c4 3366 9112"
         val fpB = "300c 9c96 03b9 2a4b 39ed"
         var listACallCount = 0
@@ -388,7 +394,7 @@ class AccountStoreTest {
     @Test
     fun pollUntilFinishedBacksOffOnTransientErrorsResetsOnPendingAndWakesOnResume() = runTest {
         val secretStore = InMemorySecretStore()
-        val validCred = "rhc_" + "v".repeat(43)
+        val validCred = "rcc_" + "v".repeat(43)
         val pollTimesMs = mutableListOf<Long>()
         val responses: ArrayDeque<Result<HttpJsonResponse>> = ArrayDeque(
             listOf(
@@ -457,7 +463,7 @@ class AccountStoreTest {
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun pollUntilFinishedFailsImmediatelyOnTerminalErrorsAndExpiresAtDeadline() = runTest {
-        val validCred = "rhc_" + "t".repeat(43)
+        val validCred = "rcc_" + "t".repeat(43)
         val terminalResponses = listOf(
             "invalid_argument" to HttpJsonResponse(400, """{"code":"invalid_argument","message":"bad code"}"""),
             "permission_denied" to HttpJsonResponse(403, """{"code":"permission_denied","message":"forbidden"}"""),
@@ -570,7 +576,7 @@ class AccountStoreTest {
     @Test
     fun enrollmentResumeWakerHandlesFirstPauseBeforeRecompositionDuringLongBackoff() = runTest {
         val secretStore = InMemorySecretStore()
-        val validCred = "rhc_" + "w".repeat(43)
+        val validCred = "rcc_" + "w".repeat(43)
         val pollTimesMs = mutableListOf<Long>()
         val responses: ArrayDeque<Result<HttpJsonResponse>> = ArrayDeque(
             listOf(
@@ -624,7 +630,7 @@ class AccountStoreTest {
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun pollRetries401PreservesHttpCancellationAndKeepsSignedInRevocation() = runTest {
-        val validCred = "rhc_" + "u".repeat(43)
+        val validCred = "rcc_" + "u".repeat(43)
         // 1. Poll HTTP 401 (outside explicit terminal-only list) backs off and recovers on next poll.
         var pollCalls = 0
         val http401ThenApprove = RecordingHttpClient { url, _, _ ->
@@ -688,5 +694,145 @@ class AccountStoreTest {
         val cancelRes = cancelStore.pollUntilFinished()
         assertTrue(cancelRes.exceptionOrNull() is CancellationException)
         assertEquals("CancellationException from JsonHttpClient must fail immediately without retry", 1, cancelClientPolls)
+    }
+
+    @Test
+    fun pollEnrollmentAcceptsRccAndRejectsMalformedCredentials() = runTest {
+        val malformed = listOf(
+            "",
+            "rcc_short",
+            "rcc_" + "a".repeat(42),
+            "rcc_" + "a".repeat(44),
+            "bad_" + "a".repeat(43),
+            "RCC_" + "a".repeat(43),
+            "rcc_" + "a".repeat(42) + "=",
+            "rcc_" + "a".repeat(42) + "+",
+        )
+        for (badCred in malformed) {
+            val secretStore = InMemorySecretStore()
+            val http = RecordingHttpClient { url, _, _ ->
+                if (url.endsWith("StartEnrollment")) {
+                    Result.success(
+                        HttpJsonResponse(
+                            200,
+                            """{"deviceCode":"pV8m2Qy1nX0bJk3sTq7wE5rLc9aZ4hUd6gFiYoN1MjA","userCode":"BCDF-GHJK","verificationUri":"https://runner.example/hosts/add","expiresIn":600,"interval":5}""",
+                        ),
+                    )
+                } else {
+                    Result.success(
+                        HttpJsonResponse(
+                            200,
+                            """{"state":"ENROLLMENT_STATE_APPROVED","clientId":"501","credential":"$badCred","account":{"username":"jason"}}""",
+                        ),
+                    )
+                }
+            }
+            val store = AccountStore(secretStore, AccountService(http))
+            store.startEnrollment(ClientEnrollmentInfo("Pixel", osVersion = "Android 16"), "https://runner.example").getOrThrow()
+            val res = store.pollOnce()
+            assertTrue("Expected malformed credential to fail: $badCred", res.isFailure)
+            val err = res.exceptionOrNull() as? HubRpcException
+            assertNotNull(err)
+            assertEquals("protocol", err!!.code)
+            assertEquals("Invalid client credential returned.", err.message)
+            assertTrue(store.state.value is AccountState.Enrolling)
+            assertNull(secretStore.getAccountCredential())
+        }
+
+        // Realistic 47-char rcc_ client credential succeeds end-to-end and works on RelayRoute.
+        val rccCred = "rcc_0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-_abcde"
+        assertEquals(47, rccCred.length)
+        val secretStore = InMemorySecretStore()
+        val http = RecordingHttpClient { url, _, bearer ->
+            when {
+                url.endsWith("StartEnrollment") -> Result.success(
+                    HttpJsonResponse(
+                        200,
+                        """{"deviceCode":"pV8m2Qy1nX0bJk3sTq7wE5rLc9aZ4hUd6gFiYoN1MjA","userCode":"BCDF-GHJK","verificationUri":"https://runner.example/hosts/add","expiresIn":600,"interval":5}""",
+                    ),
+                )
+                url.endsWith("PollEnrollment") -> Result.success(
+                    HttpJsonResponse(
+                        200,
+                        """{"state":"ENROLLMENT_STATE_APPROVED","clientId":"501","credential":"$rccCred","account":{"username":"jason","displayName":"Jason"}}""",
+                    ),
+                )
+                url.endsWith("ListAccountHosts") -> {
+                    assertEquals(rccCred, bearer?.value)
+                    Result.success(HttpJsonResponse(200, """{"hosts":[]}"""))
+                }
+                else -> Result.success(HttpJsonResponse(200, "{}"))
+            }
+        }
+        val store = AccountStore(secretStore, AccountService(http))
+        store.startEnrollment(ClientEnrollmentInfo("Pixel", osVersion = "Android 16"), "https://runner.example").getOrThrow()
+        assertEquals(EnrollmentState.Approved, store.pollOnce().getOrThrow())
+        assertEquals(rccCred, store.currentCredential()?.credential?.value)
+        assertTrue(store.refreshHosts().isSuccess)
+        val relayReq = RelayRoute.buildRequest("https://runner.example", "42", Secret(rccCred)).getOrThrow()
+        assertEquals("Bearer $rccCred", relayReq.headers["Authorization"])
+    }
+
+    @Test
+    fun redactsRccAndRhcTokensInAccountErrorsAndRelayFailures() = runTest {
+        val rccLeak = "rcc_LeakedClientSecretToken0123456789ABCDEF_-01"
+        val rhcLeak = "rhc_LeakedHostSecretToken0123456789ABCDEFGH_-02"
+
+        val http = RecordingHttpClient { url, _, _ ->
+            when {
+                url.endsWith("StartEnrollment") -> Result.success(
+                    HttpJsonResponse(
+                        500,
+                        """{"code":"internal","message":"rejected $rccLeak and $rhcLeak"}""",
+                    ),
+                )
+                url.endsWith("ListAccountHosts") -> Result.failure(
+                    RuntimeException("upstream rejected Bearer $rccLeak ($rhcLeak)"),
+                )
+                else -> Result.success(HttpJsonResponse(200, "{}"))
+            }
+        }
+        val secretStore = InMemorySecretStore()
+        val store = AccountStore(secretStore, AccountService(http))
+
+        val startErr = store.startEnrollment(ClientEnrollmentInfo("Pixel", osVersion = "Android 16"), "https://runner.example")
+        assertTrue(startErr.isFailure)
+        val startMsg = startErr.exceptionOrNull()?.message.orEmpty()
+        assertFalse(startMsg.contains("rcc_"))
+        assertFalse(startMsg.contains("rhc_"))
+        assertEquals("rejected [redacted] and [redacted]", startMsg)
+        assertEquals(startMsg, (store.state.value as AccountState.SignedOut).lastError)
+
+        // Signed-in network failure must also redact both rcc_ and rhc_ from exception & state.lastError.
+        secretStore.putAccountCredential(
+            AccountCredential(
+                origin = "https://runner.example",
+                clientId = "501",
+                credential = Secret(rccLeak),
+                account = com.wycstudios.runner.android.models.Account("jason", "Jason"),
+            ),
+        )
+        val signedInStore = AccountStore(secretStore, AccountService(http))
+        val refreshRes = signedInStore.refreshHosts()
+        assertTrue(refreshRes.isFailure)
+        val refreshMsg = refreshRes.exceptionOrNull()?.message.orEmpty()
+        assertFalse(refreshMsg.contains("rcc_"))
+        assertFalse(refreshMsg.contains("rhc_"))
+        assertEquals("upstream rejected Bearer [redacted] ([redacted])", refreshMsg)
+        assertEquals(refreshMsg, (signedInStore.state.value as AccountState.SignedIn).lastError)
+
+        // RelayRoute dial failures must never echo rcc_ or rhc_ tokens.
+        val failingDialer = object : WebSocketDialer {
+            override suspend fun connect(request: WebSocketDialRequest): WebSocketDialResult =
+                WebSocketDialResult.Failed(
+                    RuntimeException("dial failed for $rccLeak and $rhcLeak"),
+                    DirectProbeFailureKind.Unreachable,
+                )
+        }
+        val dialRes = RelayRoute.dial(failingDialer, "https://runner.example", "42", Secret(rccLeak))
+        val failed = dialRes as RouteDialResult.Failed
+        assertFalse(failed.failure.message.contains("rcc_"))
+        assertFalse(failed.failure.message.contains("rhc_"))
+        assertEquals("dial failed for [redacted] and [redacted]", failed.failure.message)
     }
 }

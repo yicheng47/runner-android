@@ -116,7 +116,7 @@ class ConnectionAndStoresTest {
         assertEquals("ws://192.168.1.42:41920/runner/v1/channel", DirectRoute.buildRequest(DirectEndpoint("192.168.1.42", 41920)).url)
         assertEquals("ws://[fd7a:115c:a1e0::1]:41920/runner/v1/channel", DirectRoute.buildRequest(DirectEndpoint("fd7a:115c:a1e0::1", 41920)).url)
 
-        val cred = Secret("rhc_" + "x".repeat(43))
+        val cred = Secret("rcc_" + "x".repeat(43))
         val relayReq = RelayRoute.buildRequest("https://runner.example", "42", cred).getOrThrow()
         assertEquals("wss://runner.example/relay/client?host=42", relayReq.url)
         assertEquals(RELAY_CLIENT_SUBPROTOCOL, relayReq.subprotocol)
@@ -246,7 +246,7 @@ class ConnectionAndStoresTest {
             mismatchClient.close()
 
             // Now test concurrent reconnect race: LAN slow (300ms), Relay fast (10ms) -> Relay wins first.
-            val cred = Secret("rhc_" + "b".repeat(43))
+            val cred = Secret("rcc_" + "b".repeat(43))
             val raceConcurrent = AtomicInteger(0)
             val maxRaceConcurrent = AtomicInteger(0)
             var lanFast = false
@@ -380,7 +380,7 @@ class ConnectionAndStoresTest {
         val scope = testScope()
         try {
             val secretStore = InMemorySecretStore()
-            val cred = Secret("rhc_" + "c".repeat(43))
+            val cred = Secret("rcc_" + "c".repeat(43))
             secretStore.putAccountCredential(
                 AccountCredential("https://runner.example", "10", cred, Account("jason", "Jason")),
             )

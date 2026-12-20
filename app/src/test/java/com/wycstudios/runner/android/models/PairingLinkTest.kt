@@ -86,8 +86,64 @@ class PairingLinkTest {
         )
         assertEquals(
             "Bearer [redacted] and [redacted]!",
-            SecretRedactor.redact("Bearer rhc_abc-123 and rhc_xyz!"),
+            SecretRedactor.redact("Bearer rcc_abc-123 and rhc_xyz!"),
         )
+    }
+
+    @Test
+    fun validatesAndRedactsClientAndHostCredentials() {
+        val validRcc = "rcc_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_aBcDe"
+        val validRhc = "rhc_ZyXwVuTsRqPoNmLkJiHgFeDcBa9876543210_-zYxWv"
+        assertEquals(47, validRcc.length)
+        assertEquals(47, validRhc.length)
+
+        assertTrue(SecretRedactor.isValidCredential(validRcc))
+        assertTrue(SecretRedactor.isValidCredential(validRhc))
+        assertTrue(SecretRedactor.isValidClientCredential(validRcc))
+        assertFalse(SecretRedactor.isValidClientCredential(validRhc))
+
+        val invalidCredentials = listOf(
+            "",
+            "rcc_",
+            "rhc_",
+            "rcc_short",
+            "rcc_" + "a".repeat(42),
+            "rcc_" + "a".repeat(44),
+            "rhc_" + "a".repeat(42),
+            "rhc_" + "a".repeat(44),
+            "xyz_" + "a".repeat(43),
+            "RCC_" + "a".repeat(43),
+            "RHC_" + "a".repeat(43),
+            "rcc_" + "a".repeat(42) + "=",
+            "rcc_" + "a".repeat(42) + "+",
+            "rcc_" + "a".repeat(42) + "/",
+            "rcc_" + "a".repeat(42) + " ",
+        )
+        for (bad in invalidCredentials) {
+            assertFalse("Expected invalid credential: $bad", SecretRedactor.isValidCredential(bad))
+            assertFalse("Expected invalid client credential: $bad", SecretRedactor.isValidClientCredential(bad))
+        }
+
+        assertEquals(
+            "client=[redacted] host=[redacted] link=runner://pair?v=1&fp=$fpHex&k=[redacted]&r=42",
+            SecretRedactor.redact(
+                "client=$validRcc host=$validRhc link=runner://pair?v=1&fp=$fpHex&k=${secret16.value}&r=42",
+            ),
+        )
+        assertEquals(
+            "single [redacted] token",
+            SecretRedactor.redact("single rcc_outer_rhc_inner token"),
+        )
+
+        // Credential-like values before k in a pairing URI must not truncate pairing secret redaction.
+        for (nameToken in listOf("rcc_demo", "rhc_demo")) {
+            val uri = "runner://pair?v=1&fp=$fpHex&n=$nameToken&k=${secret16.value}&r=42"
+            val redactedOnce = SecretRedactor.redact(uri)
+            val expected = "runner://pair?v=1&fp=$fpHex&n=[redacted]&k=[redacted]&r=42"
+            assertEquals("Failed redacting $nameToken before k", expected, redactedOnce)
+            assertFalse(redactedOnce.contains(secret16.value))
+            assertEquals("Redaction must be idempotent for $nameToken", expected, SecretRedactor.redact(redactedOnce))
+        }
     }
 
     @Test
