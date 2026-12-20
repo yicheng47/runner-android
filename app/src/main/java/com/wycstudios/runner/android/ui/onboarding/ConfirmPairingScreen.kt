@@ -54,6 +54,7 @@ import kotlinx.coroutines.launch
 
 @Composable
 fun ConfirmPairingScreen(
+    requestId: Long,
     link: PairingLink,
     expectedFingerprint: String?,
     alreadyPaired: Boolean,
@@ -67,13 +68,14 @@ fun ConfirmPairingScreen(
     val colors = RunnerThemeTokens.colors
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var pairing by remember { mutableStateOf(false) }
-    var errorMessage by remember { mutableStateOf<String?>(null) }
-    var hasLanGrant by remember { mutableStateOf(LocalNetworkPermission.hasGrant(context)) }
-    var askedLanPermission by remember { mutableStateOf(false) }
-    var lanDenied by remember { mutableStateOf(false) }
+    var pairing by remember(requestId) { mutableStateOf(false) }
+    var errorMessage by remember(requestId) { mutableStateOf<String?>(null) }
+    var hasLanGrant by remember(requestId) { mutableStateOf(LocalNetworkPermission.hasGrant(context)) }
+    var askedLanPermission by remember(requestId) { mutableStateOf(false) }
+    var lanDenied by remember(requestId) { mutableStateOf(false) }
+    var pendingPermissionRequestId by remember(requestId) { mutableStateOf<Long?>(null) }
 
-    LifecycleResumeEffect(Unit) {
+    LifecycleResumeEffect(requestId) {
         val granted = LocalNetworkPermission.hasGrant(context)
         hasLanGrant = granted
         if (granted) lanDenied = false
@@ -93,11 +95,14 @@ fun ConfirmPairingScreen(
     val needsLanPermission = link.lan != null && !hasLanGrant
 
     fun runPairing(effectiveLink: PairingLink) {
+        if (pairing) return
+        val capturedRequestId = requestId
         errorMessage = null
         pairing = true
         scope.launch {
             val res = onPair(effectiveLink)
             pairing = false
+            if (capturedRequestId != requestId) return@launch
             res.fold(
                 onSuccess = { computer -> onPairedSuccess(computer) },
                 onFailure = { err ->
@@ -112,20 +117,26 @@ fun ConfirmPairingScreen(
     val lanPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
+        val originatedHere = pendingPermissionRequestId == requestId
+        pendingPermissionRequestId = null
         askedLanPermission = true
         hasLanGrant = granted
         if (granted) {
             lanDenied = false
-            runPairing(link)
+            if (originatedHere) {
+                runPairing(link)
+            }
         } else {
             lanDenied = true
         }
     }
 
     fun requestLanPermissionOrSettings() {
+        if (pairing) return
         if (askedLanPermission && !LocalNetworkPermission.shouldShowRationale(context)) {
             LocalNetworkPermission.openAppSettings(context)
         } else {
+            pendingPermissionRequestId = requestId
             lanPermissionLauncher.launch(LocalNetworkPermission.PERMISSION)
         }
     }
@@ -281,7 +292,7 @@ fun ConfirmPairingScreen(
                 )
             }
 
-            if (needsLanPermission && lanDenied) {
+            if (needsLanPermission && lanDenied && !pairing) {
                 val settingsFallback = askedLanPermission && !LocalNetworkPermission.shouldShowRationale(context)
                 RunnerStatusBanner(
                     title = "Local network access denied",

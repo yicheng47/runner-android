@@ -133,20 +133,72 @@ class AppRouterTest {
     }
 
     @Test
-    fun createSheetDraftPersistsInProcessScopedRouter() {
+    fun createSheetDraftIsScopedToOwnerHostAcrossHostSwitchAndPairing() {
+        val fpA = "2f4b 9d01 38ac 1232 931f"
+        val fpB = "91a4 7b0e 44cd 8821 0f3a"
+        val uriB = "runner://pair?v=1&fp=91a47b0e44cd88210f3a&k=$validSecret&n=Host+B&lan=192.168.1.99"
         val router = AppRouter(hasPairedComputers = true, hasSkippedOnboarding = false)
-        router.openCreateSheet(CreateSheetDraft.NewMission(crewId = "c1"))
+
+        // Open A's New Mission draft with folder picker active.
+        router.openCreateSheet(CreateSheetDraft.NewMission(hostFingerprint = fpA, crewId = "c1"))
         router.updateCreateSheet { draft ->
             val m = draft as CreateSheetDraft.NewMission
-            m.copy(title = "Fix API 37 LAN", goal = "Request runtime grant", folder = "/repos/runner")
+            m.copy(
+                title = "Fix API 37 LAN",
+                goal = "Request runtime grant",
+                folder = "/repos/runner",
+                browsingFolders = true,
+            )
         }
-        val saved = router.state.value.activeCreateSheet as CreateSheetDraft.NewMission
-        assertEquals("c1", saved.crewId)
-        assertEquals("Fix API 37 LAN", saved.title)
-        assertEquals("Request runtime grant", saved.goal)
-        assertEquals("/repos/runner", saved.folder)
 
-        router.closeCreateSheet()
+        // SingleTop deep link for B arrives, user backs out (cancels B) -> A's draft is preserved.
+        assertTrue(router.handlePairingDeepLink(uriB, intentKey = "deep-b-1").isSuccess)
+        assertTrue(router.current is Destination.ConfirmPairingLink)
+        assertTrue(router.popBack())
+        assertEquals(Destination.Sessions, router.current)
+        val preserved = router.state.value.activeCreateSheet as CreateSheetDraft.NewMission
+        assertEquals(fpA, preserved.hostFingerprint)
+        assertEquals("/repos/runner", preserved.folder)
+        assertTrue(preserved.browsingFolders)
+
+        // Deep link for B arrives and pairing SUCCEEDS -> A's draft is cleared (never leaks onto B).
+        assertTrue(router.handlePairingDeepLink(uriB, intentKey = "deep-b-2").isSuccess)
+        val confirmB = router.current as Destination.ConfirmPairingLink
+        router.onPairingCompleted(fpB, returnToComputerDetail = false, expectedRequestId = confirmB.requestId)
+        assertEquals(Destination.Sessions, router.current)
         assertNull(router.state.value.activeCreateSheet)
+
+        // Switching hosts clears draft for different owner while keeping same owner.
+        router.openCreateSheet(CreateSheetDraft.NewProject(hostFingerprint = fpB, name = "docs"))
+        router.clearCreateSheetIfNotOwnedBy(fpB)
+        assertNotNull(router.state.value.activeCreateSheet)
+        router.clearCreateSheetIfNotOwnedBy(fpA)
+        assertNull(router.state.value.activeCreateSheet)
+    }
+
+    @Test
+    fun replacingConfirmLinkWithNewLinkInvalidatesStaleCompletionCallback() {
+        val fpA = "2f4b 9d01 38ac 1232 931f"
+        val fpB = "91a4 7b0e 44cd 8821 0f3a"
+        val uriB = "runner://pair?v=1&fp=91a47b0e44cd88210f3a&k=$validSecret&n=Host+B&lan=192.168.1.99"
+        val router = AppRouter(hasPairedComputers = false, hasSkippedOnboarding = false)
+
+        assertTrue(router.handlePairingDeepLink(validUri, intentKey = "link-a").isSuccess)
+        val confirmA = router.current as Destination.ConfirmPairingLink
+        assertEquals(fpA, confirmA.link.fingerprint)
+
+        // Link B replaces pending Link A in place with a distinct requestId.
+        assertTrue(router.handlePairingDeepLink(uriB, intentKey = "link-b").isSuccess)
+        val confirmB = router.current as Destination.ConfirmPairingLink
+        assertEquals(fpB, confirmB.link.fingerprint)
+        assertTrue(confirmB.requestId != confirmA.requestId)
+
+        // Stale completion callback from A must NOT dismiss B's confirmation screen.
+        router.onPairingCompleted(fpA, returnToComputerDetail = false, expectedRequestId = confirmA.requestId)
+        assertEquals(confirmB, router.current)
+
+        // Fresh confirmation for B completes normally.
+        router.onPairingCompleted(fpB, returnToComputerDetail = false, expectedRequestId = confirmB.requestId)
+        assertEquals(Destination.Sessions, router.current)
     }
 }

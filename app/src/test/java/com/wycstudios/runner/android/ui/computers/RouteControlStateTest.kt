@@ -633,4 +633,218 @@ class RouteControlStateTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun delayedOpenPlusReorderAndRapidSwitchesSerializeWithoutCancellingOrDroppingWrites(): Unit = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val host = FakeRunnerHost(welcome = Welcome(1, "Studio", "0.22.0", "macos"))
+            val secrets = InMemorySecretStore()
+            secrets.putHostKeys(pairKeysFor(host))
+            val dataDir = tempFolder.newFolder("serial-intents")
+            val localStore = LocalComputerStore(dataDir)
+            localStore.upsertPaired(
+                fingerprint = host.fingerprint,
+                name = "Studio",
+                pairedAt = "2026-12-20T00:00:00Z",
+                lan = DirectEndpoint("192.168.1.42", 41920),
+                tailscale = DirectEndpoint("studio.tail.ts.net", 41920),
+            )
+            val prefs = PreferencesStore(dataDir)
+            val accountStore = AccountStore(secrets, AccountService(unusedHttp))
+
+            val lanDialStarted = CompletableDeferred<Unit>()
+            val allowLanFinish = CompletableDeferred<Unit>()
+            val dialer = object : WebSocketDialer {
+                override suspend fun connect(request: WebSocketDialRequest): WebSocketDialResult {
+                    if (request.url.contains("192.168.1.42") && !allowLanFinish.isCompleted) {
+                        lanDialStarted.complete(Unit)
+                        allowLanFinish.await()
+                    }
+                    return WebSocketDialResult.Connected(host.acceptConnection(scope))
+                }
+            }
+            val hosts = Hosts(secrets, localStore, accountStore, prefs, dialer, scope)
+
+            // 1. Start delayed open (LAN is priority 1) and reorder to Tailscale-first WHILE dial is pending.
+            val openJob = hosts.requestOpenHost(host.fingerprint)
+            withTimeout(3_000L) { lanDialStarted.await() }
+            val reorderJob = hosts.requestReorderRoutes(
+                host.fingerprint,
+                listOf(RouteKind.Tailscale, RouteKind.Lan, RouteKind.Relay),
+            )
+            // Reorder persisted immediately without cancelling the pending dial.
+            assertEquals(
+                listOf(RouteKind.Tailscale, RouteKind.Lan, RouteKind.Relay),
+                localStore.get(host.fingerprint)?.routeOverride?.order,
+            )
+            assertTrue(openJob.isActive)
+
+            allowLanFinish.complete(Unit)
+            withTimeout(5_000L) {
+                openJob.join()
+                reorderJob.join()
+            }
+            val upgraded = withTimeout(5_000L) {
+                hosts.activeConnectionState.first {
+                    val conn = it.second as? HostConnectionState.Connected
+                    it.first == host.fingerprint && conn != null && conn.route == RouteKind.Tailscale
+                }
+            }
+            assertEquals(RouteKind.Tailscale, (upgraded.second as HostConnectionState.Connected).route)
+
+            // 2. Rapid successive independent switches never lose the first write.
+            val j1 = hosts.requestSetRouteEnabled(host.fingerprint, RouteKind.Tailscale, enabled = false)
+            val j2 = hosts.requestSetRouteEnabled(host.fingerprint, RouteKind.Lan, enabled = true)
+            withTimeout(5_000L) {
+                j1.join()
+                j2.join()
+            }
+            val disabled = localStore.get(host.fingerprint)?.routeOverride?.disabled.orEmpty()
+            assertTrue(RouteKind.Tailscale in disabled)
+            assertFalse(RouteKind.Lan in disabled)
+            val settledLan = withTimeout(5_000L) {
+                hosts.activeConnectionState.first {
+                    val conn = it.second as? HostConnectionState.Connected
+                    it.first == host.fingerprint && conn != null && conn.route == RouteKind.Lan
+                }
+            }
+            assertEquals(RouteKind.Lan, (settledLan.second as HostConnectionState.Connected).route)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun staleStandbyProbesAreFilteredOnDisableSweepAndFailedOpenWhilePreservingRelay(): Unit = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val lanOnlyHost = FakeRunnerHost(welcome = Welcome(1, "LAN Only", "0.22.0", "macos"))
+            val lanRelayHost = FakeRunnerHost(welcome = Welcome(1, "LAN + Relay", "0.22.0", "linux"))
+            val secrets = InMemorySecretStore()
+            secrets.putHostKeys(pairKeysFor(lanOnlyHost))
+            secrets.putHostKeys(pairKeysFor(lanRelayHost))
+            secrets.putAccountCredential(
+                AccountCredential(
+                    origin = "https://runner.example",
+                    clientId = "client-1",
+                    credential = Secret("rhc_" + "b".repeat(43)),
+                    account = Account("dev", "Dev"),
+                ),
+            )
+
+            val hubHttp = object : JsonHttpClient {
+                override suspend fun postJson(url: String, bodyJson: String, bearerToken: Secret?): Result<HttpJsonResponse> {
+                    val body = """
+                        {
+                          "hosts": [
+                            {
+                              "id": "55",
+                              "name": "LAN + Relay",
+                              "fingerprint": "${lanRelayHost.fingerprint}",
+                              "online": true
+                            }
+                          ]
+                        }
+                    """.trimIndent()
+                    return Result.success(HttpJsonResponse(200, body))
+                }
+            }
+
+            val dataDir = tempFolder.newFolder("stale-standby")
+            val localStore = LocalComputerStore(dataDir)
+            localStore.upsertPaired(
+                fingerprint = lanOnlyHost.fingerprint,
+                name = "LAN Only",
+                pairedAt = "2026-12-20T00:00:00Z",
+                lan = DirectEndpoint("192.168.1.71", 41920),
+            )
+            localStore.upsertPaired(
+                fingerprint = lanRelayHost.fingerprint,
+                name = "LAN + Relay",
+                pairedAt = "2026-12-20T00:00:00Z",
+                lan = DirectEndpoint("192.168.1.72", 41920),
+            )
+            val prefs = PreferencesStore(dataDir)
+            val accountStore = AccountStore(secrets, AccountService(hubHttp))
+
+            val failLanOnlyDials = AtomicBoolean(false)
+            val dialer = object : WebSocketDialer {
+                override suspend fun connect(request: WebSocketDialRequest): WebSocketDialResult = when {
+                    request.url.contains("192.168.1.71") ->
+                        if (failLanOnlyDials.get()) WebSocketDialResult.Failed(ConnectException("Down"), DirectProbeFailureKind.ConnectionRefused)
+                        else WebSocketDialResult.Connected(lanOnlyHost.acceptConnection(scope))
+                    request.url.contains("192.168.1.72") ->
+                        WebSocketDialResult.Connected(lanRelayHost.acceptConnection(scope))
+                    else -> WebSocketDialResult.Failed(ConnectException("Refused"), DirectProbeFailureKind.ConnectionRefused)
+                }
+            }
+            val hosts = Hosts(secrets, localStore, accountStore, prefs, dialer, scope)
+            assertTrue(hosts.syncAccountHosts().isSuccess)
+
+            // 1. Standby probe succeeds on LAN for both hosts.
+            hosts.probeStandbyHosts()
+            val afterProbe = withTimeout(5_000L) {
+                hosts.computers.first { list ->
+                    val a = list.firstOrNull { it.fingerprint == lanOnlyHost.fingerprint }
+                    val b = list.firstOrNull { it.fingerprint == lanRelayHost.fingerprint }
+                    a?.activeRoute == RouteKind.Lan && b?.activeRoute == RouteKind.Lan
+                }
+            }
+            assertTrue(afterProbe.first { it.fingerprint == lanOnlyHost.fingerprint }.online)
+            assertTrue(afterProbe.first { it.fingerprint == lanRelayHost.fingerprint }.online)
+
+            // 2. Disable LAN on both, then run another standby sweep (which omits both LAN-disabled hosts).
+            hosts.setRouteEnabled(lanOnlyHost.fingerprint, RouteKind.Lan, enabled = false)
+            hosts.setRouteEnabled(lanRelayHost.fingerprint, RouteKind.Lan, enabled = false)
+            hosts.probeStandbyHosts()
+
+            val afterDisable = withTimeout(5_000L) {
+                hosts.computers.first { list ->
+                    val a = list.firstOrNull { it.fingerprint == lanOnlyHost.fingerprint }
+                    val b = list.firstOrNull { it.fingerprint == lanRelayHost.fingerprint }
+                    a != null && !a.online && a.activeRoute == null && b != null && b.activeRoute == null
+                }
+            }
+            val aAfter = afterDisable.first { it.fingerprint == lanOnlyHost.fingerprint }
+            val bAfter = afterDisable.first { it.fingerprint == lanRelayHost.fingerprint }
+            // LAN-only host is offline with no stale route/RTT.
+            assertFalse(aAfter.online)
+            assertNull(aAfter.activeRoute)
+            assertNull(aAfter.activeRttMs)
+            // LAN+Relay host stays online via Relay without claiming stale LAN!
+            assertTrue(bAfter.online)
+            assertNull(bAfter.activeRoute)
+            assertNull(bAfter.activeRttMs)
+
+            val mapAfterDisable = ComputersMapProjector.project(afterDisable, openHostFingerprint = null, activeConnection = null)
+            assertEquals(listOf("LAN Only"), mapAfterDisable.offlineComputers.map { it.name })
+            val relayStandbyNode = mapAfterDisable.reachableNodes.first { it.computer.fingerprint == lanRelayHost.fingerprint }
+            assertEquals(MapNodeRole.Standby, relayStandbyNode.role)
+            assertEquals(RouteKind.Relay, relayStandbyNode.route)
+
+            // 3. Re-enable LAN on LAN-only host, probe successfully, then select it when real dial fails -> no stale standby reuse.
+            hosts.setRouteEnabled(lanOnlyHost.fingerprint, RouteKind.Lan, enabled = true)
+            hosts.probeStandbyHosts()
+            withTimeout(5_000L) {
+                hosts.computers.first { list ->
+                    list.firstOrNull { it.fingerprint == lanOnlyHost.fingerprint }?.activeRoute == RouteKind.Lan
+                }
+            }
+            failLanOnlyDials.set(true)
+            assertTrue(hosts.openHost(lanOnlyHost.fingerprint).isFailure)
+            val afterFailedOpen = withTimeout(5_000L) {
+                hosts.computers.first { list ->
+                    val a = list.firstOrNull { it.fingerprint == lanOnlyHost.fingerprint }
+                    a != null && !a.online && a.activeRoute == null
+                }
+            }
+            val failedHost = afterFailedOpen.first { it.fingerprint == lanOnlyHost.fingerprint }
+            assertFalse(failedHost.online)
+            assertNull(failedHost.activeRoute)
+            assertNull(failedHost.activeRttMs)
+        } finally {
+            scope.cancel()
+        }
+    }
 }

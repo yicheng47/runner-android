@@ -27,11 +27,13 @@ import com.wycstudios.runner.android.services.keystore.RelayRef
 import com.wycstudios.runner.android.services.keystore.SecretStore
 import com.wycstudios.runner.android.services.keystore.SecretStoreException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -94,8 +96,25 @@ class Hosts(
     private val standbyProbeSemaphore = Semaphore(STANDBY_PROBE_CONCURRENCY)
     private val storesLock = Any()
     private val hostStores = LinkedHashMap<String, HostStore>()
-    private val transitionLock = Any()
-    private var activeTransitionJob: Job? = null
+
+    private sealed class HostIntent {
+        val done: CompletableDeferred<Unit> = CompletableDeferred()
+
+        data class OpenHost(val fingerprint: String?, val generation: Long) : HostIntent()
+        data class EnsureOpen(val generation: Long) : HostIntent()
+        data class ReconcileRouteChange(val fingerprint: String, val enabled: Boolean) : HostIntent()
+        data class ReconcileTurnedOff(val fingerprint: String, val turnedOff: Boolean) : HostIntent()
+        data class ReorderRoutes(val fingerprint: String) : HostIntent()
+        data class ResetPolicy(val fingerprint: String) : HostIntent()
+        data object OnLanPermissionGranted : HostIntent()
+    }
+
+    private val intentChannel = Channel<HostIntent>(capacity = Channel.UNLIMITED)
+    private val dialLock = Any()
+    private var inFlightDialJob: Job? = null
+    private var inFlightDialTarget: String? = null
+    private var latestOpenGeneration: Long = 0L
+    private var pendingEnsureOpenJob: Job? = null
 
     private val _openSessionsHost = MutableStateFlow<String?>(null)
     val openSessionsHost: StateFlow<String?> = _openSessionsHost.asStateFlow()
@@ -122,24 +141,36 @@ class Hosts(
                     reconcileActiveHost()
                 }
         }
+        scope.launch {
+            processIntentQueue()
+        }
     }
 
     val computers: StateFlow<List<Computer>> = combine(
         localStore.directory,
         accountStore.state,
         preferencesStore.preferences,
-        _activeConnection,
-        _standbyProbes,
-    ) { localDir, accountState, _, activeConn, standbyMap ->
-        buildComputerProjection(localDir.computers, accountState, activeConn, standbyMap)
+        _openSessionsHost,
+        combine(_activeConnection, _standbyProbes) { a, b -> a to b },
+    ) { localDir, accountState, prefs, openFp, (activeConn, standbyMap) ->
+        buildComputerProjection(
+            localMap = localDir.computers,
+            accountState = accountState,
+            globalDefaultPriority = prefs.defaultRoutePriority,
+            openHostFp = openFp,
+            activeConnection = activeConn,
+            standbyMap = standbyMap,
+        )
     }.stateIn(
         scope = scope,
         started = SharingStarted.Eagerly,
         initialValue = buildComputerProjection(
-            localStore.current.computers,
-            accountStore.state.value,
-            _activeConnection.value,
-            _standbyProbes.value,
+            localMap = localStore.current.computers,
+            accountState = accountStore.state.value,
+            globalDefaultPriority = preferencesStore.current.defaultRoutePriority,
+            openHostFp = _openSessionsHost.value,
+            activeConnection = _activeConnection.value,
+            standbyMap = _standbyProbes.value,
         ),
     )
 
@@ -159,57 +190,60 @@ class Hosts(
     }
 
     /**
-     * Application-scoped host transition entry points so UI navigation or Activity recreation
-     * never cancels an in-flight dial or route reconnect.
+     * Application-scoped serialized host transition and route-edit entry points.
+     * Local route writes persist synchronously before queueing network reconciliation so rapid
+     * edits never drop writes and route reorders never cancel an in-flight dial.
      */
-    fun requestOpenHost(fingerprint: String?): Job = launchHostTransition {
-        openHost(fingerprint)
-    }
-
-    fun requestEnsureOpenHost(): Job = synchronized(transitionLock) {
-        val current = activeTransitionJob
-        if (_openSessionsHost.value != null) {
-            return@synchronized current ?: scope.launch { }
-        }
-        if (current != null && current.isActive) {
-            return@synchronized current
-        }
-        scope.launch {
-            if (_openSessionsHost.value != null) return@launch
-            val paired = localStore.current.computers
-            if (paired.isEmpty()) return@launch
-            val candidate = paired.entries.firstOrNull { !it.value.isTurnedOff }?.key
-                ?: paired.keys.first()
-            openHost(candidate)
-        }.also { activeTransitionJob = it }
-    }
-
-    fun requestSetRouteEnabled(fingerprint: String, route: RouteKind, enabled: Boolean): Job =
-        launchHostTransition { setRouteEnabled(fingerprint, route, enabled) }
-
-    fun requestSetTurnedOff(fingerprint: String, turnedOff: Boolean): Job =
-        launchHostTransition { setTurnedOff(fingerprint, turnedOff) }
-
-    fun requestReorderRoutes(fingerprint: String, order: List<RouteKind>): Job =
-        launchHostTransition { reorderRoutes(fingerprint, order) }
-
-    fun requestResetRoutePolicy(fingerprint: String): Job =
-        launchHostTransition { resetRoutePolicy(fingerprint) }
-
-    fun requestOnLocalNetworkPermissionGranted(): Job = launchHostTransition {
-        val fp = _openSessionsHost.value
-        if (fp != null) {
-            val local = localStore.get(fp)
-            if (local != null && !local.isTurnedOff) {
-                if (activeClient == null || activeClient?.state?.value !is HostConnectionState.Connected) {
-                    openHost(fp)
-                } else {
-                    probeHigherRouteForActiveHost()
-                }
+    fun requestOpenHost(fingerprint: String?): Job {
+        val gen = synchronized(dialLock) {
+            if (inFlightDialTarget != fingerprint) {
+                inFlightDialJob?.cancel()
             }
+            ++latestOpenGeneration
         }
-        probeStandbyHosts()
+        return enqueueIntent(HostIntent.OpenHost(fingerprint, gen))
     }
+
+    fun requestEnsureOpenHost(): Job = synchronized(dialLock) {
+        val existing = pendingEnsureOpenJob
+        if (existing != null && existing.isActive) {
+            return@synchronized existing
+        }
+        if (_openSessionsHost.value != null) {
+            return@synchronized inFlightDialJob ?: CompletableDeferred(Unit)
+        }
+        enqueueIntent(HostIntent.EnsureOpen(latestOpenGeneration)).also { pendingEnsureOpenJob = it }
+    }
+
+    fun requestSetRouteEnabled(fingerprint: String, route: RouteKind, enabled: Boolean): Job {
+        localStore.setRouteEnabled(fingerprint, route, enabled)
+        if (!enabled) {
+            pruneStandbyProbeForDisabledRoute(fingerprint, route)
+        }
+        return enqueueIntent(HostIntent.ReconcileRouteChange(fingerprint, enabled))
+    }
+
+    fun requestSetTurnedOff(fingerprint: String, turnedOff: Boolean): Job {
+        localStore.setTurnedOff(fingerprint, turnedOff)
+        if (turnedOff) {
+            _standbyProbes.update { it - fingerprint }
+            cancelInFlightDial(onlyIfTarget = fingerprint)
+        }
+        return enqueueIntent(HostIntent.ReconcileTurnedOff(fingerprint, turnedOff))
+    }
+
+    fun requestReorderRoutes(fingerprint: String, order: List<RouteKind>): Job {
+        localStore.setRouteOrder(fingerprint, order)
+        return enqueueIntent(HostIntent.ReorderRoutes(fingerprint))
+    }
+
+    fun requestResetRoutePolicy(fingerprint: String): Job {
+        localStore.setRoutePolicy(fingerprint, null)
+        return enqueueIntent(HostIntent.ResetPolicy(fingerprint))
+    }
+
+    fun requestOnLocalNetworkPermissionGranted(): Job =
+        enqueueIntent(HostIntent.OnLanPermissionGranted)
 
     fun requestProbeStandbyHosts(): Job = scope.launch {
         probeStandbyHosts()
@@ -219,15 +253,117 @@ class Hosts(
         syncAccountHosts()
     }
 
-    private fun launchHostTransition(block: suspend () -> Unit): Job = synchronized(transitionLock) {
-        activeTransitionJob?.cancel()
-        scope.launch { block() }.also { activeTransitionJob = it }
+    private fun enqueueIntent(intent: HostIntent): Job {
+        intentChannel.trySend(intent)
+        return intent.done
     }
 
-    private fun cancelPendingTransition() {
-        synchronized(transitionLock) {
-            activeTransitionJob?.cancel()
-            activeTransitionJob = null
+    private fun cancelInFlightDial(onlyIfTarget: String? = null) {
+        synchronized(dialLock) {
+            if (onlyIfTarget == null) {
+                latestOpenGeneration++
+                inFlightDialJob?.cancel()
+            } else if (inFlightDialTarget == onlyIfTarget) {
+                inFlightDialJob?.cancel()
+            }
+        }
+    }
+
+    private suspend fun runTrackableDial(targetFp: String?, block: suspend () -> Unit) {
+        val job = scope.launch { block() }
+        synchronized(dialLock) {
+            inFlightDialTarget = targetFp
+            inFlightDialJob = job
+        }
+        try {
+            job.join()
+        } finally {
+            synchronized(dialLock) {
+                if (inFlightDialJob === job) {
+                    inFlightDialJob = null
+                    inFlightDialTarget = null
+                }
+            }
+        }
+    }
+
+    private suspend fun processIntentQueue() {
+        for (intent in intentChannel) {
+            try {
+                when (intent) {
+                    is HostIntent.OpenHost -> {
+                        val isLatest = synchronized(dialLock) { intent.generation == latestOpenGeneration }
+                        if (isLatest) {
+                            runTrackableDial(intent.fingerprint) {
+                                openHost(intent.fingerprint)
+                            }
+                        }
+                    }
+                    is HostIntent.EnsureOpen -> {
+                        val isLatest = synchronized(dialLock) { intent.generation == latestOpenGeneration }
+                        if (isLatest && _openSessionsHost.value == null) {
+                            val paired = localStore.current.computers
+                            if (paired.isNotEmpty()) {
+                                val candidate = paired.entries.firstOrNull { !it.value.isTurnedOff }?.key
+                                    ?: paired.keys.first()
+                                runTrackableDial(candidate) { openHost(candidate) }
+                            }
+                        }
+                    }
+                    is HostIntent.ReconcileRouteChange -> {
+                        if (_openSessionsHost.value == intent.fingerprint) {
+                            reconcileActiveHost()
+                            if (intent.enabled) {
+                                if (activeClient == null) {
+                                    runTrackableDial(intent.fingerprint) { openHost(intent.fingerprint) }
+                                } else {
+                                    probeHigherRouteForActiveHost()
+                                }
+                            }
+                        }
+                    }
+                    is HostIntent.ReconcileTurnedOff -> {
+                        if (_openSessionsHost.value == intent.fingerprint) {
+                            if (intent.turnedOff) {
+                                reconcileActiveHost()
+                            } else if (activeClient == null) {
+                                runTrackableDial(intent.fingerprint) { openHost(intent.fingerprint) }
+                            }
+                        }
+                    }
+                    is HostIntent.ReorderRoutes -> {
+                        if (_openSessionsHost.value == intent.fingerprint && activeClient != null) {
+                            probeHigherRouteForActiveHost()
+                        }
+                    }
+                    is HostIntent.ResetPolicy -> {
+                        if (_openSessionsHost.value == intent.fingerprint) {
+                            reconcileActiveHost()
+                            if (activeClient == null) {
+                                runTrackableDial(intent.fingerprint) { openHost(intent.fingerprint) }
+                            } else {
+                                probeHigherRouteForActiveHost()
+                            }
+                        }
+                    }
+                    is HostIntent.OnLanPermissionGranted -> {
+                        val fp = _openSessionsHost.value
+                        if (fp != null) {
+                            val local = localStore.get(fp)
+                            if (local != null && !local.isTurnedOff) {
+                                if (activeClient == null || activeClient?.state?.value !is HostConnectionState.Connected) {
+                                    runTrackableDial(fp) { openHost(fp) }
+                                } else {
+                                    probeHigherRouteForActiveHost()
+                                }
+                            }
+                        }
+                        probeStandbyHosts()
+                    }
+                }
+            } finally {
+                intent.done.complete(Unit)
+            }
         }
     }
 
@@ -272,6 +408,7 @@ class Hosts(
         }
         val local = localStore.get(fingerprint)
             ?: return Result.failure(IllegalStateException("Computer is not paired."))
+        _standbyProbes.update { it - fingerprint }
         if (local.isTurnedOff) {
             closeActiveClientLocked()
             _openSessionsHost.value = fingerprint
@@ -307,6 +444,7 @@ class Hosts(
         }
         closeActiveClientLocked()
         _openSessionsHost.value = fingerprint
+        _standbyProbes.update { it - fingerprint }
         return connectNewClientLocked(fingerprint, targets, keys)
     }
 
@@ -352,7 +490,7 @@ class Hosts(
      * saved route/turned-off policies after re-pairing.
      */
     suspend fun pairWithLink(link: PairingLink): Result<Computer> {
-        cancelPendingTransition()
+        cancelInFlightDial()
         return reconcileMutex.withLock {
             val previousOpenFp = _openSessionsHost.value
             val previousWasConnected = activeClient?.fingerprint == previousOpenFp &&
@@ -458,7 +596,7 @@ class Hosts(
         origin: String? = null,
         displayName: String? = null,
     ): Result<Computer> {
-        cancelPendingTransition()
+        cancelInFlightDial()
         return reconcileMutex.withLock {
             val previousOpenFp = _openSessionsHost.value
             val previousWasConnected = activeClient?.fingerprint == previousOpenFp &&
@@ -702,7 +840,8 @@ class Hosts(
             }
         }.awaitAll().toMap()
 
-        _standbyProbes.update { current -> current + results }
+        val eligibleFps = candidates.mapTo(HashSet()) { it.first }
+        _standbyProbes.update { current -> current.filterKeys { it in eligibleFps } + results }
         results
     }
 
@@ -782,6 +921,9 @@ class Hosts(
 
     suspend fun setRouteEnabled(fingerprint: String, route: RouteKind, enabled: Boolean) {
         localStore.setRouteEnabled(fingerprint, route, enabled)
+        if (!enabled) {
+            pruneStandbyProbeForDisabledRoute(fingerprint, route)
+        }
         if (_openSessionsHost.value == fingerprint) {
             reconcileActiveHost()
             if (enabled) {
@@ -796,12 +938,30 @@ class Hosts(
 
     suspend fun setTurnedOff(fingerprint: String, turnedOff: Boolean) {
         localStore.setTurnedOff(fingerprint, turnedOff)
+        if (turnedOff) {
+            _standbyProbes.update { it - fingerprint }
+        }
         if (_openSessionsHost.value == fingerprint) {
             if (turnedOff) {
                 reconcileActiveHost()
             } else if (activeClient == null) {
                 openHost(fingerprint)
             }
+        }
+    }
+
+    private fun pruneStandbyProbeForDisabledRoute(fingerprint: String, route: RouteKind) {
+        _standbyProbes.update { current ->
+            val prev = current[fingerprint] ?: return@update current
+            val clearedReachable = if (prev.reachableRoute == route) null else prev.reachableRoute
+            val clearedRtt = if (prev.reachableRoute == route) null else prev.rttMs
+            val next = prev.copy(
+                reachableRoute = clearedReachable,
+                rttMs = clearedRtt,
+                lanDiagnostic = if (route == RouteKind.Lan) null else prev.lanDiagnostic,
+                tailscaleDiagnostic = if (route == RouteKind.Tailscale) null else prev.tailscaleDiagnostic,
+            )
+            current + (fingerprint to next)
         }
     }
 
@@ -858,9 +1018,7 @@ class Hosts(
      * local entry intact so the user can retry without Hub sync recreating a half-deleted entry.
      */
     suspend fun forgetComputer(fingerprint: String): Result<Unit> {
-        if (_openSessionsHost.value == fingerprint) {
-            cancelPendingTransition()
-        }
+        cancelInFlightDial(onlyIfTarget = fingerprint)
         return reconcileMutex.withLock {
             if (_openSessionsHost.value == fingerprint) {
                 closeActiveClientLocked()
@@ -929,15 +1087,20 @@ class Hosts(
 
     private suspend fun closeActiveClientLocked() {
         val existing = activeClient ?: return
-        activeClient = null
-        activeStateJob?.cancel()
-        activeStateJob = null
-        existing.disconnect()
-        existing.close()
-        synchronized(storesLock) {
-            hostStores[existing.fingerprint]?.unbindClient(preserveState = true)
+        withContext(NonCancellable) {
+            activeClient = null
+            activeStateJob?.cancel()
+            activeStateJob = null
+            try {
+                existing.disconnect()
+            } finally {
+                existing.close()
+                synchronized(storesLock) {
+                    hostStores[existing.fingerprint]?.unbindClient(preserveState = true)
+                }
+                _activeConnection.value = null to HostConnectionState.Disconnected
+            }
         }
-        _activeConnection.value = null to HostConnectionState.Disconnected
     }
 
     private fun buildOrderedTargets(fingerprint: String, local: LocalComputer): List<RouteTarget> {
@@ -1022,6 +1185,8 @@ class Hosts(
     private fun buildComputerProjection(
         localMap: Map<String, LocalComputer>,
         accountState: AccountState,
+        globalDefaultPriority: List<RouteKind>,
+        openHostFp: String?,
         activeConnection: Pair<String?, HostConnectionState>,
         standbyMap: Map<String, StandbyProbeSnapshot>,
     ): List<Computer> {
@@ -1030,22 +1195,38 @@ class Hosts(
         val relayByFp = relayHosts.associateBy { it.fingerprint }
         val result = ArrayList<Computer>(localMap.size + relayHosts.size)
         val seen = HashSet<String>()
+        val lanAllowed = canUseLan()
 
         for ((fp, local) in localMap) {
             seen.add(fp)
             val relayHost = relayByFp[fp]
-            val isActive = activeConnection.first == fp
-            val connState = if (isActive) activeConnection.second else null
+            val isSelectedOpen = openHostFp == fp
+            val isActiveConn = activeConnection.first == fp
+            val connState = if (isActiveConn) activeConnection.second else null
             val connected = connState as? HostConnectionState.Connected
-            val standby = standbyMap[fp]
+            val standby = if (!isSelectedOpen && !local.isTurnedOff) standbyMap[fp] else null
+            val allowedDirectRoutes = if (local.isTurnedOff) {
+                emptySet()
+            } else {
+                local.effectiveRoutes(
+                    globalPriority = globalDefaultPriority,
+                    signedIn = false,
+                ).filter { it != RouteKind.Relay && (it != RouteKind.Lan || lanAllowed) }.toSet()
+            }
+            val validStandbyRoute = standby?.reachableRoute?.takeIf { it in allowedDirectRoutes }
+            val validStandbyRtt = if (validStandbyRoute != null) standby.rttMs else null
+
             val matchingLocalRelayId = local.relay
                 ?.takeIf { signedIn == null || it.origin == signedIn.origin }
                 ?.hostId
             val relayId = relayHost?.relayHostId ?: matchingLocalRelayId
+            val relayDisabled = RouteKind.Relay in local.routeOverride?.disabled.orEmpty()
+            val relayOnline = !local.isTurnedOff && !relayDisabled && signedIn != null && relayId != null && relayHost?.online == true
+
             val online = when {
                 connected != null -> true
-                !local.isTurnedOff && standby?.reachableRoute != null -> true
-                !local.isTurnedOff && relayHost?.online == true -> true
+                validStandbyRoute != null -> true
+                relayOnline -> true
                 else -> false
             }
             result.add(
@@ -1067,14 +1248,14 @@ class Hosts(
                         relayHostIdOverride = relayId,
                         accountOrigin = signedIn?.origin,
                     ),
-                    activeRoute = connected?.route ?: standby?.reachableRoute,
-                    activeRttMs = connected?.rttMs ?: standby?.rttMs,
+                    activeRoute = connected?.route ?: validStandbyRoute,
+                    activeRttMs = if (connected != null) connected.rttMs else validStandbyRtt,
                     lanEndpoint = local.lan?.endpoint,
                     tailscaleEndpoint = local.tailscale?.endpoint,
                     lanAutoLearned = local.lan?.autoLearned,
                     tailscaleAutoLearned = local.tailscale?.autoLearned,
-                    lanDiagnostic = standby?.lanDiagnostic,
-                    tailscaleDiagnostic = standby?.tailscaleDiagnostic,
+                    lanDiagnostic = standby?.lanDiagnostic?.takeIf { RouteKind.Lan in allowedDirectRoutes },
+                    tailscaleDiagnostic = standby?.tailscaleDiagnostic?.takeIf { RouteKind.Tailscale in allowedDirectRoutes },
                     routePinned = local.routeOverride != null && !local.routeOverride.useDefault,
                     routeOverride = local.routeOverride,
                 ),

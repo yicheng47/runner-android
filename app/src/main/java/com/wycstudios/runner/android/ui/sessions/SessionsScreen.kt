@@ -150,6 +150,15 @@ fun SessionsScreen(
         teamFilterFocused = false
     }
 
+    LaunchedEffect(activeComputer?.fingerprint) {
+        val fp = activeComputer?.fingerprint
+        if (fp == null) {
+            router.closeCreateSheet()
+        } else {
+            router.clearCreateSheetIfNotOwnedBy(fp)
+        }
+    }
+
     // Application-scoped opener: never cancelled when openHostFp updates mid-dial.
     val hasPaired = pairedComputers.isNotEmpty()
     val needsInitialOpen = hasPaired && openHostFp == null
@@ -213,19 +222,27 @@ fun SessionsScreen(
                     hostConnected = connectionState is HostConnectionState.Connected,
                     onNewChat = {
                         newMenuOpen = false
-                        router.openCreateSheet(CreateSheetDraft.NewChat())
+                        activeComputer?.fingerprint?.let { fp ->
+                            router.openCreateSheet(CreateSheetDraft.NewChat(hostFingerprint = fp))
+                        }
                     },
                     onNewMission = {
                         newMenuOpen = false
-                        router.openCreateSheet(CreateSheetDraft.NewMission())
+                        activeComputer?.fingerprint?.let { fp ->
+                            router.openCreateSheet(CreateSheetDraft.NewMission(hostFingerprint = fp))
+                        }
                     },
                     onNewTerminal = {
                         newMenuOpen = false
-                        router.openCreateSheet(CreateSheetDraft.NewTerminal())
+                        activeComputer?.fingerprint?.let { fp ->
+                            router.openCreateSheet(CreateSheetDraft.NewTerminal(hostFingerprint = fp))
+                        }
                     },
                     onNewProject = {
                         newMenuOpen = false
-                        router.openCreateSheet(CreateSheetDraft.NewProject())
+                        activeComputer?.fingerprint?.let { fp ->
+                            router.openCreateSheet(CreateSheetDraft.NewProject(hostFingerprint = fp))
+                        }
                     },
                     onScanQr = {
                         newMenuOpen = false
@@ -439,7 +456,11 @@ fun SessionsScreen(
                                 if (proj.pinned.isEmpty() && proj.projects.isEmpty() && proj.recents.isEmpty()) {
                                     item(key = "empty_ov") {
                                         EmptyOverviewCard(
-                                            onNewChat = { router.openCreateSheet(CreateSheetDraft.NewChat()) },
+                                            onNewChat = {
+                                                activeComputer?.fingerprint?.let { fp ->
+                                                    router.openCreateSheet(CreateSheetDraft.NewChat(hostFingerprint = fp))
+                                                }
+                                            },
                                         )
                                     }
                                 }
@@ -562,7 +583,11 @@ fun SessionsScreen(
                                     CrewRow(
                                         crew = crew,
                                         onClick = {
-                                            router.openCreateSheet(CreateSheetDraft.NewMission(crewId = crew.id))
+                                            activeComputer?.fingerprint?.let { fp ->
+                                                router.openCreateSheet(
+                                                    CreateSheetDraft.NewMission(hostFingerprint = fp, crewId = crew.id),
+                                                )
+                                            }
                                         },
                                     )
                                 }
@@ -593,7 +618,11 @@ fun SessionsScreen(
                                     RoleRow(
                                         role = role,
                                         onClick = {
-                                            router.openCreateSheet(CreateSheetDraft.NewChat(roleId = role.id))
+                                            activeComputer?.fingerprint?.let { fp ->
+                                                router.openCreateSheet(
+                                                    CreateSheetDraft.NewChat(hostFingerprint = fp, roleId = role.id),
+                                                )
+                                            }
                                         },
                                     )
                                 }
@@ -633,6 +662,7 @@ fun SessionsScreen(
             onDismiss = { hostSwitcherOpen = false },
             onSelectComputer = { fp ->
                 hostSwitcherOpen = false
+                router.clearCreateSheetIfNotOwnedBy(fp)
                 hosts.requestOpenHost(fp)
             },
             onOpenRoutesAndPairing = {
@@ -647,11 +677,17 @@ fun SessionsScreen(
     }
 
     val activeDraft = navState.activeCreateSheet
-    if (activeDraft != null && activeStore != null && activeComputer != null) {
+    if (activeDraft != null &&
+        activeStore != null &&
+        activeComputer != null &&
+        activeDraft.hostFingerprint == activeComputer.fingerprint
+    ) {
+        val draftHostFp = activeDraft.hostFingerprint
+        val draftStore = hosts.hostStoreFor(draftHostFp)
         when (activeDraft) {
             is CreateSheetDraft.NewChat -> NewChatSheet(
                 hostName = activeComputer.name,
-                hostStore = activeStore,
+                hostStore = draftStore,
                 catalog = catalog,
                 overview = overview,
                 draft = activeDraft,
@@ -659,13 +695,13 @@ fun SessionsScreen(
                 onDismiss = { router.closeCreateSheet() },
                 onCreated = { sessionId ->
                     router.closeCreateSheet()
-                    scope.launch { activeStore.refreshOverview() }
-                    router.navigate(Destination.SessionStub(activeComputer.fingerprint, sessionId, null))
+                    scope.launch { draftStore.refreshOverview() }
+                    router.navigate(Destination.SessionStub(draftHostFp, sessionId, null))
                 },
             )
             is CreateSheetDraft.NewMission -> NewMissionSheet(
                 hostName = activeComputer.name,
-                hostStore = activeStore,
+                hostStore = draftStore,
                 catalog = catalog,
                 overview = overview,
                 draft = activeDraft,
@@ -673,13 +709,13 @@ fun SessionsScreen(
                 onDismiss = { router.closeCreateSheet() },
                 onCreated = { missionId ->
                     router.closeCreateSheet()
-                    scope.launch { activeStore.refreshOverview() }
-                    router.navigate(Destination.MissionStub(activeComputer.fingerprint, missionId))
+                    scope.launch { draftStore.refreshOverview() }
+                    router.navigate(Destination.MissionStub(draftHostFp, missionId))
                 },
             )
             is CreateSheetDraft.NewTerminal -> NewTerminalSheet(
                 hostName = activeComputer.name,
-                hostStore = activeStore,
+                hostStore = draftStore,
                 catalog = catalog,
                 overview = overview,
                 draft = activeDraft,
@@ -687,13 +723,13 @@ fun SessionsScreen(
                 onDismiss = { router.closeCreateSheet() },
                 onCreated = { sessionId ->
                     router.closeCreateSheet()
-                    scope.launch { activeStore.refreshOverview() }
-                    router.navigate(Destination.SessionStub(activeComputer.fingerprint, sessionId, null))
+                    scope.launch { draftStore.refreshOverview() }
+                    router.navigate(Destination.SessionStub(draftHostFp, sessionId, null))
                 },
             )
             is CreateSheetDraft.NewProject -> NewProjectSheet(
                 hostName = activeComputer.name,
-                hostStore = activeStore,
+                hostStore = draftStore,
                 catalog = catalog,
                 draft = activeDraft,
                 onUpdateDraft = { updated -> router.updateCreateSheet { updated } },
@@ -701,8 +737,8 @@ fun SessionsScreen(
                 onCreated = {
                     router.closeCreateSheet()
                     scope.launch {
-                        activeStore.refreshOverview()
-                        activeStore.refreshCatalog()
+                        draftStore.refreshOverview()
+                        draftStore.refreshCatalog()
                     }
                 },
             )

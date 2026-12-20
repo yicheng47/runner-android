@@ -6,6 +6,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import java.util.concurrent.atomic.AtomicLong
 
 enum class SessionsView(val label: String) {
     Projects("Projects"),
@@ -15,7 +16,10 @@ enum class SessionsView(val label: String) {
 }
 
 sealed interface CreateSheetDraft {
+    val hostFingerprint: String
+
     data class NewChat(
+        override val hostFingerprint: String,
         val runtime: String? = null,
         val roleId: String? = null,
         val model: String? = null,
@@ -27,6 +31,7 @@ sealed interface CreateSheetDraft {
     ) : CreateSheetDraft
 
     data class NewMission(
+        override val hostFingerprint: String,
         val crewId: String? = null,
         val title: String = "",
         val goal: String = "",
@@ -37,6 +42,7 @@ sealed interface CreateSheetDraft {
     ) : CreateSheetDraft
 
     data class NewTerminal(
+        override val hostFingerprint: String,
         val projectId: String? = null,
         val folder: String = "",
         val browsingFolders: Boolean = false,
@@ -44,6 +50,7 @@ sealed interface CreateSheetDraft {
     ) : CreateSheetDraft
 
     data class NewProject(
+        override val hostFingerprint: String,
         val name: String = "",
         val folder: String = "",
         val browsingFolders: Boolean = false,
@@ -57,6 +64,7 @@ sealed interface Destination {
     data class ConfirmPairingLink(
         val link: PairingLink,
         val expectedFingerprint: String? = null,
+        val requestId: Long = 0L,
     ) : Destination
 
     data class PairWithPin(
@@ -123,9 +131,15 @@ class AppRouter(
     val state: StateFlow<AppNavState> = _state.asStateFlow()
 
     private val consumedIntentKeys = LinkedHashSet<String>()
+    private val nextPairingRequestId = AtomicLong(1L)
 
     val current: Destination
         get() = _state.value.current
+
+    fun openConfirmPairingLink(link: PairingLink, expectedFingerprint: String? = null) {
+        val reqId = nextPairingRequestId.getAndIncrement()
+        navigate(Destination.ConfirmPairingLink(link = link, expectedFingerprint = expectedFingerprint, requestId = reqId))
+    }
 
     fun navigate(destination: Destination) {
         _state.update { cur ->
@@ -174,8 +188,19 @@ class AppRouter(
         }
     }
 
-    fun onPairingCompleted(fingerprint: String, returnToComputerDetail: Boolean = false) {
+    fun onPairingCompleted(
+        fingerprint: String,
+        returnToComputerDetail: Boolean = false,
+        expectedRequestId: Long? = null,
+    ) {
         _state.update { cur ->
+            if (expectedRequestId != null) {
+                val top = cur.backStack.lastOrNull() as? Destination.ConfirmPairingLink
+                if (top == null || top.requestId != expectedRequestId) {
+                    return@update cur
+                }
+            }
+            val retainedDraft = cur.activeCreateSheet?.takeIf { it.hostFingerprint == fingerprint }
             if (returnToComputerDetail) {
                 val base = cur.backStack.dropLastWhile {
                     it is Destination.ConfirmPairingLink ||
@@ -184,12 +209,13 @@ class AppRouter(
                 }
                 val hasDetail = base.lastOrNull() == Destination.ComputerDetail(fingerprint)
                 val targetStack = if (hasDetail) base else listOf(Destination.Sessions, Destination.SettingsIndex, Destination.Computers, Destination.ComputerDetail(fingerprint))
-                cur.copy(backStack = targetStack, deepLinkError = null)
+                cur.copy(backStack = targetStack, activeCreateSheet = retainedDraft, deepLinkError = null)
             } else {
                 cur.copy(
                     backStack = listOf(Destination.Sessions),
                     searchActive = false,
                     searchQuery = "",
+                    activeCreateSheet = retainedDraft,
                     deepLinkError = null,
                 )
             }
@@ -207,10 +233,11 @@ class AppRouter(
         val parsed = PairingLink.parse(rawUri)
         parsed.fold(
             onSuccess = { link ->
+                val reqId = nextPairingRequestId.getAndIncrement()
                 _state.update { cur ->
                     val nextStack = cur.backStack
                         .dropLastWhile { it is Destination.ConfirmPairingLink } +
-                        Destination.ConfirmPairingLink(link = link)
+                        Destination.ConfirmPairingLink(link = link, requestId = reqId)
                     cur.copy(backStack = nextStack, deepLinkError = null)
                 }
             },
@@ -317,6 +344,13 @@ class AppRouter(
 
     fun closeCreateSheet() {
         _state.update { it.copy(activeCreateSheet = null) }
+    }
+
+    fun clearCreateSheetIfNotOwnedBy(hostFingerprint: String?) {
+        _state.update { cur ->
+            val existing = cur.activeCreateSheet ?: return@update cur
+            if (existing.hostFingerprint == hostFingerprint) cur else cur.copy(activeCreateSheet = null)
+        }
     }
 
     fun toggleRollupExpanded(parentKey: String) {

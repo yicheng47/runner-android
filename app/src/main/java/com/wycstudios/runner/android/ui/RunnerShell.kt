@@ -8,6 +8,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.ui.Modifier
 import com.wycstudios.runner.android.RunnerContainer
 import com.wycstudios.runner.android.stores.AccountState
@@ -81,33 +82,35 @@ fun RunnerShell(container: RunnerContainer) {
                 is Destination.QrScanner -> QrScannerScreen(
                     onBack = { router.popBack() },
                     onLinkParsed = { link ->
-                        router.navigate(
-                            Destination.ConfirmPairingLink(
-                                link = link,
-                                expectedFingerprint = dest.expectedFingerprint,
-                            ),
+                        router.openConfirmPairingLink(
+                            link = link,
+                            expectedFingerprint = dest.expectedFingerprint,
                         )
                     },
                 )
 
-                is Destination.ConfirmPairingLink -> ConfirmPairingScreen(
-                    link = dest.link,
-                    expectedFingerprint = dest.expectedFingerprint,
-                    alreadyPaired = container.localComputerStore.get(dest.link.fingerprint) != null,
-                    isSignedIn = isSignedIn,
-                    onBack = { router.popBack() },
-                    onPasteDifferentLink = {
-                        router.replaceTop(Destination.QrScanner(expectedFingerprint = dest.expectedFingerprint))
-                    },
-                    onSignIn = { router.navigate(Destination.HubSignIn) },
-                    onPair = { link -> container.hosts.pairWithLink(link) },
-                    onPairedSuccess = { computer ->
-                        router.onPairingCompleted(
-                            fingerprint = computer.fingerprint,
-                            returnToComputerDetail = dest.expectedFingerprint != null,
-                        )
-                    },
-                )
+                is Destination.ConfirmPairingLink -> key(dest.requestId) {
+                    ConfirmPairingScreen(
+                        requestId = dest.requestId,
+                        link = dest.link,
+                        expectedFingerprint = dest.expectedFingerprint,
+                        alreadyPaired = container.localComputerStore.get(dest.link.fingerprint) != null,
+                        isSignedIn = isSignedIn,
+                        onBack = { router.popBack() },
+                        onPasteDifferentLink = {
+                            router.replaceTop(Destination.QrScanner(expectedFingerprint = dest.expectedFingerprint))
+                        },
+                        onSignIn = { router.navigate(Destination.HubSignIn) },
+                        onPair = { link -> container.hosts.pairWithLink(link) },
+                        onPairedSuccess = { computer ->
+                            router.onPairingCompleted(
+                                fingerprint = computer.fingerprint,
+                                returnToComputerDetail = dest.expectedFingerprint != null,
+                                expectedRequestId = dest.requestId,
+                            )
+                        },
+                    )
+                }
 
                 is Destination.PairWithPin -> PairWithPinScreen(
                     fingerprint = dest.fingerprint,
@@ -222,7 +225,12 @@ fun RunnerShell(container: RunnerContainer) {
                             ),
                         )
                     },
-                    onForgotten = { router.popBack() },
+                    onForgotten = {
+                        if (navState.activeCreateSheet?.hostFingerprint == dest.fingerprint) {
+                            router.closeCreateSheet()
+                        }
+                        router.popBack()
+                    },
                 )
 
                 Destination.SettingsAppearance -> AppearanceScreen(
