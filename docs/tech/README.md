@@ -6,4 +6,4 @@ Each note names the version it was written against. When a dependency is bumped,
 
 ## Notes
 
-No notes yet. Document the Ghostty integration, Android renderer and foldable layout conventions when they land. See [native libraries](../arch/arch.md#7-native-libraries) for the agreed boundaries.
+- [Android terminal and libghostty-vt 1.0.2](libghostty-vt.md) covers the renderer choice, native build, snapshot replay and input.

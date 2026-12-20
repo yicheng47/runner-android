@@ -1,5 +1,7 @@
 package com.wycstudios.runner.android.stores
 
+import com.wycstudios.runner.android.models.companion.ActionKind
+import com.wycstudios.runner.android.models.companion.ActionPane
 import com.wycstudios.runner.android.models.companion.ActionRequest
 import com.wycstudios.runner.android.models.companion.ActionTarget
 import com.wycstudios.runner.android.models.companion.AnswerRequest
@@ -33,6 +35,7 @@ import com.wycstudios.runner.android.models.companion.SessionCreatedResult
 import com.wycstudios.runner.android.models.companion.SessionRequest
 import com.wycstudios.runner.android.models.companion.Snapshot
 import com.wycstudios.runner.android.models.companion.StatusPush
+import com.wycstudios.runner.android.models.companion.Tab
 import com.wycstudios.runner.android.models.companion.TerminalBytes
 import com.wycstudios.runner.android.models.companion.ViewportRequest
 import com.wycstudios.runner.android.models.companion.Welcome
@@ -42,6 +45,7 @@ import com.wycstudios.runner.android.services.connection.HostClient
 import com.wycstudios.runner.android.services.connection.HostConnectionState
 import com.wycstudios.runner.android.services.connection.HostEvent
 import com.wycstudios.runner.android.services.connection.ReceiptToken
+import com.wycstudios.runner.android.terminal.TerminalController
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -208,6 +212,33 @@ class HostStore(
     private val clipboardLock = Any()
     private val clipboardBuffers = LinkedHashMap<String, PartialClipboard>()
 
+    private val controllers = mutableMapOf<String, TerminalController>()
+
+    internal fun openTerminal(id: String): TerminalController = synchronized(controllers) {
+        controllers.getOrPut(id) {
+            _terminals.update { map -> map + (id to TerminalSessionState(id, draftText = map[id]?.draftText.orEmpty())) }
+            setManualReceiptMode(id, true)
+            TerminalController(this, id, scope)
+        }
+    }
+
+    internal fun releaseTerminal(id: String) = synchronized(controllers) {
+        controllers.remove(id)?.let {
+            it.dispose()
+            setManualReceiptMode(id, false)
+            _terminals.update { map ->
+                val draft = map[id]?.draftText.orEmpty()
+                if (draft.isEmpty()) map - id else map + (id to TerminalSessionState(id, draftText = draft))
+            }
+        }
+    }
+
+    internal fun consumeClipboard(id: String): String? = synchronized(controllers) {
+        val text = _terminals.value[id]?.clipboardText ?: return null
+        _terminals.update { map -> map + (id to map.getValue(id).copy(clipboardText = null)) }
+        text
+    }
+
     fun bindClient(client: HostClient) {
         unbindClient(preserveState = true)
         boundClient = client
@@ -244,6 +275,7 @@ class HostStore(
                 desiredAttachments.clear()
                 lastRestoredConnectionId = 0L
             }
+            synchronized(controllers) { controllers.keys.toList().forEach { releaseTerminal(it) } }
             _overview.value = null
             _catalog.value = null
             _feeds.value = emptyMap()
@@ -469,6 +501,19 @@ class HostStore(
         }.map { }
     }
 
+    suspend fun closeSession(sessionId: String): Result<Unit> {
+        val client = boundClient ?: return Result.failure(IllegalStateException("Host is not connected."))
+        return client.request { id -> ClientMessage.Action(ActionRequest.Close(id, sessionId)) }.map { }
+    }
+
+    suspend fun updateTab(tab: Tab, panes: ActionPane): Result<Unit> {
+        val client = boundClient ?: return Result.failure(IllegalStateException("Host is not connected."))
+        return client.request { id ->
+            ClientMessage.Action(ActionRequest.Layout(id, ActionTarget(ActionKind.Tab, tab.id),
+                tab.project, tab.name, panes, emptyList()))
+        }.map { }
+    }
+
     suspend fun stopSession(sessionId: String): Result<Unit> {
         val client = boundClient ?: return Result.failure(IllegalStateException("Host is not connected."))
         return client.request { id ->
@@ -646,10 +691,6 @@ class HostStore(
                 val cur = map[sessionId] ?: TerminalSessionState(sessionId = sessionId)
                 map + (sessionId to cur.copy(
                     attached = true,
-                    cols = desired.cols,
-                    rows = desired.rows,
-                    cellWidth = desired.cellWidth ?: cur.cellWidth,
-                    cellHeight = desired.cellHeight ?: cur.cellHeight,
                     closedReason = null,
                 ))
             }
@@ -658,9 +699,9 @@ class HostStore(
     }
 
     suspend fun detachTerminal(sessionId: String): Result<Unit> {
-        val client = boundClient ?: return Result.failure(IllegalStateException("Host is not connected."))
         synchronized(subscriptionLock) { desiredAttachments.remove(sessionId) }
         synchronized(viewportDebounceJobs) { viewportDebounceJobs.remove(sessionId)?.cancel() }
+        val client = boundClient ?: return Result.failure(IllegalStateException("Host is not connected."))
         return client.request { id -> ClientMessage.Detach(SessionRequest(id, sessionId)) }
             .map {
                 _terminals.update { map ->
@@ -820,6 +861,7 @@ class HostStore(
     }
 
     private fun resetTransportAttachmentsOnDisconnect() {
+        synchronized(controllers) { controllers.values.forEach { it.engine.disconnected() } }
         _terminals.update { map ->
             map.mapValues { (_, term) ->
                 if (term.snapshotInProgress) {
@@ -839,6 +881,7 @@ class HostStore(
                 } else {
                     term.copy(
                         attached = false,
+                        controller = Controller.None,
                         pendingReceipts = emptyList(),
                         unackedReceipts = 0,
                     )
@@ -859,11 +902,11 @@ class HostStore(
             is HostMessage.OverviewPush -> _overview.value = message.value
             is HostMessage.Status -> applyStatusPush(message.value)
             is HostMessage.Feed -> applyFeedAppended(message.value)
-            is HostMessage.SnapshotPush -> applySnapshot(message.value, client, receipt)
-            is HostMessage.OutputPush -> applyOutput(message.value, client, receipt)
-            is HostMessage.ResizedPush -> applyResized(message.value)
-            is HostMessage.ClosedPush -> applyClosed(message.value)
-            is HostMessage.Clipboard -> applyClipboard(message.value)
+            is HostMessage.SnapshotPush -> synchronized(controllers) { applySnapshot(message.value, client, receipt) }
+            is HostMessage.OutputPush -> synchronized(controllers) { applyOutput(message.value, client, receipt) }
+            is HostMessage.ResizedPush -> synchronized(controllers) { applyResized(message.value) }
+            is HostMessage.ClosedPush -> synchronized(controllers) { applyClosed(message.value) }
+            is HostMessage.Clipboard -> synchronized(controllers) { applyClipboard(message.value) }
             else -> Unit
         }
     }
@@ -895,6 +938,8 @@ class HostStore(
                 null
             }
         }
+        val controller = controllers[snapshot.session]
+        controller?.engine?.snapshot(snapshot)
         _terminals.update { map ->
             val cur = map[snapshot.session] ?: TerminalSessionState(sessionId = snapshot.session)
             val baseChunks = if (cur.snapshotInProgress) cur.replayChunks else emptyList()
@@ -922,6 +967,10 @@ class HostStore(
                 closedReason = null,
             ))
         }
+        if (controller != null) {
+            controller.revision.update { it + 1 }
+            if (frameReceipt != null) acknowledgeTerminalParsed(frameReceipt)
+        }
         if (frameReceipt == null && receipt != null) {
             client?.acknowledgeReceipt(receipt)
         }
@@ -946,10 +995,14 @@ class HostStore(
                 null
             }
         }
+        val controller = controllers[output.session]
+        controller?.engine?.output(bytes)
         _terminals.update { map ->
             val cur = map[output.session] ?: TerminalSessionState(sessionId = output.session)
+            // The live engine already owns the full history. Retaining a growing list
+            // of tiny Output frames here would copy it on every parser receipt.
             val (nextChunks, nextTotal) = appendBoundedChunk(
-                cur.replayChunks,
+                if (controller == null) cur.replayChunks else emptyList(),
                 TerminalChunk(seq = output.seq, bytes = bytes, isSnapshot = false, receipt = frameReceipt),
             )
             val nextPending = if (frameReceipt != null) cur.pendingReceipts + frameReceipt else cur.pendingReceipts
@@ -963,12 +1016,20 @@ class HostStore(
                 ackedCreditBytes = if (frameReceipt != null) cur.ackedCreditBytes else cur.ackedCreditBytes + bytes.size,
             ))
         }
+        if (controller != null) {
+            controller.revision.update { it + 1 }
+            if (frameReceipt != null) acknowledgeTerminalParsed(frameReceipt)
+        }
         if (frameReceipt == null && receipt != null) {
             client?.acknowledgeReceipt(receipt)
         }
     }
 
     private fun applyResized(resized: Resized) {
+        controllers[resized.session]?.let {
+            it.engine.resized(resized)
+            it.revision.update { value -> value + 1 }
+        }
         _terminals.update { map ->
             val cur = map[resized.session] ?: TerminalSessionState(sessionId = resized.session)
             map + (resized.session to cur.copy(
@@ -983,10 +1044,12 @@ class HostStore(
     }
 
     private fun applyClosed(closed: Closed) {
+        controllers[closed.session]?.closed()
+        synchronized(viewportDebounceJobs) { viewportDebounceJobs.remove(closed.session)?.cancel() }
         synchronized(subscriptionLock) { desiredAttachments.remove(closed.session) }
         _terminals.update { map ->
             val cur = map[closed.session] ?: TerminalSessionState(sessionId = closed.session)
-            map + (closed.session to cur.copy(attached = false, closedReason = closed.reason))
+            map + (closed.session to cur.copy(attached = false, hasCompleteSnapshot = false, closedReason = closed.reason))
         }
     }
 

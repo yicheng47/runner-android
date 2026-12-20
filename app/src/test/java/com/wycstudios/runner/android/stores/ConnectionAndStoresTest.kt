@@ -52,6 +52,7 @@ import com.wycstudios.runner.android.services.keystore.AccountCredential
 import com.wycstudios.runner.android.services.keystore.LocalComputerStore
 import com.wycstudios.runner.android.services.keystore.PairedHostKeys
 import com.wycstudios.runner.android.services.keystore.RelayRef
+import com.wycstudios.runner.android.terminal.Grid
 import com.wycstudios.runner.android.testsupport.FakeRunnerHost
 import com.wycstudios.runner.android.testsupport.FakeWebSocketPair
 import com.wycstudios.runner.android.testsupport.InMemorySecretStore
@@ -491,6 +492,69 @@ class ConnectionAndStoresTest {
 
             hosts.openHost(null)
         } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun liveTerminalParsesBeforeCreditAndKeepsDraftAcrossViewReplacement(): Unit = runBlocking {
+        val scope = testScope()
+        val host = FakeRunnerHost()
+        val dialer = object : WebSocketDialer {
+            override suspend fun connect(request: WebSocketDialRequest) =
+                WebSocketDialResult.Connected(host.acceptConnection(scope))
+        }
+        val client = HostClient(host.fingerprint, dialer, scope, closeSettleTimeoutMs = 50L)
+        val store = HostStore(host.fingerprint, scope, viewportDebounceMs = 50)
+        try {
+            store.bindClient(client)
+            client.connect(listOf(RouteTarget.Direct(RouteKind.Lan, DirectEndpoint("192.168.1.42", 41920))),
+                pairKeysFor(host)).getOrThrow()
+            waitUntil { store.connectionState.value is HostConnectionState.Connected }
+            val terminal = store.openTerminal("s1")
+            val original = Grid(40, 30, 10, 20)
+            terminal.viewport(original)
+            terminal.attach()
+            waitUntil { store.terminals.value["s1"]?.attached == true }
+            val server = host.activeServerSessions.single()
+            val first = "abc\u001b[?20".encodeToByteArray()
+            val second = "04h\u001b[6n".encodeToByteArray()
+            server.sendMessage(HostMessage.SnapshotPush(Snapshot("s1", 1, 40, 30,
+                data = TerminalBytes(first), more = true)))
+            waitUntil { store.terminals.value["s1"]?.ackedCreditBytes == first.size.toLong() }
+            assertTrue(terminal.engine.frame() == null)
+            server.sendMessage(HostMessage.SnapshotPush(Snapshot("s1", 1, 40, 30,
+                data = TerminalBytes(second), more = false)))
+            waitUntil { store.terminals.value["s1"]?.ackedCreditBytes == (first.size + second.size).toLong() }
+            assertTrue(terminal.engine.mode(2004))
+            server.sendMessage(HostMessage.OutputPush(Output("s1", 2, TerminalBytes("X\u001b[c".encodeToByteArray()))))
+            server.sendMessage(HostMessage.ResizedPush(Resized("s1", 3, 40, 30, 10, 20, Controller.Desktop)))
+            waitUntil { store.terminals.value["s1"]?.lastSeq == 3L }
+            assertEquals(4, terminal.engine.frame(true)!![0]!![2])
+            assertEquals(0, store.terminals.value["s1"]?.unackedReceipts)
+            assertTrue(store.terminals.value["s1"]!!.replayChunks.all { it.receipt != null })
+            terminal.send("ignored".encodeToByteArray())
+            store.updateDraft("s1", "你好\nsecond")
+            val replacement = store.openTerminal("s1")
+            assertTrue(terminal === replacement)
+            assertEquals("你好\nsecond", store.terminals.value["s1"]?.draftText)
+            replacement.attach()
+            replacement.viewport(original.copy(rows = 28))
+            replacement.viewport(original.copy(rows = 24))
+            replacement.viewport(original.copy(rows = 24))
+            waitUntil { host.receivedClientMessages.any { it is ClientMessage.Viewport } }
+            assertEquals(24, host.receivedClientMessages.filterIsInstance<ClientMessage.Viewport>().single().request.rows)
+            assertEquals(1, host.receivedClientMessages.filterIsInstance<ClientMessage.Attach>().size)
+            assertTrue(host.receivedClientMessages.none { it is ClientMessage.Input })
+            server.sendMessage(HostMessage.ResizedPush(Resized("s1", 4, 40, 24, 10, 20, Controller.You)))
+            waitUntil { terminal.interactive }
+            terminal.send(terminal.engine.paste("你好") + 13.toByte())
+            waitUntil { host.receivedClientMessages.any { it is ClientMessage.Input } }
+            assertEquals("\u001b[200~你好\u001b[201~\r",
+                host.receivedClientMessages.filterIsInstance<ClientMessage.Input>().single().request.data.bytes.decodeToString())
+        } finally {
+            store.releaseTerminal("s1")
+            client.close()
             scope.cancel()
         }
     }

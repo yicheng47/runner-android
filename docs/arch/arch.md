@@ -79,7 +79,7 @@ Implement the companion wire types and channel state machine in Kotlin using est
 
 Use Ghostty VT (`libghostty-vt`, MIT, `arm64-v8a` + `x86_64`, 16 KB ELF page-aligned) for VT parsing and terminal state, paired with a native Android rendering surface. The parser interprets output bytes and updates the grid; the renderer draws cells, glyphs, backgrounds, attributes, and the cursor; `TerminalSession` owns attachment, replay, backpressure receipts, and unsent drafts independently of the surface.
 
-The Android renderer integration remains open for M3: first check whether an existing maintained Android Ghostty renderer can render a remote byte stream, honor the host-acknowledged grid, and report parse completion for backpressure credit. If not, expose [libghostty-vt render state](https://lib.ghostty.org/vt/guide-rendering.html) through JNI and draw cells with a hardware-accelerated Android `SurfaceView`/Canvas (`JetBrains Mono` + Nerd Font + CJK fallback, 12 paired palettes, inline selection/copy/paste, and clickable `http(s)` / OSC 8 links). Validate snapshot replay, sustained output, Chinese and English IME input, cursor placement, and fold/unfold continuity on a live terminal before locking in the renderer.
+[The Android renderer](../tech/libghostty-vt.md) reads Ghostty render state through JNI and records dirty rows into hardware-accelerated Canvas display lists. HostStore delivers frames in transport order and acknowledges each after the parser returns. The View measures the desired grid, while only host snapshots and resize notifications change VT dimensions.
 
 ## 8. Repository boundaries
 

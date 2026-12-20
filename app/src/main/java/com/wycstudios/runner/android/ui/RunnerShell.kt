@@ -21,7 +21,7 @@ import com.wycstudios.runner.android.ui.onboarding.HubSignInScreen
 import com.wycstudios.runner.android.ui.onboarding.PairWithPinScreen
 import com.wycstudios.runner.android.ui.onboarding.QrScannerScreen
 import com.wycstudios.runner.android.ui.sessions.MissionStubScreen
-import com.wycstudios.runner.android.ui.sessions.SessionStubScreen
+import com.wycstudios.runner.android.ui.terminal.TerminalScreen
 import com.wycstudios.runner.android.ui.sessions.SessionsScreen
 import com.wycstudios.runner.android.ui.settings.AppearanceScreen
 import com.wycstudios.runner.android.ui.settings.SettingsAboutScreen
@@ -147,14 +147,12 @@ fun RunnerShell(container: RunnerContainer) {
                     },
                 )
 
-                is Destination.SessionStub -> {
-                    val hostName = computers.firstOrNull { it.fingerprint == dest.hostFingerprint }?.name ?: "Computer"
-                    SessionStubScreen(
-                        hostName = hostName,
-                        hostStore = container.hosts.hostStoreFor(dest.hostFingerprint),
-                        sessionId = dest.sessionId,
-                        tabId = dest.tabId,
-                        onBack = { router.popBack() },
+                is Destination.Terminal -> key(dest.hostFingerprint, dest.sessionId) {
+                    TerminalScreen(
+                        host = container.hosts.hostStoreFor(dest.hostFingerprint),
+                        destination = dest,
+                        router = router,
+                        prefs = prefs,
                     )
                 }
 
@@ -166,7 +164,7 @@ fun RunnerShell(container: RunnerContainer) {
                         missionId = dest.missionId,
                         onBack = { router.popBack() },
                         onOpenAgentSession = { sessionId ->
-                            router.navigate(Destination.SessionStub(dest.hostFingerprint, sessionId, null))
+                            router.navigate(Destination.Terminal(dest.hostFingerprint, sessionId, null))
                         },
                     )
                 }

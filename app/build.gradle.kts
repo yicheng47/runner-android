@@ -78,3 +78,32 @@ dependencies {
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
 }
+
+val ghostty = layout.buildDirectory.dir("ghostty")
+abstract class BuildTerminalTask : Exec() {
+    @get:OutputDirectory
+    abstract val jni: DirectoryProperty
+}
+
+val buildTerminal = tasks.register<BuildTerminalTask>("buildTerminal") {
+    inputs.files(rootProject.file("scripts/build-ghostty.sh"), fileTree("src/main/terminal/native"))
+    jni.set(ghostty.map { it.dir("jni") })
+    environment("ANDROID_HOME", androidComponents.sdkComponents.sdkDirectory.get().asFile)
+    commandLine("bash", rootProject.file("scripts/build-ghostty.sh"), "android")
+}
+androidComponents.onVariants { variant ->
+    variant.sources.jniLibs?.addGeneratedSourceDirectory(buildTerminal, BuildTerminalTask::jni)
+}
+
+val buildHostTerminal by tasks.registering(Exec::class) {
+    dependsOn(buildTerminal)
+    inputs.files(rootProject.file("scripts/build-ghostty.sh"), fileTree("src/main/terminal/native"))
+    outputs.file(ghostty.map { it.file("host/${System.mapLibraryName("runner_vt")}") })
+    environment("JAVA_HOME", System.getProperty("java.home"))
+    commandLine("bash", rootProject.file("scripts/build-ghostty.sh"), "host")
+}
+tasks.withType<Test>().configureEach {
+    dependsOn(buildHostTerminal)
+    inputs.files(buildHostTerminal)
+    systemProperty("java.library.path", ghostty.get().dir("host").asFile.absolutePath)
+}

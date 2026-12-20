@@ -75,7 +75,7 @@ sealed interface Destination {
     ) : Destination
 
     data object HubSignIn : Destination
-    data class SessionStub(
+    data class Terminal(
         val hostFingerprint: String,
         val sessionId: String,
         val tabId: String? = null,

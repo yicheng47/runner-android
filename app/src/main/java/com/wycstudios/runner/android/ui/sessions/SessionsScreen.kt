@@ -192,7 +192,7 @@ fun SessionsScreen(
                     onOpenSession = { tabRow ->
                         val fp = activeComputer?.fingerprint ?: return@SearchResultsList
                         val sid = tabRow.primarySessionId ?: return@SearchResultsList
-                        router.navigate(Destination.SessionStub(fp, sid, tabRow.tabId))
+                        router.navigate(Destination.Terminal(fp, sid, tabRow.tabId))
                     },
                     onOpenMission = { mission ->
                         val fp = activeComputer?.fingerprint ?: return@SearchResultsList
@@ -382,7 +382,7 @@ fun SessionsScreen(
                                             onOpenTab = { tab ->
                                                 val fp = activeComputer?.fingerprint ?: return@SessionRowBlock
                                                 val sid = tab.primarySessionId ?: return@SessionRowBlock
-                                                router.navigate(Destination.SessionStub(fp, sid, tab.tabId))
+                                                router.navigate(Destination.Terminal(fp, sid, tab.tabId))
                                             },
                                             onOpenMission = { mission ->
                                                 val fp = activeComputer?.fingerprint ?: return@SessionRowBlock
@@ -415,7 +415,7 @@ fun SessionsScreen(
                                                         onOpenTab = { tab ->
                                                             val fp = activeComputer?.fingerprint ?: return@SessionRowBlock
                                                             val sid = tab.primarySessionId ?: return@SessionRowBlock
-                                                            router.navigate(Destination.SessionStub(fp, sid, tab.tabId))
+                                                            router.navigate(Destination.Terminal(fp, sid, tab.tabId))
                                                         },
                                                         onOpenMission = { mission ->
                                                             val fp = activeComputer?.fingerprint ?: return@SessionRowBlock
@@ -442,7 +442,7 @@ fun SessionsScreen(
                                             onOpenTab = { tab ->
                                                 val fp = activeComputer?.fingerprint ?: return@SessionRowBlock
                                                 val sid = tab.primarySessionId ?: return@SessionRowBlock
-                                                router.navigate(Destination.SessionStub(fp, sid, tab.tabId))
+                                                router.navigate(Destination.Terminal(fp, sid, tab.tabId))
                                             },
                                             onOpenMission = { mission ->
                                                 val fp = activeComputer?.fingerprint ?: return@SessionRowBlock
@@ -493,7 +493,7 @@ fun SessionsScreen(
                                             onOpenTab = { tab ->
                                                 val fp = activeComputer?.fingerprint ?: return@SessionRowBlock
                                                 val sid = tab.primarySessionId ?: return@SessionRowBlock
-                                                router.navigate(Destination.SessionStub(fp, sid, tab.tabId))
+                                                router.navigate(Destination.Terminal(fp, sid, tab.tabId))
                                             },
                                             onOpenMission = { mission ->
                                                 val fp = activeComputer?.fingerprint ?: return@SessionRowBlock
@@ -516,7 +516,7 @@ fun SessionsScreen(
                                             onOpenTab = { tab ->
                                                 val fp = activeComputer?.fingerprint ?: return@SessionRowBlock
                                                 val sid = tab.primarySessionId ?: return@SessionRowBlock
-                                                router.navigate(Destination.SessionStub(fp, sid, tab.tabId))
+                                                router.navigate(Destination.Terminal(fp, sid, tab.tabId))
                                             },
                                             onOpenMission = { mission ->
                                                 val fp = activeComputer?.fingerprint ?: return@SessionRowBlock
@@ -539,7 +539,7 @@ fun SessionsScreen(
                                             onOpenTab = { tab ->
                                                 val fp = activeComputer?.fingerprint ?: return@SessionRowBlock
                                                 val sid = tab.primarySessionId ?: return@SessionRowBlock
-                                                router.navigate(Destination.SessionStub(fp, sid, tab.tabId))
+                                                router.navigate(Destination.Terminal(fp, sid, tab.tabId))
                                             },
                                             onOpenMission = { },
                                             onLongPress = { contextTarget = it },
@@ -696,7 +696,7 @@ fun SessionsScreen(
                 onCreated = { sessionId ->
                     router.closeCreateSheet()
                     scope.launch { draftStore.refreshOverview() }
-                    router.navigate(Destination.SessionStub(draftHostFp, sessionId, null))
+                    router.navigate(Destination.Terminal(draftHostFp, sessionId, null))
                 },
             )
             is CreateSheetDraft.NewMission -> NewMissionSheet(
@@ -724,7 +724,7 @@ fun SessionsScreen(
                 onCreated = { sessionId ->
                     router.closeCreateSheet()
                     scope.launch { draftStore.refreshOverview() }
-                    router.navigate(Destination.SessionStub(draftHostFp, sessionId, null))
+                    router.navigate(Destination.Terminal(draftHostFp, sessionId, null))
                 },
             )
             is CreateSheetDraft.NewProject -> NewProjectSheet(

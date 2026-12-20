@@ -4,11 +4,11 @@ The native open-source Android companion to [Runner](https://github.com/yicheng4
 
 ## Current state
 
-The app currently shows a window-size placeholder and has one placeholder JVM test. The connected app described in the [roadmap](docs/roadmap.md) is planned, starting with single-pane Compact phones and foldable cover screens before adding unfolded foldable split layouts. Android uses Kotlin and Jetpack Compose throughout the application (no cross-platform app frameworks), Kotlin for the companion protocol and encrypted channel, and Ghostty VT with a native Android rendering surface. See [architecture](docs/arch/arch.md) for the agreed design.
+The Compact Android app supports pairing, session browsing and live terminal input for chats, mission agents and shells. The [roadmap](docs/roadmap.md) covers the remaining mission feed and unfolded foldable layouts. See [architecture](docs/arch/arch.md) for the Kotlin, Compose and native terminal boundaries.
 
 ## Setup
 
-Use JDK 21 and Android SDK platform 37 with Build Tools 36.0.0 and Platform Tools. The Makefile detects a macOS JDK and defaults to `~/Library/Android/sdk`. Set `JAVA_HOME` and `ANDROID_HOME` for other installations. The Gradle wrapper is checked in. The skeleton needs no NDK, emulator or connected device.
+Use JDK 21 and Android SDK platform 37 with Build Tools 36.0.0 and Platform Tools. The Makefile detects a macOS JDK and defaults to `~/Library/Android/sdk`. Set `JAVA_HOME` and `ANDROID_HOME` for other installations. The Gradle wrapper is checked in. The [native terminal build](docs/tech/libghostty-vt.md) also needs Android NDK 29.0.14206865, Zig 0.17.1 and a host C compiler. The first build downloads the pinned Ghostty source and dependencies.
 
 ```sh
 make verify
