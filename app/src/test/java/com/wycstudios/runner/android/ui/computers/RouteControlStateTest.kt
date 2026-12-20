@@ -654,6 +654,7 @@ class RouteControlStateTest {
             val accountStore = AccountStore(secrets, AccountService(unusedHttp))
 
             val lanDialStarted = CompletableDeferred<Unit>()
+            val initialTailscaleRefused = CompletableDeferred<Unit>()
             val allowLanFinish = CompletableDeferred<Unit>()
             val allowTailscale = AtomicBoolean(false)
             val dialer = object : WebSocketDialer {
@@ -667,6 +668,7 @@ class RouteControlStateTest {
                     }
                     request.url.contains("studio.tail.ts.net") -> {
                         if (!allowTailscale.get()) {
+                            initialTailscaleRefused.complete(Unit)
                             WebSocketDialResult.Failed(
                                 ConnectException("Tailscale temporarily refused"),
                                 DirectProbeFailureKind.ConnectionRefused,
@@ -686,7 +688,10 @@ class RouteControlStateTest {
             // 1. Start delayed open: Tailscale fails deterministically on the initial race while LAN is
             // gated, so openJob is guaranteed active until allowLanFinish is released.
             val openJob = hosts.requestOpenHost(host.fingerprint)
-            withTimeout(3_000L) { lanDialStarted.await() }
+            withTimeout(3_000L) {
+                lanDialStarted.await()
+                initialTailscaleRefused.await()
+            }
             assertTrue(openJob.isActive)
 
             allowTailscale.set(true)
