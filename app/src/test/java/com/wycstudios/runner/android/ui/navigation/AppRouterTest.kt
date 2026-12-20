@@ -102,4 +102,51 @@ class AppRouterTest {
         router.toggleRollupExpanded("tab:t1")
         assertFalse("tab:t1" in router.state.value.expandedRollups)
     }
+
+    @Test
+    fun hubSignInCompletionPreservesPendingRelayConfirmationAndHandlesOnboarding() {
+        // FirstLaunch -> Relay-only pairing link -> HubSignIn -> returns to ConfirmPairingLink.
+        val relayOnlyUri = "runner://pair?v=1&fp=2f4b9d0138ac1232931f&k=$validSecret&n=Mac+Studio&r=42"
+        val router1 = AppRouter(hasPairedComputers = false, hasSkippedOnboarding = false)
+        assertTrue(router1.handlePairingDeepLink(relayOnlyUri, intentKey = "relay-1").isSuccess)
+        assertTrue(router1.current is Destination.ConfirmPairingLink)
+        router1.navigate(Destination.HubSignIn)
+        assertEquals(Destination.HubSignIn, router1.current)
+
+        val leftFirstLaunch = router1.onHubSignInCompleted()
+        assertFalse(leftFirstLaunch)
+        assertTrue(router1.current is Destination.ConfirmPairingLink)
+
+        // FirstLaunch -> HubSignIn directly -> advances to Sessions -> Computers.
+        val router2 = AppRouter(hasPairedComputers = false, hasSkippedOnboarding = false)
+        router2.navigate(Destination.HubSignIn)
+        assertTrue(router2.onHubSignInCompleted())
+        assertEquals(listOf(Destination.Sessions, Destination.Computers), router2.state.value.backStack)
+
+        // Settings -> Account -> HubSignIn -> pops back to Account.
+        val router3 = AppRouter(hasPairedComputers = true, hasSkippedOnboarding = false)
+        router3.navigate(Destination.SettingsIndex)
+        router3.navigate(Destination.SettingsAccount)
+        router3.navigate(Destination.HubSignIn)
+        assertFalse(router3.onHubSignInCompleted())
+        assertEquals(Destination.SettingsAccount, router3.current)
+    }
+
+    @Test
+    fun createSheetDraftPersistsInProcessScopedRouter() {
+        val router = AppRouter(hasPairedComputers = true, hasSkippedOnboarding = false)
+        router.openCreateSheet(CreateSheetDraft.NewMission(crewId = "c1"))
+        router.updateCreateSheet { draft ->
+            val m = draft as CreateSheetDraft.NewMission
+            m.copy(title = "Fix API 37 LAN", goal = "Request runtime grant", folder = "/repos/runner")
+        }
+        val saved = router.state.value.activeCreateSheet as CreateSheetDraft.NewMission
+        assertEquals("c1", saved.crewId)
+        assertEquals("Fix API 37 LAN", saved.title)
+        assertEquals("Request runtime grant", saved.goal)
+        assertEquals("/repos/runner", saved.folder)
+
+        router.closeCreateSheet()
+        assertNull(router.state.value.activeCreateSheet)
+    }
 }

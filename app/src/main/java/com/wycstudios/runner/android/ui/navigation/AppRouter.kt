@@ -14,6 +14,42 @@ enum class SessionsView(val label: String) {
     Roles("Roles"),
 }
 
+sealed interface CreateSheetDraft {
+    data class NewChat(
+        val runtime: String? = null,
+        val roleId: String? = null,
+        val model: String? = null,
+        val effort: String? = null,
+        val projectId: String? = null,
+        val folder: String = "",
+        val browsingFolders: Boolean = false,
+        val initializedFromCatalog: Boolean = false,
+    ) : CreateSheetDraft
+
+    data class NewMission(
+        val crewId: String? = null,
+        val title: String = "",
+        val goal: String = "",
+        val projectId: String? = null,
+        val folder: String = "",
+        val browsingFolders: Boolean = false,
+        val initializedFromCatalog: Boolean = false,
+    ) : CreateSheetDraft
+
+    data class NewTerminal(
+        val projectId: String? = null,
+        val folder: String = "",
+        val browsingFolders: Boolean = false,
+        val initializedFromCatalog: Boolean = false,
+    ) : CreateSheetDraft
+
+    data class NewProject(
+        val name: String = "",
+        val folder: String = "",
+        val browsingFolders: Boolean = false,
+    ) : CreateSheetDraft
+}
+
 sealed interface Destination {
     data object FirstLaunch : Destination
     data object Sessions : Destination
@@ -61,6 +97,7 @@ data class AppNavState(
     val teamFilterQuery: String = "",
     val collapsedProjects: Set<String> = emptySet(),
     val expandedRollups: Set<String> = emptySet(),
+    val activeCreateSheet: CreateSheetDraft? = null,
     val deepLinkError: String? = null,
 ) {
     val current: Destination
@@ -236,6 +273,50 @@ class AppRouter(
                 collapsedProjects = cur.collapsedProjects - projectId,
             )
         }
+    }
+
+    /**
+     * Completes a Hub sign-in flow while preserving any pending [Destination.ConfirmPairingLink]
+     * beneath [Destination.HubSignIn]. Returns `true` when transitioning out of [Destination.FirstLaunch].
+     */
+    fun onHubSignInCompleted(): Boolean {
+        var leftFirstLaunch = false
+        _state.update { cur ->
+            val stack = cur.backStack
+            val prev = if (stack.size >= 2) stack[stack.size - 2] else null
+            when {
+                prev is Destination.ConfirmPairingLink -> {
+                    cur.copy(backStack = stack.dropLast(1), deepLinkError = null)
+                }
+                stack.size == 2 && stack[0] == Destination.FirstLaunch -> {
+                    leftFirstLaunch = true
+                    cur.copy(
+                        backStack = listOf(Destination.Sessions, Destination.Computers),
+                        deepLinkError = null,
+                    )
+                }
+                stack.size > 1 -> {
+                    cur.copy(backStack = stack.dropLast(1), deepLinkError = null)
+                }
+                else -> cur
+            }
+        }
+        return leftFirstLaunch
+    }
+
+    fun openCreateSheet(draft: CreateSheetDraft) {
+        _state.update { it.copy(activeCreateSheet = draft) }
+    }
+
+    fun updateCreateSheet(transform: (CreateSheetDraft) -> CreateSheetDraft) {
+        _state.update { cur ->
+            val existing = cur.activeCreateSheet ?: return@update cur
+            cur.copy(activeCreateSheet = transform(existing))
+        }
+    }
+
+    fun closeCreateSheet() {
+        _state.update { it.copy(activeCreateSheet = null) }
     }
 
     fun toggleRollupExpanded(parentKey: String) {

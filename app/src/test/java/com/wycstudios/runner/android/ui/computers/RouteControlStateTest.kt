@@ -1,10 +1,14 @@
 package com.wycstudios.runner.android.ui.computers
 
+import com.wycstudios.runner.android.models.Account
 import com.wycstudios.runner.android.models.Computer
 import com.wycstudios.runner.android.models.ComputerRoutePolicy
 import com.wycstudios.runner.android.models.DirectEndpoint
+import com.wycstudios.runner.android.models.DirectEndpointTestResult
 import com.wycstudios.runner.android.models.DirectProbeFailureKind
 import com.wycstudios.runner.android.models.DirectRouteDiagnostic
+import com.wycstudios.runner.android.models.Fingerprint
+import com.wycstudios.runner.android.models.PairingLink
 import com.wycstudios.runner.android.models.RouteKind
 import com.wycstudios.runner.android.models.Secret
 import com.wycstudios.runner.android.models.companion.ActionKind
@@ -18,36 +22,67 @@ import com.wycstudios.runner.android.models.companion.Welcome
 import com.wycstudios.runner.android.services.account.AccountService
 import com.wycstudios.runner.android.services.account.HttpJsonResponse
 import com.wycstudios.runner.android.services.account.JsonHttpClient
+import com.wycstudios.runner.android.services.channel.X25519KeyPair
 import com.wycstudios.runner.android.services.connection.HostConnectionState
 import com.wycstudios.runner.android.services.connection.WebSocketDialRequest
 import com.wycstudios.runner.android.services.connection.WebSocketDialResult
 import com.wycstudios.runner.android.services.connection.WebSocketDialer
+import com.wycstudios.runner.android.services.keystore.AccountCredential
 import com.wycstudios.runner.android.services.keystore.LocalComputerStore
 import com.wycstudios.runner.android.services.keystore.PairedHostKeys
 import com.wycstudios.runner.android.stores.AccountStore
 import com.wycstudios.runner.android.stores.Hosts
+import com.wycstudios.runner.android.stores.LOCAL_NETWORK_PERMISSION_ERROR
+import com.wycstudios.runner.android.stores.LocalNetworkPermissionRequiredException
 import com.wycstudios.runner.android.stores.PreferencesStore
 import com.wycstudios.runner.android.testsupport.FakeRunnerHost
 import com.wycstudios.runner.android.testsupport.InMemorySecretStore
-import com.wycstudios.runner.android.services.channel.X25519KeyPair
-import com.wycstudios.runner.android.models.Fingerprint
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonNull
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.net.ConnectException
+import java.util.Base64
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
 
 class RouteControlStateTest {
 
     @get:Rule
     val tempFolder = TemporaryFolder()
+
+    private val unusedHttp = object : JsonHttpClient {
+        override suspend fun postJson(url: String, bodyJson: String, bearerToken: Secret?): Result<HttpJsonResponse> =
+            error("Unused")
+    }
+
+    private fun makeSecret(fill: Byte): Secret =
+        Secret(Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(24) { fill }))
+
+    private fun pairKeysFor(host: FakeRunnerHost): PairedHostKeys {
+        val clientPair = X25519KeyPair.generate()
+        host.allowedClientKeys.add(Fingerprint.encodeKey(clientPair.publicKeyCopy()))
+        return PairedHostKeys.fromRaw(
+            fingerprint = host.fingerprint,
+            clientPrivateKey = clientPair.privateKeyCopy(),
+            hostPublicKey = host.hostKeyPair.publicKeyCopy(),
+            pairedAt = "2026-12-20T00:00:00Z",
+        )
+    }
 
     @Test
     fun moveRouteReordersCleanlyAndHandlesBounds() {
@@ -65,7 +100,7 @@ class RouteControlStateTest {
     }
 
     @Test
-    fun projectRoutesReflectsOrderDisabledDiagnosticsAndTurnedOff() {
+    fun projectRoutesReflectsOrderDisabledDiagnosticsPermissionAndTurnedOff() {
         val computer = Computer(
             id = "fp",
             fingerprint = "2f4b 9d01 38ac 1232 931f",
@@ -97,6 +132,7 @@ class RouteControlStateTest {
             activeConnectionState = connected,
             globalDefaultPriority = RouteKind.defaultPriority(),
             isSignedIn = true,
+            hasLanPermission = true,
         )
 
         assertEquals(listOf(RouteKind.Tailscale, RouteKind.Lan, RouteKind.Relay), proj.orderedRoutes)
@@ -117,6 +153,18 @@ class RouteControlStateTest {
         assertEquals("Off", relayRow.badgeText)
         assertFalse(relayRow.enabled)
 
+        // Missing LAN permission marks LAN row with warning badge without affecting Tailscale.
+        val noPermProj = RouteControlProjector.project(
+            computer = computer,
+            activeConnectionState = null,
+            globalDefaultPriority = RouteKind.defaultPriority(),
+            isSignedIn = true,
+            hasLanPermission = false,
+        )
+        val lanNoPerm = noPermProj.rows.first { it.kind == RouteKind.Lan }
+        assertEquals("Permission", lanNoPerm.badgeText)
+        assertTrue(lanNoPerm.badgeWarning)
+
         // Turned off disables every route row visually and marks isTurnedOff.
         val turnedOffProj = RouteControlProjector.project(
             computer = computer.copy(routeOverride = ComputerRoutePolicy(turnedOff = true)),
@@ -126,6 +174,69 @@ class RouteControlStateTest {
         )
         assertTrue(turnedOffProj.isTurnedOff)
         assertTrue(turnedOffProj.rows.all { !it.enabled && it.badgeText == "Off" })
+    }
+
+    @Test
+    fun computersMapClassifiesByActualConnectivityNotSelection() {
+        val selectedTurnedOff = Computer(
+            id = "fp-1",
+            fingerprint = "2f4b 9d01 38ac 1232 931f",
+            name = "TurnedOff Mac",
+            paired = true,
+            online = false,
+            availableRoutes = listOf(RouteKind.Lan),
+            lanEndpoint = DirectEndpoint("192.168.1.42", 41920),
+            routeOverride = ComputerRoutePolicy(turnedOff = true),
+        )
+        val relayOnlyWithFailedLan = Computer(
+            id = "fp-2",
+            fingerprint = "91a4 7b0e 44cd 8821 0f3a",
+            name = "MacBook Pro",
+            paired = true,
+            online = true,
+            relayConfigured = true,
+            availableRoutes = listOf(RouteKind.Lan, RouteKind.Relay),
+            activeRoute = null, // direct LAN probe failed; only Relay says online
+            lanEndpoint = DirectEndpoint("192.168.1.99", 41920),
+            lanDiagnostic = DirectRouteDiagnostic(
+                DirectProbeFailureKind.TimedOut,
+                DirectEndpoint("192.168.1.99", 41920),
+                "2026-12-20T00:00:00Z",
+            ),
+        )
+        val offlineHost = Computer(
+            id = "fp-3",
+            fingerprint = "aaaa bbbb cccc dddd eeee",
+            name = "Windows PC",
+            paired = true,
+            online = false,
+            availableRoutes = listOf(RouteKind.Lan),
+        )
+        val unpairedOnline = Computer(
+            id = "fp-4",
+            fingerprint = "1111 2222 3333 4444 5555",
+            name = "Studio Linux",
+            paired = false,
+            online = true,
+            relayConfigured = true,
+            relayHostId = "99",
+        )
+
+        val projection = ComputersMapProjector.project(
+            computers = listOf(selectedTurnedOff, relayOnlyWithFailedLan, offlineHost, unpairedOnline),
+            openHostFingerprint = selectedTurnedOff.fingerprint,
+            activeConnection = HostConnectionState.Disconnected,
+        )
+
+        // Selected Turned-off host goes to offline tray, NOT reachableNodes.
+        assertNull(projection.activeNode)
+        assertEquals(listOf("TurnedOff Mac", "Windows PC"), projection.offlineComputers.map { it.name })
+        assertEquals(listOf("MacBook Pro", "Studio Linux"), projection.reachableNodes.map { it.computer.name })
+
+        // Relay-only standby host with failed LAN never claims LAN.
+        val mbpNode = projection.reachableNodes.first { it.computer.name == "MacBook Pro" }
+        assertEquals(MapNodeRole.Standby, mbpNode.role)
+        assertEquals(RouteKind.Relay, mbpNode.route)
     }
 
     @Test
@@ -172,17 +283,8 @@ class RouteControlStateTest {
                     }
                 },
             )
-            val clientPair = X25519KeyPair.generate()
-            host.allowedClientKeys.add(Fingerprint.encodeKey(clientPair.publicKeyCopy()))
             val secrets = InMemorySecretStore()
-            secrets.putHostKeys(
-                PairedHostKeys.fromRaw(
-                    fingerprint = host.fingerprint,
-                    clientPrivateKey = clientPair.privateKeyCopy(),
-                    hostPublicKey = host.hostKeyPair.publicKeyCopy(),
-                    pairedAt = "2026-12-20T00:00:00Z",
-                ),
-            )
+            secrets.putHostKeys(pairKeysFor(host))
             val dataDir = tempFolder.newFolder("hosts-actions")
             val localStore = LocalComputerStore(dataDir)
             localStore.upsertPaired(
@@ -192,10 +294,6 @@ class RouteControlStateTest {
                 lan = DirectEndpoint("192.168.1.42", 41920),
             )
             val prefs = PreferencesStore(dataDir)
-            val unusedHttp = object : JsonHttpClient {
-                override suspend fun postJson(url: String, bodyJson: String, bearerToken: Secret?): Result<HttpJsonResponse> =
-                    error("Unused")
-            }
             val accountStore = AccountStore(secrets, AccountService(unusedHttp))
             val dialer = object : WebSocketDialer {
                 override suspend fun connect(request: WebSocketDialRequest): WebSocketDialResult =
@@ -220,7 +318,6 @@ class RouteControlStateTest {
             assertTrue(store.resumeSession("s-chat-1").isSuccess)
             assertTrue(store.archiveTarget(ActionTarget(ActionKind.Tab, "t1")).isSuccess)
 
-            // Route reorder, turn off, and reset to default reconnect cleanly.
             hosts.reorderRoutes(host.fingerprint, listOf(RouteKind.Tailscale, RouteKind.Lan, RouteKind.Relay))
             assertEquals(
                 listOf(RouteKind.Tailscale, RouteKind.Lan, RouteKind.Relay),
@@ -233,7 +330,305 @@ class RouteControlStateTest {
             hosts.resetRoutePolicy(host.fingerprint)
             assertFalse(localStore.isTurnedOff(host.fingerprint))
             assertEquals(null, localStore.get(host.fingerprint)?.routeOverride)
-            assertTrue(hosts.activeConnectionState.value.second is HostConnectionState.Connected)
+            val connectedState = withTimeout(5_000L) {
+                hosts.activeConnectionState.first { it.second is HostConnectionState.Connected }
+            }
+            assertEquals(host.fingerprint, connectedState.first)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun lanPermissionGateBlocksLanWithoutDialingWhileKeepingTailscaleUsable(): Unit = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val host = FakeRunnerHost(welcome = Welcome(1, "Studio", "0.22.0", "macos"))
+            val secret = makeSecret(0x41)
+            host.pairingSecret = secret.value
+            val secrets = InMemorySecretStore()
+            val dataDir = tempFolder.newFolder("lan-perm-gate")
+            val localStore = LocalComputerStore(dataDir)
+            val prefs = PreferencesStore(dataDir)
+            val accountStore = AccountStore(secrets, AccountService(unusedHttp))
+
+            val dialedUrls = CopyOnWriteArrayList<String>()
+            val lanGranted = AtomicBoolean(false)
+            val dialer = object : WebSocketDialer {
+                override suspend fun connect(request: WebSocketDialRequest): WebSocketDialResult {
+                    dialedUrls.add(request.url)
+                    return WebSocketDialResult.Connected(host.acceptConnection(scope))
+                }
+            }
+            val hosts = Hosts(
+                secretStore = secrets,
+                localStore = localStore,
+                accountStore = accountStore,
+                preferencesStore = prefs,
+                dialer = dialer,
+                scope = scope,
+                canUseLan = { lanGranted.get() },
+            )
+
+            // LAN-only pairing link fails immediately without dialing when LAN permission is denied.
+            val lanOnlyLink = PairingLink(
+                fingerprint = host.fingerprint,
+                secret = secret,
+                name = "Studio",
+                lan = "192.168.1.42",
+            )
+            val deniedRes = hosts.pairWithLink(lanOnlyLink)
+            assertTrue(deniedRes.exceptionOrNull() is LocalNetworkPermissionRequiredException)
+            assertTrue(dialedUrls.isEmpty())
+
+            // LAN+Tailscale link skips LAN and succeeds over Tailscale while preserving the saved LAN endpoint.
+            val dualLink = PairingLink(
+                fingerprint = host.fingerprint,
+                secret = secret,
+                name = "Studio",
+                lan = "192.168.1.42",
+                tailscale = "studio.tail.ts.net",
+            )
+            val tsPair = hosts.pairWithLink(dualLink)
+            assertTrue(tsPair.isSuccess)
+            assertEquals(listOf("ws://studio.tail.ts.net:41920/runner/v1/channel"), dialedUrls)
+            assertEquals(DirectEndpoint("192.168.1.42", 41920), localStore.get(host.fingerprint)?.lan?.endpoint)
+
+            // Direct LAN endpoint probe is also blocked without dialing while permission is denied.
+            val probeDenied = hosts.testDirectEndpoint(host.fingerprint, RouteKind.Lan, "192.168.1.42", 41920)
+            assertTrue(probeDenied is DirectEndpointTestResult.Failed)
+            assertEquals(LOCAL_NETWORK_PERMISSION_ERROR, (probeDenied as DirectEndpointTestResult.Failed).message)
+            assertEquals(1, dialedUrls.size)
+
+            // Once granted, permission-granted hook upgrades/probes LAN seamlessly.
+            lanGranted.set(true)
+            hosts.requestOnLocalNetworkPermissionGranted().join()
+            val upgraded = withTimeout(5_000L) {
+                hosts.activeConnectionState.first {
+                    val conn = it.second as? HostConnectionState.Connected
+                    conn != null && conn.route == RouteKind.Lan
+                }
+            }
+            assertEquals(host.fingerprint, upgraded.first)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun appScopedHostTransitionCompletesDelayedDialWithoutCancelling(): Unit = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val host = FakeRunnerHost(welcome = Welcome(1, "DelayedHost", "0.22.0", "macos"))
+            val secrets = InMemorySecretStore()
+            secrets.putHostKeys(pairKeysFor(host))
+            val dataDir = tempFolder.newFolder("delayed-dial")
+            val localStore = LocalComputerStore(dataDir)
+            localStore.upsertPaired(
+                fingerprint = host.fingerprint,
+                name = "DelayedHost",
+                pairedAt = "2026-12-20T00:00:00Z",
+                lan = DirectEndpoint("192.168.1.50", 41920),
+            )
+            val prefs = PreferencesStore(dataDir)
+            val accountStore = AccountStore(secrets, AccountService(unusedHttp))
+            val dialStarted = CompletableDeferred<Unit>()
+            val allowDialFinish = CompletableDeferred<Unit>()
+            val dialer = object : WebSocketDialer {
+                override suspend fun connect(request: WebSocketDialRequest): WebSocketDialResult {
+                    dialStarted.complete(Unit)
+                    allowDialFinish.await()
+                    return WebSocketDialResult.Connected(host.acceptConnection(scope))
+                }
+            }
+            val hosts = Hosts(secrets, localStore, accountStore, prefs, dialer, scope)
+
+            // Calling requestEnsureOpenHost multiple times does not cancel the in-flight open.
+            val firstJob = hosts.requestEnsureOpenHost()
+            withTimeout(3_000L) { dialStarted.await() }
+            assertEquals(host.fingerprint, hosts.openSessionsHost.value)
+            val secondJob = hosts.requestEnsureOpenHost()
+            assertTrue(firstJob.isActive)
+            assertEquals(firstJob, secondJob)
+
+            allowDialFinish.complete(Unit)
+            firstJob.join()
+            val connected = withTimeout(5_000L) {
+                hosts.activeConnectionState.first { it.second is HostConnectionState.Connected }
+            }
+            assertEquals(host.fingerprint, connected.first)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun failedPairingRestoresPreviousHostAndRepairRespectsDisabledOrTurnedOffPolicy(): Unit = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val hostA = FakeRunnerHost(welcome = Welcome(1, "Host A", "0.22.0", "macos"))
+            val hostB = FakeRunnerHost(welcome = Welcome(1, "Host B", "0.22.0", "linux"))
+            val secretA = makeSecret(0x11)
+            val secretB = makeSecret(0x22)
+            hostA.pairingSecret = secretA.value
+            hostB.pairingSecret = secretB.value
+
+            val secrets = InMemorySecretStore()
+            secrets.putAccountCredential(
+                AccountCredential(
+                    origin = "https://runner.example",
+                    clientId = "client-1",
+                    credential = Secret("rhc_" + "a".repeat(43)),
+                    account = Account("dev", "Dev"),
+                ),
+            )
+            val dataDir = tempFolder.newFolder("pair-rollback")
+            val localStore = LocalComputerStore(dataDir)
+            val prefs = PreferencesStore(dataDir)
+            val accountStore = AccountStore(secrets, AccountService(unusedHttp))
+
+            val failHostB = AtomicBoolean(true)
+            val dialer = object : WebSocketDialer {
+                override suspend fun connect(request: WebSocketDialRequest): WebSocketDialResult = when {
+                    request.url.contains("192.168.1.10") || request.url.contains("host-a.ts.net") ->
+                        WebSocketDialResult.Connected(hostA.acceptConnection(scope))
+                    request.url.contains("192.168.1.20") || request.url.contains("host=202") ->
+                        if (failHostB.get()) WebSocketDialResult.Failed(ConnectException("Refused"), DirectProbeFailureKind.ConnectionRefused)
+                        else WebSocketDialResult.Connected(hostB.acceptConnection(scope))
+                    else -> WebSocketDialResult.Failed(ConnectException("Unknown"), DirectProbeFailureKind.Unreachable)
+                }
+            }
+            val hosts = Hosts(secrets, localStore, accountStore, prefs, dialer, scope)
+
+            // 1. First pairing failure (when no prior host exists) clears openSessionsHost to null.
+            val badFirstLink = PairingLink(hostB.fingerprint, secretB, name = "Host B", lan = "192.168.1.20")
+            assertTrue(hosts.pairWithLink(badFirstLink).isFailure)
+            assertNull(hosts.openSessionsHost.value)
+
+            // 2. Pair Host A successfully.
+            val linkA = PairingLink(
+                fingerprint = hostA.fingerprint,
+                secret = secretA,
+                name = "Host A",
+                lan = "192.168.1.10",
+                tailscale = "host-a.ts.net",
+            )
+            assertTrue(hosts.pairWithLink(linkA).isSuccess)
+            assertEquals(hostA.fingerprint, hosts.openSessionsHost.value)
+            withTimeout(5_000L) {
+                hosts.activeConnectionState.first {
+                    it.first == hostA.fingerprint && it.second is HostConnectionState.Connected
+                }
+            }
+
+            // 3. Failed second link pairing for Host B restores Host A selection & reconnects Host A.
+            assertTrue(hosts.pairWithLink(badFirstLink).isFailure)
+            assertEquals(hostA.fingerprint, hosts.openSessionsHost.value)
+            withTimeout(5_000L) {
+                hosts.activeConnectionState.first {
+                    it.first == hostA.fingerprint && it.second is HostConnectionState.Connected
+                }
+            }
+
+            // 4. Failed second Relay PIN pairing for Host B also restores Host A selection & reconnects Host A.
+            assertTrue(
+                hosts.pairWithRelayPin(
+                    fingerprint = hostB.fingerprint,
+                    relayHostId = "202",
+                    pin = "123456",
+                    origin = "https://runner.example",
+                    displayName = "Host B",
+                ).isFailure,
+            )
+            assertEquals(hostA.fingerprint, hosts.openSessionsHost.value)
+            withTimeout(5_000L) {
+                hosts.activeConnectionState.first {
+                    it.first == hostA.fingerprint && it.second is HostConnectionState.Connected
+                }
+            }
+
+            // 5. Successful re-pair on a Turned-off host saves keys/routes but does NOT keep a live client.
+            hosts.setTurnedOff(hostA.fingerprint, true)
+            assertNull(hosts.activeHostClient())
+            val repairLinkA = PairingLink(
+                fingerprint = hostA.fingerprint,
+                secret = secretA,
+                name = "Host A",
+                lan = "192.168.1.10",
+                tailscale = "host-a.ts.net",
+            )
+            assertTrue(hosts.pairWithLink(repairLinkA).isSuccess)
+            assertTrue(localStore.isTurnedOff(hostA.fingerprint))
+            assertNull(hosts.activeHostClient())
+
+            // 6. Successful re-pair over a disabled LAN route closes LAN and switches to allowed Tailscale.
+            hosts.setTurnedOff(hostA.fingerprint, false)
+            hosts.setRouteEnabled(hostA.fingerprint, RouteKind.Lan, enabled = false)
+            val lanOnlyRepair = PairingLink(
+                fingerprint = hostA.fingerprint,
+                secret = secretA,
+                name = "Host A",
+                lan = "192.168.1.10",
+            )
+            assertTrue(hosts.pairWithLink(lanOnlyRepair).isSuccess)
+            val settled = withTimeout(5_000L) {
+                hosts.activeConnectionState.first {
+                    val conn = it.second as? HostConnectionState.Connected
+                    it.first == hostA.fingerprint && conn != null && conn.route == RouteKind.Tailscale
+                }
+            }
+            assertEquals(RouteKind.Tailscale, (settled.second as HostConnectionState.Connected).route)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun cancelledPairingRestoresPreviousHostWithoutStuckConnecting(): Unit = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val hostA = FakeRunnerHost(welcome = Welcome(1, "Host A", "0.22.0", "macos"))
+            val hostB = FakeRunnerHost(welcome = Welcome(1, "Host B", "0.22.0", "linux"))
+            val secretA = makeSecret(0x31)
+            val secretB = makeSecret(0x32)
+            hostA.pairingSecret = secretA.value
+            hostB.pairingSecret = secretB.value
+
+            val secrets = InMemorySecretStore()
+            val dataDir = tempFolder.newFolder("pair-cancel")
+            val localStore = LocalComputerStore(dataDir)
+            val prefs = PreferencesStore(dataDir)
+            val accountStore = AccountStore(secrets, AccountService(unusedHttp))
+
+            val hostBDialStarted = CompletableDeferred<Unit>()
+            val dialer = object : WebSocketDialer {
+                override suspend fun connect(request: WebSocketDialRequest): WebSocketDialResult {
+                    if (request.url.contains("192.168.1.10")) {
+                        return WebSocketDialResult.Connected(hostA.acceptConnection(scope))
+                    }
+                    hostBDialStarted.complete(Unit)
+                    delay(60_000L)
+                    return WebSocketDialResult.Failed(ConnectException("Timeout"), DirectProbeFailureKind.TimedOut)
+                }
+            }
+            val hosts = Hosts(secrets, localStore, accountStore, prefs, dialer, scope)
+
+            val linkA = PairingLink(hostA.fingerprint, secretA, name = "Host A", lan = "192.168.1.10")
+            assertTrue(hosts.pairWithLink(linkA).isSuccess)
+
+            val linkB = PairingLink(hostB.fingerprint, secretB, name = "Host B", lan = "192.168.1.20")
+            val pairingJob = async { hosts.pairWithLink(linkB) }
+            withTimeout(3_000L) { hostBDialStarted.await() }
+            pairingJob.cancel()
+            runCatching { pairingJob.await() }
+
+            assertEquals(hostA.fingerprint, hosts.openSessionsHost.value)
+            val reconnected = withTimeout(5_000L) {
+                hosts.activeConnectionState.first {
+                    it.first == hostA.fingerprint && it.second is HostConnectionState.Connected
+                }
+            }
+            assertEquals(hostA.fingerprint, reconnected.first)
         } finally {
             scope.cancel()
         }

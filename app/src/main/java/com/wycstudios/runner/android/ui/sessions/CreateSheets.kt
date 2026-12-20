@@ -43,6 +43,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.wycstudios.runner.android.models.companion.Catalog
+import com.wycstudios.runner.android.models.companion.CatalogProject
 import com.wycstudios.runner.android.models.companion.FolderPage
 import com.wycstudios.runner.android.models.companion.Overview
 import com.wycstudios.runner.android.stores.HostStore
@@ -52,6 +53,7 @@ import com.wycstudios.runner.android.ui.components.RunnerCard
 import com.wycstudios.runner.android.ui.components.RunnerDivider
 import com.wycstudios.runner.android.ui.components.RunnerIcons
 import com.wycstudios.runner.android.ui.components.RuntimeMark
+import com.wycstudios.runner.android.ui.navigation.CreateSheetDraft
 import com.wycstudios.runner.android.ui.theme.RunnerThemeTokens
 import kotlinx.coroutines.launch
 
@@ -62,7 +64,8 @@ fun NewChatSheet(
     hostStore: HostStore,
     catalog: Catalog?,
     overview: Overview?,
-    initialRoleId: String? = null,
+    draft: CreateSheetDraft.NewChat,
+    onUpdateDraft: (CreateSheetDraft.NewChat) -> Unit,
     onDismiss: () -> Unit,
     onCreated: (String) -> Unit,
 ) {
@@ -71,47 +74,60 @@ fun NewChatSheet(
     val availableRuntimes = remember(catalog) {
         catalog?.runtimes?.filter { it.available && it.enabled }.orEmpty()
     }
-    val initialRole = remember(catalog, initialRoleId) {
-        initialRoleId?.let { id -> catalog?.roles?.firstOrNull { it.id == id } }
-    }
-    var selectedRoleId by remember { mutableStateOf(initialRoleId) }
-    var selectedRuntime by remember { mutableStateOf(initialRole?.runtime ?: availableRuntimes.firstOrNull()?.name) }
-    val runtimeObj = availableRuntimes.firstOrNull { it.name == selectedRuntime }
-    var selectedModel by remember {
-        mutableStateOf(initialRole?.model ?: runtimeObj?.defaultModel ?: runtimeObj?.models?.firstOrNull()?.value)
-    }
-    var selectedEffort by remember {
-        mutableStateOf(initialRole?.effort ?: runtimeObj?.defaultEffort ?: runtimeObj?.efforts?.firstOrNull()?.value)
-    }
-
     val projectOptions = remember(catalog, overview) {
         val fromCat = catalog?.projects.orEmpty()
         if (fromCat.isNotEmpty()) fromCat else overview?.projects?.map {
-            com.wycstudios.runner.android.models.companion.CatalogProject(it.id, it.name, null)
+            CatalogProject(it.id, it.name, null)
         }.orEmpty()
     }
-    var selectedProjectId by remember { mutableStateOf(projectOptions.firstOrNull()?.id) }
-    var selectedFolder by remember {
-        mutableStateOf(
-            projectOptions.firstOrNull { it.id == selectedProjectId }?.path
-                ?: catalog?.recentFolders?.firstOrNull()
-                ?: "",
-        )
+
+    LaunchedEffect(catalog == null) {
+        if (catalog == null) hostStore.refreshCatalog()
     }
 
-    LaunchedEffect(availableRuntimes, projectOptions) {
-        if (selectedRuntime == null && availableRuntimes.isNotEmpty()) {
-            val first = availableRuntimes.first()
-            selectedRuntime = first.name
-            selectedModel = first.defaultModel ?: first.models.firstOrNull()?.value
-            selectedEffort = first.defaultEffort ?: first.efforts.firstOrNull()?.value
-        }
-        if (selectedProjectId == null && projectOptions.isNotEmpty()) {
-            val first = projectOptions.first()
-            selectedProjectId = first.id
-            if (selectedFolder.isBlank() && !first.path.isNullOrBlank()) {
-                selectedFolder = first.path
+    LaunchedEffect(availableRuntimes, projectOptions, draft.initializedFromCatalog) {
+        if (!draft.initializedFromCatalog && (availableRuntimes.isNotEmpty() || projectOptions.isNotEmpty())) {
+            val initialRole = draft.roleId?.let { id -> catalog?.roles?.firstOrNull { it.id == id } }
+            val resolved = if (initialRole != null) {
+                CreateChatSelectionResolver.applyRole(
+                    runtimes = availableRuntimes,
+                    role = initialRole,
+                    current = ChatSelectionState(draft.runtime, draft.roleId, draft.model, draft.effort),
+                )
+            } else {
+                val rtName = draft.runtime ?: availableRuntimes.firstOrNull()?.name
+                if (rtName != null) {
+                    CreateChatSelectionResolver.applyRuntime(availableRuntimes, rtName, draft.roleId)
+                } else {
+                    ChatSelectionState(draft.runtime, draft.roleId, draft.model, draft.effort)
+                }
             }
+            val proj = draft.projectId?.let { id -> projectOptions.firstOrNull { it.id == id } }
+                ?: projectOptions.firstOrNull()
+            val folder = draft.folder.ifBlank {
+                proj?.path ?: catalog?.recentFolders?.firstOrNull().orEmpty()
+            }
+            onUpdateDraft(
+                draft.copy(
+                    runtime = resolved.runtime,
+                    roleId = resolved.roleId,
+                    model = resolved.model,
+                    effort = resolved.effort,
+                    projectId = proj?.id,
+                    folder = folder,
+                    initializedFromCatalog = true,
+                ),
+            )
+        }
+    }
+
+    val runtimeObj = availableRuntimes.firstOrNull { it.name == draft.runtime }
+    val supportedEfforts = remember(runtimeObj, draft.model) {
+        val modelSupported = runtimeObj?.models?.firstOrNull { it.value == draft.model }?.supportedEfforts
+        if (!modelSupported.isNullOrEmpty()) {
+            runtimeObj.efforts.filter { it.value in modelSupported }
+        } else {
+            runtimeObj?.efforts.orEmpty()
         }
     }
 
@@ -120,13 +136,8 @@ fun NewChatSheet(
     var modelMenu by remember { mutableStateOf(false) }
     var effortMenu by remember { mutableStateOf(false) }
     var projectMenu by remember { mutableStateOf(false) }
-    var browsingFolders by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-
-    LaunchedEffect(catalog == null) {
-        if (catalog == null) hostStore.refreshCatalog()
-    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -134,15 +145,14 @@ fun NewChatSheet(
         containerColor = colors.panel,
         contentColor = colors.fg,
     ) {
-        if (browsingFolders) {
+        if (draft.browsingFolders) {
             HostFolderPickerPanel(
                 hostStore = hostStore,
-                initialPath = selectedFolder.takeIf { it.isNotBlank() },
+                initialPath = draft.folder.takeIf { it.isNotBlank() },
                 recentFolders = catalog?.recentFolders.orEmpty(),
-                onBack = { browsingFolders = false },
+                onBack = { onUpdateDraft(draft.copy(browsingFolders = false)) },
                 onSelect = { path ->
-                    selectedFolder = path
-                    browsingFolders = false
+                    onUpdateDraft(draft.copy(folder = path, browsingFolders = false))
                 },
             )
         } else {
@@ -157,19 +167,19 @@ fun NewChatSheet(
                     title = "New chat",
                     subtitle = "on $hostName",
                     actionLabel = if (busy) "Starting…" else "Start",
-                    actionEnabled = !busy && (selectedRuntime != null || selectedRoleId != null),
+                    actionEnabled = !busy && (draft.runtime != null || draft.roleId != null),
                     onCancel = onDismiss,
                     onAction = {
                         busy = true
                         error = null
                         scope.launch {
                             val res = hostStore.startChat(
-                                role = selectedRoleId,
-                                runtime = selectedRuntime,
-                                model = selectedModel,
-                                effort = selectedEffort,
-                                project = selectedProjectId,
-                                cwd = selectedFolder.trim().takeIf { it.isNotEmpty() },
+                                role = draft.roleId,
+                                runtime = draft.runtime,
+                                model = draft.model,
+                                effort = draft.effort,
+                                project = draft.projectId,
+                                cwd = draft.folder.trim().takeIf { it.isNotEmpty() },
                             )
                             busy = false
                             res.fold(
@@ -184,8 +194,8 @@ fun NewChatSheet(
                     Box {
                         SheetFormRow(
                             label = "Agent",
-                            value = runtimeObj?.label ?: selectedRuntime ?: "Default",
-                            leading = { RuntimeMark(runtime = selectedRuntime, size = 16.dp) },
+                            value = runtimeObj?.label ?: draft.runtime ?: "Default",
+                            leading = { RuntimeMark(runtime = draft.runtime, size = 16.dp) },
                             onClick = { if (availableRuntimes.isNotEmpty()) runtimeMenu = true },
                         )
                         DropdownMenu(
@@ -198,14 +208,23 @@ fun NewChatSheet(
                                     leadingIcon = { RuntimeMark(runtime = rt.name, size = 16.dp) },
                                     text = { Text(rt.label, color = colors.fg) },
                                     trailingIcon = {
-                                        if (rt.name == selectedRuntime) {
+                                        if (rt.name == draft.runtime) {
                                             Icon(RunnerIcons.Check, null, tint = colors.accent, modifier = Modifier.size(16.dp))
                                         }
                                     },
                                     onClick = {
-                                        selectedRuntime = rt.name
-                                        selectedModel = rt.defaultModel ?: rt.models.firstOrNull()?.value
-                                        selectedEffort = rt.defaultEffort ?: rt.efforts.firstOrNull()?.value
+                                        val next = CreateChatSelectionResolver.applyRuntime(
+                                            runtimes = availableRuntimes,
+                                            runtimeName = rt.name,
+                                            roleId = draft.roleId,
+                                        )
+                                        onUpdateDraft(
+                                            draft.copy(
+                                                runtime = next.runtime,
+                                                model = next.model,
+                                                effort = next.effort,
+                                            ),
+                                        )
                                         runtimeMenu = false
                                     },
                                 )
@@ -216,7 +235,7 @@ fun NewChatSheet(
                     RunnerDivider()
 
                     val roles = catalog?.roles.orEmpty()
-                    val roleObj = roles.firstOrNull { it.id == selectedRoleId }
+                    val roleObj = roles.firstOrNull { it.id == draft.roleId }
                     Box {
                         SheetFormRow(
                             label = "Role",
@@ -232,7 +251,7 @@ fun NewChatSheet(
                             DropdownMenuItem(
                                 text = { Text("None", color = colors.fg2) },
                                 onClick = {
-                                    selectedRoleId = null
+                                    onUpdateDraft(draft.copy(roleId = null))
                                     roleMenu = false
                                 },
                             )
@@ -241,10 +260,24 @@ fun NewChatSheet(
                                     leadingIcon = { RoleAvatar(seed = r.handle.ifBlank { r.name }, size = 18.dp) },
                                     text = { Text(r.name, color = colors.fg) },
                                     onClick = {
-                                        selectedRoleId = r.id
-                                        if (r.runtime.isNotBlank()) selectedRuntime = r.runtime
-                                        if (!r.model.isNullOrBlank()) selectedModel = r.model
-                                        if (!r.effort.isNullOrBlank()) selectedEffort = r.effort
+                                        val next = CreateChatSelectionResolver.applyRole(
+                                            runtimes = availableRuntimes,
+                                            role = r,
+                                            current = ChatSelectionState(
+                                                runtime = draft.runtime,
+                                                roleId = draft.roleId,
+                                                model = draft.model,
+                                                effort = draft.effort,
+                                            ),
+                                        )
+                                        onUpdateDraft(
+                                            draft.copy(
+                                                roleId = next.roleId,
+                                                runtime = next.runtime,
+                                                model = next.model,
+                                                effort = next.effort,
+                                            ),
+                                        )
                                         roleMenu = false
                                     },
                                 )
@@ -254,7 +287,9 @@ fun NewChatSheet(
 
                     if (!runtimeObj?.models.isNullOrEmpty()) {
                         RunnerDivider()
-                        val modelLabel = runtimeObj!!.models.firstOrNull { it.value == selectedModel }?.label ?: selectedModel ?: "Default"
+                        val modelLabel = runtimeObj!!.models.firstOrNull { it.value == draft.model }?.label
+                            ?: draft.model
+                            ?: "Default"
                         Box {
                             SheetFormRow(
                                 label = "Model",
@@ -270,7 +305,12 @@ fun NewChatSheet(
                                     DropdownMenuItem(
                                         text = { Text(opt.label, color = colors.fg) },
                                         onClick = {
-                                            selectedModel = opt.value
+                                            val nextEffort = CreateChatSelectionResolver.applyModel(
+                                                runtime = runtimeObj,
+                                                modelValue = opt.value,
+                                                currentEffort = draft.effort,
+                                            )
+                                            onUpdateDraft(draft.copy(model = opt.value, effort = nextEffort))
                                             modelMenu = false
                                         },
                                     )
@@ -279,9 +319,11 @@ fun NewChatSheet(
                         }
                     }
 
-                    if (!runtimeObj?.efforts.isNullOrEmpty()) {
+                    if (supportedEfforts.isNotEmpty()) {
                         RunnerDivider()
-                        val effortLabel = runtimeObj!!.efforts.firstOrNull { it.value == selectedEffort }?.label ?: selectedEffort ?: "Default"
+                        val effortLabel = supportedEfforts.firstOrNull { it.value == draft.effort }?.label
+                            ?: draft.effort
+                            ?: "Default"
                         Box {
                             SheetFormRow(
                                 label = "Effort",
@@ -293,11 +335,11 @@ fun NewChatSheet(
                                 onDismissRequest = { effortMenu = false },
                                 containerColor = colors.panel,
                             ) {
-                                for (opt in runtimeObj.efforts) {
+                                for (opt in supportedEfforts) {
                                     DropdownMenuItem(
                                         text = { Text(opt.label, color = colors.fg) },
                                         onClick = {
-                                            selectedEffort = opt.value
+                                            onUpdateDraft(draft.copy(effort = opt.value))
                                             effortMenu = false
                                         },
                                     )
@@ -308,7 +350,7 @@ fun NewChatSheet(
                 }
 
                 RunnerCard(backgroundColor = colors.bg) {
-                    val projectObj = projectOptions.firstOrNull { it.id == selectedProjectId }
+                    val projectObj = projectOptions.firstOrNull { it.id == draft.projectId }
                     Box {
                         SheetFormRow(
                             label = "Project",
@@ -323,7 +365,7 @@ fun NewChatSheet(
                             DropdownMenuItem(
                                 text = { Text("None", color = colors.fg2) },
                                 onClick = {
-                                    selectedProjectId = null
+                                    onUpdateDraft(draft.copy(projectId = null))
                                     projectMenu = false
                                 },
                             )
@@ -331,8 +373,12 @@ fun NewChatSheet(
                                 DropdownMenuItem(
                                     text = { Text(p.name, color = colors.fg) },
                                     onClick = {
-                                        selectedProjectId = p.id
-                                        if (!p.path.isNullOrBlank()) selectedFolder = p.path
+                                        onUpdateDraft(
+                                            draft.copy(
+                                                projectId = p.id,
+                                                folder = if (!p.path.isNullOrBlank()) p.path else draft.folder,
+                                            ),
+                                        )
                                         projectMenu = false
                                     },
                                 )
@@ -342,8 +388,8 @@ fun NewChatSheet(
                     RunnerDivider()
                     SheetFormRow(
                         label = "Folder",
-                        value = selectedFolder.ifBlank { "Choose folder…" },
-                        onClick = { browsingFolders = true },
+                        value = draft.folder.ifBlank { "Choose folder…" },
+                        onClick = { onUpdateDraft(draft.copy(browsingFolders = true)) },
                     )
                 }
 
@@ -363,7 +409,8 @@ fun NewMissionSheet(
     hostStore: HostStore,
     catalog: Catalog?,
     overview: Overview?,
-    initialCrewId: String? = null,
+    draft: CreateSheetDraft.NewMission,
+    onUpdateDraft: (CreateSheetDraft.NewMission) -> Unit,
     onDismiss: () -> Unit,
     onCreated: (String) -> Unit,
 ) {
@@ -373,43 +420,37 @@ fun NewMissionSheet(
     val projectOptions = remember(catalog, overview) {
         val fromCat = catalog?.projects.orEmpty()
         if (fromCat.isNotEmpty()) fromCat else overview?.projects?.map {
-            com.wycstudios.runner.android.models.companion.CatalogProject(it.id, it.name, null)
+            CatalogProject(it.id, it.name, null)
         }.orEmpty()
     }
-
-    var selectedCrewId by remember { mutableStateOf(initialCrewId ?: crews.firstOrNull()?.id) }
-    var title by remember { mutableStateOf("") }
-    var goal by remember { mutableStateOf("") }
-    var selectedProjectId by remember { mutableStateOf(projectOptions.firstOrNull()?.id) }
-    var selectedFolder by remember {
-        mutableStateOf(
-            projectOptions.firstOrNull { it.id == selectedProjectId }?.path
-                ?: catalog?.recentFolders?.firstOrNull()
-                ?: "",
-        )
-    }
-
-    LaunchedEffect(crews, projectOptions) {
-        if (selectedCrewId == null && crews.isNotEmpty()) {
-            selectedCrewId = crews.first().id
-        }
-        if (selectedProjectId == null && projectOptions.isNotEmpty()) {
-            val first = projectOptions.first()
-            selectedProjectId = first.id
-            if (selectedFolder.isBlank() && !first.path.isNullOrBlank()) {
-                selectedFolder = first.path
-            }
-        }
-    }
-    var crewMenu by remember { mutableStateOf(false) }
-    var projectMenu by remember { mutableStateOf(false) }
-    var browsingFolders by remember { mutableStateOf(false) }
-    var busy by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(catalog == null) {
         if (catalog == null) hostStore.refreshCatalog()
     }
+
+    LaunchedEffect(crews, projectOptions, draft.initializedFromCatalog) {
+        if (!draft.initializedFromCatalog && (crews.isNotEmpty() || projectOptions.isNotEmpty())) {
+            val crewId = draft.crewId ?: crews.firstOrNull()?.id
+            val proj = draft.projectId?.let { id -> projectOptions.firstOrNull { it.id == id } }
+                ?: projectOptions.firstOrNull()
+            val folder = draft.folder.ifBlank {
+                proj?.path ?: catalog?.recentFolders?.firstOrNull().orEmpty()
+            }
+            onUpdateDraft(
+                draft.copy(
+                    crewId = crewId,
+                    projectId = proj?.id,
+                    folder = folder,
+                    initializedFromCatalog = true,
+                ),
+            )
+        }
+    }
+
+    var crewMenu by remember { mutableStateOf(false) }
+    var projectMenu by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -417,15 +458,14 @@ fun NewMissionSheet(
         containerColor = colors.panel,
         contentColor = colors.fg,
     ) {
-        if (browsingFolders) {
+        if (draft.browsingFolders) {
             HostFolderPickerPanel(
                 hostStore = hostStore,
-                initialPath = selectedFolder.takeIf { it.isNotBlank() },
+                initialPath = draft.folder.takeIf { it.isNotBlank() },
                 recentFolders = catalog?.recentFolders.orEmpty(),
-                onBack = { browsingFolders = false },
-                onSelect = {
-                    selectedFolder = it
-                    browsingFolders = false
+                onBack = { onUpdateDraft(draft.copy(browsingFolders = false)) },
+                onSelect = { path ->
+                    onUpdateDraft(draft.copy(folder = path, browsingFolders = false))
                 },
             )
         } else {
@@ -440,19 +480,19 @@ fun NewMissionSheet(
                     title = "New mission",
                     subtitle = "on $hostName",
                     actionLabel = if (busy) "Starting…" else "Start",
-                    actionEnabled = !busy && selectedCrewId != null && title.isNotBlank(),
+                    actionEnabled = !busy && draft.crewId != null && draft.title.isNotBlank(),
                     onCancel = onDismiss,
                     onAction = {
-                        val crew = selectedCrewId ?: return@SheetHeaderBar
+                        val crew = draft.crewId ?: return@SheetHeaderBar
                         busy = true
                         error = null
                         scope.launch {
                             val res = hostStore.startMission(
                                 crew = crew,
-                                title = title.trim(),
-                                goal = goal.trim().takeIf { it.isNotEmpty() },
-                                project = selectedProjectId,
-                                cwd = selectedFolder.trim().takeIf { it.isNotEmpty() },
+                                title = draft.title.trim(),
+                                goal = draft.goal.trim().takeIf { it.isNotEmpty() },
+                                project = draft.projectId,
+                                cwd = draft.folder.trim().takeIf { it.isNotEmpty() },
                             )
                             busy = false
                             res.fold(
@@ -463,7 +503,7 @@ fun NewMissionSheet(
                     },
                 )
 
-                val crewObj = crews.firstOrNull { it.id == selectedCrewId }
+                val crewObj = crews.firstOrNull { it.id == draft.crewId }
                 RunnerCard(backgroundColor = colors.bg) {
                     Box {
                         SheetFormRow(
@@ -486,7 +526,7 @@ fun NewMissionSheet(
                                     },
                                     text = { Text(c.name, color = colors.fg) },
                                     onClick = {
-                                        selectedCrewId = c.id
+                                        onUpdateDraft(draft.copy(crewId = c.id))
                                         crewMenu = false
                                     },
                                 )
@@ -496,8 +536,8 @@ fun NewMissionSheet(
                 }
 
                 OutlinedTextField(
-                    value = title,
-                    onValueChange = { title = it },
+                    value = draft.title,
+                    onValueChange = { onUpdateDraft(draft.copy(title = it)) },
                     label = { Text("Mission title") },
                     singleLine = true,
                     colors = OutlinedTextFieldDefaults.colors(
@@ -509,8 +549,8 @@ fun NewMissionSheet(
                 )
 
                 OutlinedTextField(
-                    value = goal,
-                    onValueChange = { goal = it },
+                    value = draft.goal,
+                    onValueChange = { onUpdateDraft(draft.copy(goal = it)) },
                     label = { Text("Goal (optional)") },
                     minLines = 2,
                     maxLines = 4,
@@ -523,7 +563,7 @@ fun NewMissionSheet(
                 )
 
                 RunnerCard(backgroundColor = colors.bg) {
-                    val projectObj = projectOptions.firstOrNull { it.id == selectedProjectId }
+                    val projectObj = projectOptions.firstOrNull { it.id == draft.projectId }
                     Box {
                         SheetFormRow(
                             label = "Project",
@@ -538,7 +578,7 @@ fun NewMissionSheet(
                             DropdownMenuItem(
                                 text = { Text("None", color = colors.fg2) },
                                 onClick = {
-                                    selectedProjectId = null
+                                    onUpdateDraft(draft.copy(projectId = null))
                                     projectMenu = false
                                 },
                             )
@@ -546,8 +586,12 @@ fun NewMissionSheet(
                                 DropdownMenuItem(
                                     text = { Text(p.name, color = colors.fg) },
                                     onClick = {
-                                        selectedProjectId = p.id
-                                        if (!p.path.isNullOrBlank()) selectedFolder = p.path
+                                        onUpdateDraft(
+                                            draft.copy(
+                                                projectId = p.id,
+                                                folder = if (!p.path.isNullOrBlank()) p.path else draft.folder,
+                                            ),
+                                        )
                                         projectMenu = false
                                     },
                                 )
@@ -557,8 +601,8 @@ fun NewMissionSheet(
                     RunnerDivider()
                     SheetFormRow(
                         label = "Folder",
-                        value = selectedFolder.ifBlank { "Choose folder…" },
-                        onClick = { browsingFolders = true },
+                        value = draft.folder.ifBlank { "Choose folder…" },
+                        onClick = { onUpdateDraft(draft.copy(browsingFolders = true)) },
                     )
                 }
 
@@ -578,6 +622,8 @@ fun NewTerminalSheet(
     hostStore: HostStore,
     catalog: Catalog?,
     overview: Overview?,
+    draft: CreateSheetDraft.NewTerminal,
+    onUpdateDraft: (CreateSheetDraft.NewTerminal) -> Unit,
     onDismiss: () -> Unit,
     onCreated: (String) -> Unit,
 ) {
@@ -586,28 +632,28 @@ fun NewTerminalSheet(
     val projectOptions = remember(catalog, overview) {
         val fromCat = catalog?.projects.orEmpty()
         if (fromCat.isNotEmpty()) fromCat else overview?.projects?.map {
-            com.wycstudios.runner.android.models.companion.CatalogProject(it.id, it.name, null)
+            CatalogProject(it.id, it.name, null)
         }.orEmpty()
     }
-    var selectedProjectId by remember { mutableStateOf(projectOptions.firstOrNull()?.id) }
-    var selectedFolder by remember {
-        mutableStateOf(
-            projectOptions.firstOrNull { it.id == selectedProjectId }?.path
-                ?: catalog?.recentFolders?.firstOrNull()
-                ?: "",
-        )
-    }
-    LaunchedEffect(projectOptions) {
-        if (selectedProjectId == null && projectOptions.isNotEmpty()) {
-            val first = projectOptions.first()
-            selectedProjectId = first.id
-            if (selectedFolder.isBlank() && !first.path.isNullOrBlank()) {
-                selectedFolder = first.path
+
+    LaunchedEffect(projectOptions, draft.initializedFromCatalog) {
+        if (!draft.initializedFromCatalog && projectOptions.isNotEmpty()) {
+            val proj = draft.projectId?.let { id -> projectOptions.firstOrNull { it.id == id } }
+                ?: projectOptions.firstOrNull()
+            val folder = draft.folder.ifBlank {
+                proj?.path ?: catalog?.recentFolders?.firstOrNull().orEmpty()
             }
+            onUpdateDraft(
+                draft.copy(
+                    projectId = proj?.id,
+                    folder = folder,
+                    initializedFromCatalog = true,
+                ),
+            )
         }
     }
+
     var projectMenu by remember { mutableStateOf(false) }
-    var browsingFolders by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
 
@@ -617,15 +663,14 @@ fun NewTerminalSheet(
         containerColor = colors.panel,
         contentColor = colors.fg,
     ) {
-        if (browsingFolders) {
+        if (draft.browsingFolders) {
             HostFolderPickerPanel(
                 hostStore = hostStore,
-                initialPath = selectedFolder.takeIf { it.isNotBlank() },
+                initialPath = draft.folder.takeIf { it.isNotBlank() },
                 recentFolders = catalog?.recentFolders.orEmpty(),
-                onBack = { browsingFolders = false },
-                onSelect = {
-                    selectedFolder = it
-                    browsingFolders = false
+                onBack = { onUpdateDraft(draft.copy(browsingFolders = false)) },
+                onSelect = { path ->
+                    onUpdateDraft(draft.copy(folder = path, browsingFolders = false))
                 },
             )
         } else {
@@ -646,8 +691,8 @@ fun NewTerminalSheet(
                         error = null
                         scope.launch {
                             val res = hostStore.startShell(
-                                project = selectedProjectId,
-                                cwd = selectedFolder.trim().takeIf { it.isNotEmpty() },
+                                project = draft.projectId,
+                                cwd = draft.folder.trim().takeIf { it.isNotEmpty() },
                             )
                             busy = false
                             res.fold(
@@ -659,7 +704,7 @@ fun NewTerminalSheet(
                 )
 
                 RunnerCard(backgroundColor = colors.bg) {
-                    val projectObj = projectOptions.firstOrNull { it.id == selectedProjectId }
+                    val projectObj = projectOptions.firstOrNull { it.id == draft.projectId }
                     Box {
                         SheetFormRow(
                             label = "Project",
@@ -674,7 +719,7 @@ fun NewTerminalSheet(
                             DropdownMenuItem(
                                 text = { Text("None", color = colors.fg2) },
                                 onClick = {
-                                    selectedProjectId = null
+                                    onUpdateDraft(draft.copy(projectId = null))
                                     projectMenu = false
                                 },
                             )
@@ -682,8 +727,12 @@ fun NewTerminalSheet(
                                 DropdownMenuItem(
                                     text = { Text(p.name, color = colors.fg) },
                                     onClick = {
-                                        selectedProjectId = p.id
-                                        if (!p.path.isNullOrBlank()) selectedFolder = p.path
+                                        onUpdateDraft(
+                                            draft.copy(
+                                                projectId = p.id,
+                                                folder = if (!p.path.isNullOrBlank()) p.path else draft.folder,
+                                            ),
+                                        )
                                         projectMenu = false
                                     },
                                 )
@@ -693,8 +742,8 @@ fun NewTerminalSheet(
                     RunnerDivider()
                     SheetFormRow(
                         label = "Folder",
-                        value = selectedFolder.ifBlank { "Host default" },
-                        onClick = { browsingFolders = true },
+                        value = draft.folder.ifBlank { "Host default" },
+                        onClick = { onUpdateDraft(draft.copy(browsingFolders = true)) },
                     )
                 }
 
@@ -713,14 +762,13 @@ fun NewProjectSheet(
     hostName: String,
     hostStore: HostStore,
     catalog: Catalog?,
+    draft: CreateSheetDraft.NewProject,
+    onUpdateDraft: (CreateSheetDraft.NewProject) -> Unit,
     onDismiss: () -> Unit,
     onCreated: (String) -> Unit,
 ) {
     val colors = RunnerThemeTokens.colors
     val scope = rememberCoroutineScope()
-    var name by remember { mutableStateOf("") }
-    var selectedFolder by remember { mutableStateOf("") }
-    var browsingFolders by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
 
@@ -730,18 +778,19 @@ fun NewProjectSheet(
         containerColor = colors.panel,
         contentColor = colors.fg,
     ) {
-        if (browsingFolders) {
+        if (draft.browsingFolders) {
             HostFolderPickerPanel(
                 hostStore = hostStore,
-                initialPath = selectedFolder.takeIf { it.isNotBlank() },
+                initialPath = draft.folder.takeIf { it.isNotBlank() },
                 recentFolders = catalog?.recentFolders.orEmpty(),
-                onBack = { browsingFolders = false },
+                onBack = { onUpdateDraft(draft.copy(browsingFolders = false)) },
                 onSelect = { path ->
-                    selectedFolder = path
-                    if (name.isBlank()) {
-                        name = path.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\')
+                    val inferredName = if (draft.name.isBlank()) {
+                        path.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\')
+                    } else {
+                        draft.name
                     }
-                    browsingFolders = false
+                    onUpdateDraft(draft.copy(name = inferredName, folder = path, browsingFolders = false))
                 },
             )
         } else {
@@ -755,15 +804,15 @@ fun NewProjectSheet(
                     title = "New project",
                     subtitle = "on $hostName",
                     actionLabel = if (busy) "Creating…" else "Create",
-                    actionEnabled = !busy && name.trim().isNotEmpty(),
+                    actionEnabled = !busy && draft.name.trim().isNotEmpty(),
                     onCancel = onDismiss,
                     onAction = {
                         busy = true
                         error = null
                         scope.launch {
                             val res = hostStore.createProject(
-                                name = name.trim(),
-                                path = selectedFolder.trim().takeIf { it.isNotEmpty() },
+                                name = draft.name.trim(),
+                                path = draft.folder.trim().takeIf { it.isNotEmpty() },
                             )
                             busy = false
                             res.fold(
@@ -775,8 +824,8 @@ fun NewProjectSheet(
                 )
 
                 OutlinedTextField(
-                    value = name,
-                    onValueChange = { name = it },
+                    value = draft.name,
+                    onValueChange = { onUpdateDraft(draft.copy(name = it)) },
                     label = { Text("Project name") },
                     singleLine = true,
                     colors = OutlinedTextFieldDefaults.colors(
@@ -790,8 +839,8 @@ fun NewProjectSheet(
                 RunnerCard(backgroundColor = colors.bg) {
                     SheetFormRow(
                         label = "Folder",
-                        value = selectedFolder.ifBlank { "Choose host folder…" },
-                        onClick = { browsingFolders = true },
+                        value = draft.folder.ifBlank { "Choose host folder…" },
+                        onClick = { onUpdateDraft(draft.copy(browsingFolders = true)) },
                     )
                 }
 
@@ -882,6 +931,7 @@ private fun HostFolderPickerPanel(
 
         val curPage = page
         if (curPage != null) {
+            val uniqueFolders = remember(curPage.folders) { curPage.folders.distinct() }
             LazyColumn(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -892,7 +942,7 @@ private fun HostFolderPickerPanel(
             ) {
                 val parentPath = curPage.parent
                 if (parentPath != null) {
-                    item(key = "parent") {
+                    item(key = "nav:parent") {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -906,7 +956,7 @@ private fun HostFolderPickerPanel(
                         }
                     }
                 }
-                items(curPage.folders, key = { it }) { folder ->
+                items(uniqueFolders, key = { folder -> "folder:$folder" }) { folder ->
                     val childPath = if (curPage.path.endsWith('/') || curPage.path.endsWith('\\')) {
                         curPage.path + folder
                     } else {
@@ -954,22 +1004,29 @@ private fun SheetHeaderBar(
         modifier = Modifier
             .fillMaxWidth()
             .padding(bottom = 4.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
             text = "Cancel",
             style = MaterialTheme.typography.titleSmall,
             color = colors.fg2,
+            maxLines = 1,
+            softWrap = false,
             modifier = Modifier
                 .clickable(onClick = onCancel)
                 .padding(vertical = 6.dp, horizontal = 4.dp),
         )
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Column(
+            modifier = Modifier.weight(1f),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
             Text(
                 text = title,
                 style = MaterialTheme.typography.titleMedium,
                 color = colors.fg,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
             Text(
                 text = subtitle,
@@ -983,6 +1040,8 @@ private fun SheetHeaderBar(
             text = actionLabel,
             style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
             color = if (actionEnabled) colors.accent else colors.fg3,
+            maxLines = 1,
+            softWrap = false,
             modifier = Modifier
                 .clickable(enabled = actionEnabled, onClick = onAction)
                 .padding(vertical = 6.dp, horizontal = 4.dp),
@@ -1012,6 +1071,7 @@ private fun SheetFormRow(
             color = colors.fg2,
         )
         Row(
+            modifier = Modifier.weight(1f, fill = false),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {

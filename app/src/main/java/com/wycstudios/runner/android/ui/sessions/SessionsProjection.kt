@@ -5,6 +5,7 @@ import com.wycstudios.runner.android.models.companion.ActionTarget
 import com.wycstudios.runner.android.models.companion.Catalog
 import com.wycstudios.runner.android.models.companion.CatalogCrew
 import com.wycstudios.runner.android.models.companion.CatalogRole
+import com.wycstudios.runner.android.models.companion.CatalogRuntime
 import com.wycstudios.runner.android.models.companion.Checkout
 import com.wycstudios.runner.android.models.companion.Mission
 import com.wycstudios.runner.android.models.companion.MissionPhase
@@ -49,11 +50,13 @@ sealed interface SessionListItem {
     val status: Status
     val unread: Boolean
     val pinned: Boolean
+    val isStoppedForAction: Boolean
     val actionTarget: ActionTarget
 
     data class TabRow(
         val tabId: String,
         val primarySessionId: String?,
+        val primarySessionStatus: Status,
         override val title: String,
         override val projectId: String?,
         override val projectName: String?,
@@ -71,6 +74,8 @@ sealed interface SessionListItem {
         override val actionTarget: ActionTarget,
     ) : SessionListItem {
         override val key: String = "tab:$tabId"
+        override val isStoppedForAction: Boolean
+            get() = primarySessionStatus.effective() == Status.Stopped
     }
 
     data class MissionRow(
@@ -84,6 +89,8 @@ sealed interface SessionListItem {
         override val status: Status = mission.status
         override val unread: Boolean = mission.unread
         override val pinned: Boolean = mission.pinned
+        override val isStoppedForAction: Boolean
+            get() = !mission.running
         override val actionTarget: ActionTarget = mission.actionTarget
     }
 }
@@ -104,6 +111,7 @@ data class ProjectsProjection(
 )
 
 data class ActiveProjection(
+    val pinned: List<SessionListItem>,
     val active: List<SessionListItem>,
     val terminals: List<SessionListItem.TabRow>,
 )
@@ -117,6 +125,82 @@ data class SearchProjection(
     val results: List<SearchResultItem>,
     val totalCount: Int,
 )
+
+data class ChatSelectionState(
+    val runtime: String?,
+    val roleId: String?,
+    val model: String?,
+    val effort: String?,
+)
+
+object CreateChatSelectionResolver {
+    fun applyRuntime(
+        runtimes: List<CatalogRuntime>,
+        runtimeName: String,
+        roleId: String?,
+    ): ChatSelectionState {
+        val rt = runtimes.firstOrNull { it.name == runtimeName }
+        val model = rt?.defaultModel ?: rt?.models?.firstOrNull()?.value
+        val effort = resolveCompatibleEffort(rt, model, rt?.defaultEffort ?: rt?.efforts?.firstOrNull()?.value)
+        return ChatSelectionState(
+            runtime = runtimeName,
+            roleId = roleId,
+            model = model,
+            effort = effort,
+        )
+    }
+
+    fun applyRole(
+        runtimes: List<CatalogRuntime>,
+        role: CatalogRole?,
+        current: ChatSelectionState,
+    ): ChatSelectionState {
+        if (role == null) {
+            return current.copy(roleId = null)
+        }
+        val targetRuntimeName = role.runtime.takeIf { it.isNotBlank() } ?: current.runtime
+        val targetRuntime = runtimes.firstOrNull { it.name == targetRuntimeName }
+        val runtimeChanged = targetRuntimeName != current.runtime
+        val nextModel = when {
+            !role.model.isNullOrBlank() -> role.model
+            runtimeChanged -> targetRuntime?.defaultModel ?: targetRuntime?.models?.firstOrNull()?.value
+            else -> current.model ?: targetRuntime?.defaultModel ?: targetRuntime?.models?.firstOrNull()?.value
+        }
+        val candidateEffort = when {
+            !role.effort.isNullOrBlank() -> role.effort
+            runtimeChanged -> targetRuntime?.defaultEffort ?: targetRuntime?.efforts?.firstOrNull()?.value
+            else -> current.effort ?: targetRuntime?.defaultEffort ?: targetRuntime?.efforts?.firstOrNull()?.value
+        }
+        val nextEffort = resolveCompatibleEffort(targetRuntime, nextModel, candidateEffort)
+        return ChatSelectionState(
+            runtime = targetRuntimeName,
+            roleId = role.id,
+            model = nextModel,
+            effort = nextEffort,
+        )
+    }
+
+    fun applyModel(
+        runtime: CatalogRuntime?,
+        modelValue: String,
+        currentEffort: String?,
+    ): String? = resolveCompatibleEffort(runtime, modelValue, currentEffort)
+
+    private fun resolveCompatibleEffort(
+        runtime: CatalogRuntime?,
+        modelValue: String?,
+        preferredEffort: String?,
+    ): String? {
+        if (runtime == null) return preferredEffort
+        val modelOpt = runtime.models.firstOrNull { it.value == modelValue }
+        val supported = modelOpt?.supportedEfforts?.takeIf { it.isNotEmpty() }
+            ?: runtime.efforts.map { it.value }.takeIf { it.isNotEmpty() }
+            ?: return null
+        if (preferredEffort != null && preferredEffort in supported) return preferredEffort
+        if (runtime.defaultEffort != null && runtime.defaultEffort in supported) return runtime.defaultEffort
+        return supported.firstOrNull()
+    }
+}
 
 object SessionsProjector {
     /**
@@ -240,12 +324,20 @@ object SessionsProjector {
     }
 
     /**
-     * Single-pass projection for the `Active` view: separates live chats/missions from active
-     * shell terminals while preserving linked-mission rollups.
+     * Single-pass projection for the `Active` view: preserves the dedicated `Pinned` section in
+     * sidebar pinned order without duplicating items into `Active` or `Terminals`.
      */
     fun projectActive(overview: Overview): ActiveProjection {
         val projectNames = HashMap<String, String>(overview.projects.size)
         for (p in overview.projects) projectNames[p.id] = p.name
+
+        val sidebarPos = HashMap<Pair<SidebarNodeKind, String>, Long>()
+        val pinnedPos = HashMap<Pair<SidebarNodeKind, String>, Long>()
+        overview.sidebar?.forEach { node ->
+            val kind = node.kind.effective()
+            sidebarPos[kind to node.id] = node.position
+            node.pinnedPosition?.let { pinnedPos[kind to node.id] = it }
+        }
 
         val sessionToTabId = HashMap<String, String>(overview.tabs.size * 2)
         for (tab in overview.tabs) {
@@ -255,7 +347,7 @@ object SessionsProjector {
         }
 
         val linkedByTabId = HashMap<String, MutableList<MissionItem>>()
-        val standaloneActiveMissions = ArrayList<SessionListItem>()
+        val standaloneMissions = ArrayList<MissionItem>()
         for (mission in overview.missions) {
             val item = mission.toMissionItem(overview.sessions, projectNames)
             val isActive = item.running ||
@@ -263,35 +355,57 @@ object SessionsProjector {
                 item.status.effective() == Status.Working ||
                 item.status.effective() == Status.Error ||
                 item.unread
-            if (!isActive) continue
+            if (!isActive && !item.pinned) continue
             val linkedSession = mission.linkedChat?.takeIf { !it.archived }?.sessionId
             val parentTabId = linkedSession?.let { sessionToTabId[it] }
             if (parentTabId != null) {
                 linkedByTabId.getOrPut(parentTabId) { ArrayList() }.add(item)
             } else {
-                standaloneActiveMissions.add(SessionListItem.MissionRow(item))
+                standaloneMissions.add(item)
             }
         }
 
+        val pinnedEntries = ArrayList<Pair<Long, SessionListItem>>()
         val active = ArrayList<SessionListItem>()
         val terminals = ArrayList<SessionListItem.TabRow>()
 
-        for (tab in overview.tabs) {
+        overview.tabs.forEachIndexed { idx, tab ->
             val linked = linkedByTabId[tab.id].orEmpty()
             val row = tab.toTabRow(overview.sessions, projectNames, linked)
+            val key = SidebarNodeKind.Tab to tab.id
+            if (row.pinned) {
+                val pOrder = pinnedPos[key] ?: sidebarPos[key] ?: idx.toLong()
+                pinnedEntries.add(pOrder to row)
+                return@forEachIndexed
+            }
             val eff = row.status.effective()
             val isLive = eff != Status.Stopped || row.unread || linked.isNotEmpty()
-            if (!isLive) continue
+            if (!isLive) return@forEachIndexed
             if (row.kind.effective() == SessionKind.Shell) {
                 terminals.add(row)
             } else {
                 active.add(row)
             }
         }
-        active.addAll(standaloneActiveMissions)
 
+        standaloneMissions.forEachIndexed { idx, mission ->
+            val row = SessionListItem.MissionRow(mission)
+            val key = SidebarNodeKind.Mission to mission.id
+            if (row.pinned) {
+                val pOrder = pinnedPos[key] ?: sidebarPos[key] ?: (overview.tabs.size + idx).toLong()
+                pinnedEntries.add(pOrder to row)
+            } else {
+                active.add(row)
+            }
+        }
+
+        pinnedEntries.sortBy { it.first }
         active.sortBy { statusSortRank(it.status, it.unread) }
-        return ActiveProjection(active = active, terminals = terminals)
+        return ActiveProjection(
+            pinned = pinnedEntries.map { it.second },
+            active = active,
+            terminals = terminals,
+        )
     }
 
     /**
@@ -371,6 +485,7 @@ object SessionsProjector {
         val tabSessions = sessionIds.mapNotNull { sessions[it] }
         val primaryId = sessionIds.firstOrNull()
         val primary = primaryId?.let { sessions[it] }
+        val primaryStatus = primary?.status?.status ?: Status.Idle
         val effectiveStatus = pickWorstStatus(tabSessions.map { it.status.status }) ?: Status.Idle
         val anyUnread = tabSessions.any { it.status.unread }
         val branch = (primary?.checkout as? Checkout.Git)?.branch
@@ -379,6 +494,7 @@ object SessionsProjector {
         return SessionListItem.TabRow(
             tabId = id,
             primarySessionId = primaryId,
+            primarySessionStatus = primaryStatus,
             title = displayTitle,
             projectId = project,
             projectName = project?.let { projectNames[it] },

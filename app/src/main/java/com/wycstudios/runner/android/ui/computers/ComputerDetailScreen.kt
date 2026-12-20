@@ -1,5 +1,7 @@
 package com.wycstudios.runner.android.ui.computers
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -50,6 +52,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import com.wycstudios.runner.android.models.DEFAULT_DIRECT_PORT
 import com.wycstudios.runner.android.models.DirectEndpoint
 import com.wycstudios.runner.android.models.DirectEndpointTestResult
@@ -68,6 +71,7 @@ import com.wycstudios.runner.android.ui.components.RunnerSwitch
 import com.wycstudios.runner.android.ui.components.RunnerTopBar
 import com.wycstudios.runner.android.ui.components.platformIcon
 import com.wycstudios.runner.android.ui.onboarding.ExternalLinks
+import com.wycstudios.runner.android.ui.permissions.LocalNetworkPermission
 import com.wycstudios.runner.android.ui.theme.RunnerThemeTokens
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
@@ -98,6 +102,28 @@ fun ComputerDetailScreen(
     var confirmForget by remember { mutableStateOf(false) }
     var forgetError by remember { mutableStateOf<String?>(null) }
     var copiedFingerprint by remember { mutableStateOf(false) }
+    var hasLanGrant by remember { mutableStateOf(LocalNetworkPermission.hasGrant(context)) }
+    var askedLanPermission by remember { mutableStateOf(false) }
+
+    val lanPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        askedLanPermission = true
+        hasLanGrant = granted
+        if (granted) {
+            hosts.requestOnLocalNetworkPermissionGranted()
+        }
+    }
+
+    LifecycleResumeEffect(Unit) {
+        val prev = hasLanGrant
+        val now = LocalNetworkPermission.hasGrant(context)
+        hasLanGrant = now
+        if (!prev && now) {
+            hosts.requestOnLocalNetworkPermissionGranted()
+        }
+        onPauseOrDispose { }
+    }
 
     // Live drag-by-handle reordering state
     var localOrder by remember(computer?.routeOverride, prefs.defaultRoutePriority) {
@@ -119,8 +145,14 @@ fun ComputerDetailScreen(
             return@Column
         }
 
-        val projection = remember(computer, activeConn, prefs.defaultRoutePriority, isSignedIn, localOrder) {
-            val base = RouteControlProjector.project(computer, activeConn, prefs.defaultRoutePriority, isSignedIn)
+        val projection = remember(computer, activeConn, prefs.defaultRoutePriority, isSignedIn, localOrder, hasLanGrant) {
+            val base = RouteControlProjector.project(
+                computer = computer,
+                activeConnectionState = activeConn,
+                globalDefaultPriority = prefs.defaultRoutePriority,
+                isSignedIn = isSignedIn,
+                hasLanPermission = hasLanGrant,
+            )
             val rowsByKind = base.rows.associateBy { it.kind }
             val orderedRows = localOrder.mapNotNull { rowsByKind[it] }
             base.copy(orderedRoutes = localOrder, rows = orderedRows)
@@ -271,6 +303,26 @@ fun ComputerDetailScreen(
                 }
             }
 
+            if (!hasLanGrant && LocalNetworkPermission.isLanEnabledFor(computer)) {
+                item(key = "lan_perm_detail_banner") {
+                    val settingsFallback = askedLanPermission && !LocalNetworkPermission.shouldShowRationale(context)
+                    RunnerStatusBanner(
+                        title = "Local network permission required for LAN",
+                        body = "Grant Local network access on Android to dial or verify ${computer.lanEndpoint?.formatHostPort() ?: "LAN endpoints"}. Tailscale and Relay work without it.",
+                        tone = BannerTone.Warning,
+                        icon = RunnerIcons.WifiOff,
+                        primaryActionLabel = if (settingsFallback) "Open app settings" else "Allow local network",
+                        onPrimaryAction = {
+                            if (settingsFallback) {
+                                LocalNetworkPermission.openAppSettings(context)
+                            } else {
+                                lanPermissionLauncher.launch(LocalNetworkPermission.PERMISSION)
+                            }
+                        },
+                    )
+                }
+            }
+
             if (activeConn is HostConnectionState.Revoked) {
                 item(key = "revoked_banner") {
                     RunnerStatusBanner(
@@ -301,7 +353,7 @@ fun ComputerDetailScreen(
                                 modifier = Modifier
                                     .clickable {
                                         localOrder = RouteKind.defaultPriority()
-                                        scope.launch { hosts.resetRoutePolicy(fingerprint) }
+                                        hosts.requestResetRoutePolicy(fingerprint)
                                     }
                                     .padding(horizontal = 4.dp, vertical = 2.dp),
                             )
@@ -391,7 +443,7 @@ fun ComputerDetailScreen(
                                             if (from != null && to != null && from != to) {
                                                 val committed = RouteControlProjector.moveRoute(localOrder, from, to)
                                                 localOrder = committed
-                                                scope.launch { hosts.reorderRoutes(fingerprint, committed) }
+                                                hosts.requestReorderRoutes(fingerprint, committed)
                                             }
                                         },
                                         onDragCancel = {
@@ -404,7 +456,10 @@ fun ComputerDetailScreen(
                                     if (row.editable) editingRoute = row.kind
                                 },
                                 onToggle = { checked ->
-                                    scope.launch { hosts.setRouteEnabled(fingerprint, row.kind, checked) }
+                                    if (row.kind == RouteKind.Lan && checked && !hasLanGrant) {
+                                        lanPermissionLauncher.launch(LocalNetworkPermission.PERMISSION)
+                                    }
+                                    hosts.requestSetRouteEnabled(fingerprint, row.kind, checked)
                                 },
                             )
                         }
@@ -448,7 +503,7 @@ fun ComputerDetailScreen(
                             RunnerSwitch(
                                 checked = projection.isTurnedOff,
                                 onCheckedChange = { checked ->
-                                    scope.launch { hosts.setTurnedOff(fingerprint, checked) }
+                                    hosts.requestSetTurnedOff(fingerprint, checked)
                                 },
                             )
                         }
@@ -568,6 +623,11 @@ fun ComputerDetailScreen(
             ManualEndpointEditorSheet(
                 route = routeToEdit,
                 initialEndpoint = initialEndpoint,
+                hasLanGrant = hasLanGrant,
+                onLanGrantChanged = { granted ->
+                    hasLanGrant = granted
+                    if (granted) hosts.requestOnLocalNetworkPermissionGranted()
+                },
                 onDismiss = { editingRoute = null },
                 onTestAndSave = { addr, port ->
                     hosts.testAndSaveDirectEndpoint(fingerprint, routeToEdit, addr, port)
@@ -750,16 +810,54 @@ private fun RouteRowItem(
 private fun ManualEndpointEditorSheet(
     route: RouteKind,
     initialEndpoint: DirectEndpoint?,
+    hasLanGrant: Boolean,
+    onLanGrantChanged: (Boolean) -> Unit,
     onDismiss: () -> Unit,
     onTestAndSave: suspend (String, Int) -> DirectEndpointTestResult,
 ) {
     val colors = RunnerThemeTokens.colors
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var address by remember { mutableStateOf(initialEndpoint?.address ?: "") }
     var portText by remember { mutableStateOf((initialEndpoint?.port ?: DEFAULT_DIRECT_PORT).toString()) }
     var testing by remember { mutableStateOf(false) }
     var feedbackError by remember { mutableStateOf<String?>(null) }
     var feedbackSuccess by remember { mutableStateOf<String?>(null) }
+    var askedLanPerm by remember { mutableStateOf(false) }
+    var lanDenied by remember { mutableStateOf(false) }
+
+    fun runVerify() {
+        val port = portText.toIntOrNull() ?: return
+        testing = true
+        feedbackError = null
+        feedbackSuccess = null
+        scope.launch {
+            val result = onTestAndSave(address.trim(), port)
+            testing = false
+            when (result) {
+                is DirectEndpointTestResult.Reachable -> {
+                    feedbackSuccess = "Authenticated handshake succeeded (${result.rttMs} ms)."
+                    onDismiss()
+                }
+                is DirectEndpointTestResult.Failed -> {
+                    feedbackError = result.message
+                }
+            }
+        }
+    }
+
+    val sheetLanLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        askedLanPerm = true
+        onLanGrantChanged(granted)
+        if (granted) {
+            lanDenied = false
+            runVerify()
+        } else {
+            lanDenied = true
+        }
+    }
 
     val routeTitle = if (route == RouteKind.Lan) "Local network address" else "Tailscale address"
 
@@ -827,6 +925,24 @@ private fun ManualEndpointEditorSheet(
                 modifier = Modifier.fillMaxWidth(),
             )
 
+            if (route == RouteKind.Lan && !hasLanGrant && lanDenied) {
+                val settingsFallback = askedLanPerm && !LocalNetworkPermission.shouldShowRationale(context)
+                RunnerStatusBanner(
+                    title = "Local network access denied",
+                    body = "Allow Local network permission on Android to verify and save a LAN endpoint.",
+                    tone = BannerTone.Warning,
+                    icon = RunnerIcons.WifiOff,
+                    primaryActionLabel = if (settingsFallback) "Open app settings" else "Allow local network",
+                    onPrimaryAction = {
+                        if (settingsFallback) {
+                            LocalNetworkPermission.openAppSettings(context)
+                        } else {
+                            sheetLanLauncher.launch(LocalNetworkPermission.PERMISSION)
+                        }
+                    },
+                )
+            }
+
             if (feedbackError != null) {
                 RunnerStatusBanner(
                     title = "Verification failed — not saved",
@@ -849,22 +965,14 @@ private fun ManualEndpointEditorSheet(
                 icon = RunnerIcons.ShieldCheck,
                 enabled = !testing && address.isNotBlank() && portText.toIntOrNull() in 1..65535,
                 onClick = {
-                    val port = portText.toIntOrNull() ?: return@RunnerPrimaryButton
-                    testing = true
-                    feedbackError = null
-                    feedbackSuccess = null
-                    scope.launch {
-                        val result = onTestAndSave(address.trim(), port)
-                        testing = false
-                        when (result) {
-                            is DirectEndpointTestResult.Reachable -> {
-                                feedbackSuccess = "Authenticated handshake succeeded (${result.rttMs} ms)."
-                                onDismiss()
-                            }
-                            is DirectEndpointTestResult.Failed -> {
-                                feedbackError = result.message
-                            }
+                    if (route == RouteKind.Lan && !hasLanGrant) {
+                        if (askedLanPerm && !LocalNetworkPermission.shouldShowRationale(context)) {
+                            LocalNetworkPermission.openAppSettings(context)
+                        } else {
+                            sheetLanLauncher.launch(LocalNetworkPermission.PERMISSION)
                         }
+                    } else {
+                        runVerify()
                     }
                 },
             )

@@ -70,29 +70,18 @@ fun ComputersScreen(
     val activeConnPair by hosts.activeConnectionState.collectAsState()
 
     LaunchedEffect(Unit) {
-        hosts.probeStandbyHosts()
+        hosts.requestProbeStandbyHosts()
     }
 
     val paired = remember(computers) { computers.filter { it.paired } }
     val unpaired = remember(computers) { computers.filter { !it.paired } }
-    val activeComputer = remember(paired, openHostFp) {
-        paired.firstOrNull { it.fingerprint == openHostFp }
-    }
-    val activeConn = if (activeConnPair.first == activeComputer?.fingerprint) {
+    val activeConn = if (activeConnPair.first == openHostFp) {
         activeConnPair.second
     } else {
         HostConnectionState.Disconnected
     }
-
-    val onlineMapNodes = remember(paired, unpaired, openHostFp) {
-        buildList {
-            activeComputer?.let { add(it) }
-            paired.filter { it.fingerprint != openHostFp && !it.isTurnedOff && it.online }.forEach { add(it) }
-            unpaired.filter { it.online }.forEach { add(it) }
-        }
-    }
-    val offlinePaired = remember(paired, openHostFp) {
-        paired.filter { it.fingerprint != openHostFp && (it.isTurnedOff || !it.online) }
+    val mapProjection = remember(computers, openHostFp, activeConn) {
+        ComputersMapProjector.project(computers, openHostFp, activeConn)
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -126,11 +115,7 @@ fun ComputersScreen(
         ) {
             item(key = "connection_map") {
                 ConnectionMapCard(
-                    activeComputer = activeComputer,
-                    activeConn = activeConn,
-                    mapNodes = onlineMapNodes,
-                    offlineComputers = offlinePaired,
-                    unpairedCount = unpaired.size,
+                    projection = mapProjection,
                     isSignedIn = isSignedIn,
                     onOpenDetail = onOpenComputerDetail,
                     onPairWithPin = onPairWithPin,
@@ -211,11 +196,7 @@ fun ComputersScreen(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ConnectionMapCard(
-    activeComputer: Computer?,
-    activeConn: HostConnectionState,
-    mapNodes: List<Computer>,
-    offlineComputers: List<Computer>,
-    unpairedCount: Int,
+    projection: ComputersMapProjection,
     isSignedIn: Boolean,
     onOpenDetail: (String) -> Unit,
     onPairWithPin: (Computer) -> Unit,
@@ -223,15 +204,14 @@ private fun ConnectionMapCard(
     val colors = RunnerThemeTokens.colors
     var showAllOffline by remember { mutableStateOf(false) }
 
-    val connected = activeConn as? HostConnectionState.Connected
-    val standbyCount = mapNodes.count { it.paired && it.fingerprint != activeComputer?.fingerprint }
-    val statusHeadline = if (connected != null) "This Phone · Connected" else "This Phone · Standby"
+    val activeNode = projection.activeNode
+    val statusHeadline = if (activeNode != null) "This Phone · Connected" else "This Phone · Standby"
     val summaryParts = buildList {
-        if (connected != null) {
-            add("1 active (${RouteControlProjector.shortLabel(connected.route)})")
+        if (activeNode != null && activeNode.route != null) {
+            add("1 active (${RouteControlProjector.shortLabel(activeNode.route)})")
         }
-        if (standbyCount > 0) add("$standbyCount standby")
-        if (unpairedCount > 0) add("$unpairedCount unpaired")
+        if (projection.standbyCount > 0) add("${projection.standbyCount} standby")
+        if (projection.unpairedOnlineCount > 0) add("${projection.unpairedOnlineCount} unpaired")
         if (isEmpty()) add("No active connections")
     }.joinToString(" · ")
 
@@ -250,7 +230,7 @@ private fun ConnectionMapCard(
                     modifier = Modifier
                         .size(8.dp)
                         .clip(CircleShape)
-                        .background(if (connected != null) colors.accent else colors.fg3),
+                        .background(if (activeNode != null) colors.accent else colors.fg3),
                 )
                 Column {
                     Text(
@@ -275,7 +255,7 @@ private fun ConnectionMapCard(
                     .border(1.dp, colors.line, RoundedCornerShape(14.dp))
                     .padding(12.dp),
             ) {
-                val displayNodes = mapNodes.take(4)
+                val displayNodes = projection.reachableNodes.take(4)
                 val accentColor = colors.accent
                 val lineColor = colors.lineStrong
 
@@ -289,7 +269,7 @@ private fun ConnectionMapCard(
 
                         displayNodes.forEachIndexed { idx, node ->
                             val targetY = slotH * idx + slotH * 0.5f
-                            val isActiveNode = node.fingerprint == activeComputer?.fingerprint && connected != null
+                            val isActiveNode = node.role == MapNodeRole.Active
                             val path = Path().apply {
                                 moveTo(leftX, phoneY)
                                 cubicTo(
@@ -335,7 +315,7 @@ private fun ConnectionMapCard(
                             .background(colors.panel)
                             .border(
                                 1.dp,
-                                if (connected != null) colors.accentBorder else colors.lineStrong,
+                                if (activeNode != null) colors.accentBorder else colors.lineStrong,
                                 RoundedCornerShape(12.dp),
                             )
                             .padding(horizontal = 8.dp, vertical = 10.dp),
@@ -345,7 +325,7 @@ private fun ConnectionMapCard(
                         Icon(
                             imageVector = RunnerIcons.Smartphone,
                             contentDescription = null,
-                            tint = if (connected != null) colors.accent else colors.fg2,
+                            tint = if (activeNode != null) colors.accent else colors.fg2,
                             modifier = Modifier.size(18.dp),
                         )
                         Text(
@@ -358,9 +338,9 @@ private fun ConnectionMapCard(
                             horizontalArrangement = Arrangement.spacedBy(3.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            CapabilityChip("LAN", active = connected?.route == RouteKind.Lan)
-                            CapabilityChip("TS", active = connected?.route == RouteKind.Tailscale)
-                            CapabilityChip("Relay", active = connected?.route == RouteKind.Relay || isSignedIn)
+                            CapabilityChip("LAN", active = activeNode?.route == RouteKind.Lan)
+                            CapabilityChip("TS", active = activeNode?.route == RouteKind.Tailscale)
+                            CapabilityChip("Relay", active = activeNode?.route == RouteKind.Relay || isSignedIn)
                         }
                     }
 
@@ -386,14 +366,14 @@ private fun ConnectionMapCard(
                             }
                         } else {
                             for (node in displayNodes) {
-                                val isActiveNode = node.fingerprint == activeComputer?.fingerprint && connected != null
                                 MapHostNodeCard(
-                                    computer = node,
-                                    isActiveConnected = isActiveNode,
-                                    connectedRoute = if (isActiveNode) connected?.route else null,
-                                    connectedRttMs = if (isActiveNode) connected?.rttMs ?: node.activeRttMs else node.activeRttMs,
+                                    node = node,
                                     onClick = {
-                                        if (node.paired) onOpenDetail(node.fingerprint) else onPairWithPin(node)
+                                        if (node.computer.paired) {
+                                            onOpenDetail(node.computer.fingerprint)
+                                        } else {
+                                            onPairWithPin(node.computer)
+                                        }
                                     },
                                 )
                             }
@@ -403,16 +383,16 @@ private fun ConnectionMapCard(
             }
 
             // Adaptive offline tray
-            if (offlineComputers.isNotEmpty()) {
-                val visibleOffline = if (showAllOffline) offlineComputers else offlineComputers.take(2)
-                val hiddenCount = (offlineComputers.size - visibleOffline.size).coerceAtLeast(0)
+            if (projection.offlineComputers.isNotEmpty()) {
+                val visibleOffline = if (showAllOffline) projection.offlineComputers else projection.offlineComputers.take(2)
+                val hiddenCount = (projection.offlineComputers.size - visibleOffline.size).coerceAtLeast(0)
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                     itemVerticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = "Offline (${offlineComputers.size})",
+                        text = "Offline (${projection.offlineComputers.size})",
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.fg3,
                         modifier = Modifier.align(Alignment.CenterVertically),
@@ -426,8 +406,9 @@ private fun ConnectionMapCard(
                                 .clickable { onOpenDetail(off.fingerprint) }
                                 .padding(horizontal = 10.dp, vertical = 4.dp),
                         ) {
+                            val label = if (off.isTurnedOff) "• ${off.name} · Off" else "• ${off.name}"
                             Text(
-                                text = "• ${off.name}",
+                                text = label,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colors.fg2,
                                 maxLines = 1,
@@ -475,22 +456,19 @@ private fun CapabilityChip(label: String, active: Boolean) {
 
 @Composable
 private fun MapHostNodeCard(
-    computer: Computer,
-    isActiveConnected: Boolean,
-    connectedRoute: RouteKind?,
-    connectedRttMs: Int?,
+    node: MapComputerNode,
     onClick: () -> Unit,
 ) {
     val colors = RunnerThemeTokens.colors
-    val subtitle = when {
-        !computer.paired -> "Online · Not paired"
-        isActiveConnected && connectedRoute != null -> {
-            val r = RouteControlProjector.shortLabel(connectedRoute)
-            if (connectedRttMs != null) "Active · $r · $connectedRttMs ms" else "Active · $r"
+    val isActiveConnected = node.role == MapNodeRole.Active
+    val subtitle = when (node.role) {
+        MapNodeRole.Unpaired -> "Online · Not paired"
+        MapNodeRole.Active -> {
+            val r = node.route?.let { RouteControlProjector.shortLabel(it) } ?: "Connected"
+            if (node.rttMs != null) "Active · $r · ${node.rttMs} ms" else "Active · $r"
         }
-        else -> {
-            val route = computer.activeRoute ?: computer.availableRoutes.firstOrNull()
-            if (route != null) "Standby · ${RouteControlProjector.shortLabel(route)}" else "Standby"
+        MapNodeRole.Standby -> {
+            if (node.route != null) "Standby · ${RouteControlProjector.shortLabel(node.route)}" else "Standby"
         }
     }
 
@@ -510,14 +488,14 @@ private fun MapHostNodeCard(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Icon(
-            imageVector = platformIcon(computer.info.platform),
+            imageVector = platformIcon(node.computer.info.platform),
             contentDescription = null,
             tint = if (isActiveConnected) colors.fg else colors.fg2,
             modifier = Modifier.size(15.dp),
         )
         Column(modifier = Modifier.weight(1f)) {
             Text(
-                text = computer.name,
+                text = node.computer.name,
                 style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                 color = colors.fg,
                 maxLines = 1,
@@ -531,7 +509,7 @@ private fun MapHostNodeCard(
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        if (!computer.paired) {
+        if (node.role == MapNodeRole.Unpaired) {
             Box(
                 modifier = Modifier
                     .clip(RoundedCornerShape(999.dp))
@@ -557,8 +535,7 @@ private fun PairedComputerRow(
     val routeBadge = when {
         computer.isTurnedOff -> "Off"
         connected != null -> RouteControlProjector.shortLabel(connected.route)
-        computer.activeRoute != null -> RouteControlProjector.shortLabel(computer.activeRoute)
-        computer.online && computer.relayConfigured -> "Relay"
+        computer.online -> ComputersMapProjector.verifiedStandbyRoute(computer)?.let { RouteControlProjector.shortLabel(it) }
         else -> null
     }
     val subtitle = when {
@@ -574,7 +551,7 @@ private fun PairedComputerRow(
         computer.online -> "Online · Standby"
         else -> "Offline"
     }
-    val isOffline = !computer.online && connected == null && !isActive
+    val isOffline = computer.isTurnedOff || (!computer.online && connected == null && activeConn !is HostConnectionState.Connecting)
 
     Row(
         modifier = Modifier

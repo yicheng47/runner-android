@@ -13,6 +13,7 @@ import com.wycstudios.runner.android.stores.AccountStore
 import com.wycstudios.runner.android.stores.Hosts
 import com.wycstudios.runner.android.stores.PreferencesStore
 import com.wycstudios.runner.android.ui.navigation.AppRouter
+import com.wycstudios.runner.android.ui.permissions.LocalNetworkPermission
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -61,6 +62,7 @@ class RunnerApp : Application() {
             preferencesStore = preferencesStore,
             dialer = dialer,
             scope = appScope,
+            canUseLan = { LocalNetworkPermission.hasGrant(this) },
         )
         val router = AppRouter(
             hasPairedComputers = localComputerStore.current.computers.isNotEmpty(),
@@ -115,12 +117,7 @@ class RunnerApp : Application() {
             if (accountStore.isSignedIn) {
                 hosts.syncAccountHosts()
             }
-            val pairedEntries = localComputerStore.current.computers
-            if (pairedEntries.isNotEmpty() && hosts.openSessionsHost.value == null) {
-                val candidate = pairedEntries.entries.firstOrNull { !it.value.isTurnedOff }?.key
-                    ?: pairedEntries.keys.first()
-                hosts.openHost(candidate)
-            }
+            hosts.requestEnsureOpenHost()
         }
     }
 }

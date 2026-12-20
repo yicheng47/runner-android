@@ -1,5 +1,7 @@
 package com.wycstudios.runner.android.ui.onboarding
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -28,10 +30,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import com.wycstudios.runner.android.models.Computer
 import com.wycstudios.runner.android.models.PairingLink
 import com.wycstudios.runner.android.models.RouteKind
@@ -44,6 +48,7 @@ import com.wycstudios.runner.android.ui.components.RunnerPrimaryButton
 import com.wycstudios.runner.android.ui.components.RunnerSectionLabel
 import com.wycstudios.runner.android.ui.components.RunnerStatusBanner
 import com.wycstudios.runner.android.ui.components.RunnerTopBar
+import com.wycstudios.runner.android.ui.permissions.LocalNetworkPermission
 import com.wycstudios.runner.android.ui.theme.RunnerThemeTokens
 import kotlinx.coroutines.launch
 
@@ -60,9 +65,20 @@ fun ConfirmPairingScreen(
     onPairedSuccess: (Computer) -> Unit,
 ) {
     val colors = RunnerThemeTokens.colors
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var pairing by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    var hasLanGrant by remember { mutableStateOf(LocalNetworkPermission.hasGrant(context)) }
+    var askedLanPermission by remember { mutableStateOf(false) }
+    var lanDenied by remember { mutableStateOf(false) }
+
+    LifecycleResumeEffect(Unit) {
+        val granted = LocalNetworkPermission.hasGrant(context)
+        hasLanGrant = granted
+        if (granted) lanDenied = false
+        onPauseOrDispose { }
+    }
 
     val displayName = link.name?.takeIf { it.isNotBlank() } ?: "Runner computer"
     val routes = link.routes()
@@ -73,6 +89,46 @@ fun ConfirmPairingScreen(
     }.joinToString(" · ")
     val fingerprintMismatch = expectedFingerprint != null && expectedFingerprint != link.fingerprint
     val needsHubSignIn = link.lan == null && link.tailscale == null && link.relayHostId != null && !isSignedIn
+    val hasNonLanRoute = link.tailscale != null || (link.relayHostId != null && isSignedIn)
+    val needsLanPermission = link.lan != null && !hasLanGrant
+
+    fun runPairing(effectiveLink: PairingLink) {
+        errorMessage = null
+        pairing = true
+        scope.launch {
+            val res = onPair(effectiveLink)
+            pairing = false
+            res.fold(
+                onSuccess = { computer -> onPairedSuccess(computer) },
+                onFailure = { err ->
+                    errorMessage = SecretRedactor.redact(
+                        err.message ?: "Could not complete pairing handshake.",
+                    )
+                },
+            )
+        }
+    }
+
+    val lanPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        askedLanPermission = true
+        hasLanGrant = granted
+        if (granted) {
+            lanDenied = false
+            runPairing(link)
+        } else {
+            lanDenied = true
+        }
+    }
+
+    fun requestLanPermissionOrSettings() {
+        if (askedLanPermission && !LocalNetworkPermission.shouldShowRationale(context)) {
+            LocalNetworkPermission.openAppSettings(context)
+        } else {
+            lanPermissionLauncher.launch(LocalNetworkPermission.PERMISSION)
+        }
+    }
 
     Column(modifier = Modifier.fillMaxSize()) {
         RunnerTopBar(
@@ -225,6 +281,26 @@ fun ConfirmPairingScreen(
                 )
             }
 
+            if (needsLanPermission && lanDenied) {
+                val settingsFallback = askedLanPermission && !LocalNetworkPermission.shouldShowRationale(context)
+                RunnerStatusBanner(
+                    title = "Local network access denied",
+                    body = if (hasNonLanRoute) {
+                        "Android blocked local network access for LAN pairing. Grant permission to pair over LAN, or continue via Tailscale / Relay."
+                    } else {
+                        "Android requires Local network permission to pair with ${link.lanEndpoint()?.formatHostPort() ?: "this computer"} over LAN."
+                    },
+                    tone = BannerTone.Warning,
+                    icon = RunnerIcons.WifiOff,
+                    primaryActionLabel = if (settingsFallback) "Open app settings" else "Allow local network",
+                    onPrimaryAction = { requestLanPermissionOrSettings() },
+                    secondaryActionLabel = if (hasNonLanRoute) "Use Tailscale / Relay" else null,
+                    onSecondaryAction = if (hasNonLanRoute) {
+                        { runPairing(link) }
+                    } else null,
+                )
+            }
+
             if (pairing) {
                 RunnerStatusBanner(
                     title = "Connecting & pairing…",
@@ -257,19 +333,10 @@ fun ConfirmPairingScreen(
                 icon = RunnerIcons.ShieldCheck,
                 enabled = !pairing && !needsHubSignIn,
                 onClick = {
-                    errorMessage = null
-                    pairing = true
-                    scope.launch {
-                        val res = onPair(link)
-                        pairing = false
-                        res.fold(
-                            onSuccess = { computer -> onPairedSuccess(computer) },
-                            onFailure = { err ->
-                                errorMessage = SecretRedactor.redact(
-                                    err.message ?: "Could not complete pairing handshake.",
-                                )
-                            },
-                        )
+                    if (needsLanPermission) {
+                        requestLanPermissionOrSettings()
+                    } else {
+                        runPairing(link)
                     }
                 },
             )

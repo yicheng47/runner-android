@@ -23,6 +23,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -38,7 +39,6 @@ import androidx.compose.ui.unit.dp
 import com.wycstudios.runner.android.BuildConfig
 import com.wycstudios.runner.android.models.DEFAULT_ORIGIN
 import com.wycstudios.runner.android.services.account.ClientEnrollmentInfo
-import com.wycstudios.runner.android.services.account.EnrollmentState
 import com.wycstudios.runner.android.stores.AccountState
 import com.wycstudios.runner.android.stores.AccountStore
 import com.wycstudios.runner.android.ui.components.BannerTone
@@ -57,7 +57,7 @@ fun HubSignInScreen(
     accountStore: AccountStore,
     deviceName: String,
     onBack: () -> Unit,
-    onSignedIn: suspend () -> Unit,
+    onSignedIn: () -> Unit,
 ) {
     val colors = RunnerThemeTokens.colors
     val context = LocalContext.current
@@ -66,23 +66,29 @@ fun HubSignInScreen(
     var originInput by remember { mutableStateOf(DEFAULT_ORIGIN) }
     var starting by remember { mutableStateOf(false) }
     var localError by remember { mutableStateOf<String?>(null) }
+    var pollError by remember { mutableStateOf<String?>(null) }
+    var pollAttempt by remember { mutableIntStateOf(0) }
     var copiedNotice by remember { mutableStateOf(false) }
+    var handledSignedInIdentity by remember { mutableStateOf<Pair<String, String>?>(null) }
 
-    LaunchedEffect(accountState) {
-        when (accountState) {
-            is AccountState.SignedIn -> onSignedIn()
-            is AccountState.Enrolling -> {
-                val pollRes = accountStore.pollUntilFinished()
-                pollRes.onFailure { err ->
-                    localError = err.message ?: "Sign-in polling failed."
-                }
-                pollRes.onSuccess { pollState ->
-                    if (pollState == EnrollmentState.Approved) {
-                        onSignedIn()
-                    }
-                }
+    // Key polling strictly to enrollment identity + explicit retry attempt so unrelated updates never restart it.
+    val enrollingKey = (accountState as? AccountState.Enrolling)?.let { it.origin to it.userCode }
+    LaunchedEffect(enrollingKey, pollAttempt) {
+        if (enrollingKey != null) {
+            pollError = null
+            val pollRes = accountStore.pollUntilFinished()
+            pollRes.onFailure { err ->
+                pollError = err.message ?: "Sign-in polling failed."
             }
-            is AccountState.SignedOut -> Unit
+        }
+    }
+
+    // Fire approval handoff at most once per signed-in identity (unaffected by host sync updates).
+    val signedInIdentity = (accountState as? AccountState.SignedIn)?.let { it.origin to it.clientId }
+    LaunchedEffect(signedInIdentity) {
+        if (signedInIdentity != null && handledSignedInIdentity != signedInIdentity) {
+            handledSignedInIdentity = signedInIdentity
+            onSignedIn()
         }
     }
 
@@ -160,12 +166,25 @@ fun HubSignInScreen(
                                     copiedNotice = true
                                 },
                             )
-                            Text(
-                                text = "Waiting for approval…",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = colors.fg3,
-                            )
+                            if (pollError == null) {
+                                Text(
+                                    text = "Waiting for approval…",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.fg3,
+                                )
+                            }
                         }
+                    }
+
+                    if (pollError != null) {
+                        RunnerStatusBanner(
+                            title = "Could not check approval status",
+                            body = pollError!!,
+                            tone = BannerTone.Warning,
+                            icon = RunnerIcons.WifiOff,
+                            primaryActionLabel = "Retry",
+                            onPrimaryAction = { pollAttempt++ },
+                        )
                     }
 
                     RunnerSecondaryButton(
@@ -216,6 +235,7 @@ fun HubSignInScreen(
                                 onClick = {
                                     starting = true
                                     localError = null
+                                    pollError = null
                                     scope.launch {
                                         val info = ClientEnrollmentInfo(
                                             name = deviceName,

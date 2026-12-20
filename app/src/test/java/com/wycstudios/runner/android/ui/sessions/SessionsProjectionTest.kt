@@ -193,14 +193,133 @@ class SessionsProjectionTest {
     }
 
     @Test
-    fun activeProjectionSeparatesTerminalsAndExcludesStopped() {
+    fun activeProjectionPreservesPinnedOrderWithoutDuplicatesAndExcludesStopped() {
         val active = SessionsProjector.projectActive(sampleOverview())
+
+        // Pinned tab appears in dedicated pinned group and is NOT duplicated in active or terminals.
+        assertEquals(listOf("Release coordinator"), active.pinned.map { it.title })
+        assertTrue(active.active.none { it.title == "Release coordinator" })
+        assertTrue(active.terminals.none { it.title == "Release coordinator" })
 
         // Stopped ~/Downloads shell is excluded; live ~/repos/runner shell goes to terminals.
         assertEquals(listOf("~/repos/runner"), active.terminals.map { it.title })
         assertTrue(active.active.none { it.title == "~/Downloads" })
         // Working items sort ahead of idle items.
         assertEquals(Status.Working, active.active.first().status)
+    }
+
+    @Test
+    fun stoppedFailedMissionAndSplitTabUseTargetedActionState() {
+        val sessions = mapOf(
+            "s-pane-a-stopped" to Session(
+                kind = SessionKind.Chat,
+                title = "Pane A",
+                status = SessionStatus(status = Status.Stopped, unread = false),
+            ),
+            "s-pane-b-working" to Session(
+                kind = SessionKind.Chat,
+                title = "Pane B",
+                status = SessionStatus(status = Status.Working, unread = false),
+            ),
+        )
+        val splitTab = Tab(
+            id = "t-split",
+            project = null,
+            name = "Split workspace",
+            pinned = false,
+            panes = Pane.Split(
+                split = com.wycstudios.runner.android.models.companion.SplitDirection.Row,
+                sizes = listOf(0.5, 0.5),
+                a = Pane.Leaf("s-pane-a-stopped"),
+                b = Pane.Leaf("s-pane-b-working"),
+            ),
+            shells = emptyList(),
+        )
+        val stoppedFailedMission = Mission(
+            id = "m-failed",
+            project = null,
+            title = "Failed mission",
+            crew = "neon trio",
+            state = MissionState.Stopped,
+            pinned = false,
+            members = emptyList(),
+            asks = emptyList(),
+            shells = emptyList(),
+            phase = MissionPhase.Failed,
+        )
+        val ov = Overview(
+            projects = emptyList(),
+            tabs = listOf(splitTab),
+            missions = listOf(stoppedFailedMission),
+            sessions = sessions,
+        )
+
+        val proj = SessionsProjector.projectProjects(ov)
+        val tabRow = proj.recents.first { it is SessionListItem.TabRow } as SessionListItem.TabRow
+        // Tab-wide badge reflects working pane B, while action target (primary pane A) is Stopped -> Resume.
+        assertEquals(Status.Working, tabRow.status)
+        assertEquals(Status.Stopped, tabRow.primarySessionStatus)
+        assertTrue(tabRow.isStoppedForAction)
+
+        val missionRow = proj.recents.first { it is SessionListItem.MissionRow } as SessionListItem.MissionRow
+        // Stopped mission with Failed phase renders Error visually, yet action state is stopped -> Resume.
+        assertEquals(Status.Error, missionRow.status)
+        assertEquals(false, missionRow.mission.running)
+        assertTrue(missionRow.isStoppedForAction)
+    }
+
+    @Test
+    fun chatSelectionResolverResetsModelAndEffortAcrossRuntimeChanges() {
+        val runtimes = listOf(
+            com.wycstudios.runner.android.models.companion.CatalogRuntime(
+                name = "claude",
+                label = "Claude Code",
+                available = true,
+                nativeFork = true,
+                defaultModel = "opus-4.5",
+                defaultEffort = "high",
+                models = listOf(
+                    com.wycstudios.runner.android.models.companion.CatalogOption("opus-4.5", "Opus 4.5", listOf("low", "high")),
+                    com.wycstudios.runner.android.models.companion.CatalogOption("haiku", "Haiku", listOf("low")),
+                ),
+                efforts = listOf(
+                    com.wycstudios.runner.android.models.companion.CatalogOption("low", "Low"),
+                    com.wycstudios.runner.android.models.companion.CatalogOption("high", "High"),
+                ),
+                speeds = emptyList(),
+            ),
+            com.wycstudios.runner.android.models.companion.CatalogRuntime(
+                name = "codex",
+                label = "Codex",
+                available = true,
+                nativeFork = false,
+                defaultModel = "gpt-5.4",
+                defaultEffort = "medium",
+                models = listOf(
+                    com.wycstudios.runner.android.models.companion.CatalogOption("gpt-5.4", "GPT-5.4", listOf("medium", "xhigh")),
+                ),
+                efforts = listOf(
+                    com.wycstudios.runner.android.models.companion.CatalogOption("medium", "Medium"),
+                    com.wycstudios.runner.android.models.companion.CatalogOption("xhigh", "XHigh"),
+                ),
+                speeds = emptyList(),
+            ),
+        )
+
+        val claudeState = CreateChatSelectionResolver.applyRuntime(runtimes, "claude", roleId = null)
+        assertEquals("opus-4.5", claudeState.model)
+        assertEquals("high", claudeState.effort)
+
+        // Switching to a Codex role that omits model/effort resets to Codex defaults instead of keeping Claude's.
+        val codexRole = CatalogRole("r-rev", "Reviewer", "reviewer", runtime = "codex", model = null, effort = null)
+        val afterRole = CreateChatSelectionResolver.applyRole(runtimes, codexRole, claudeState)
+        assertEquals("codex", afterRole.runtime)
+        assertEquals("gpt-5.4", afterRole.model)
+        assertEquals("medium", afterRole.effort)
+
+        // Switching to a model with narrower supportedEfforts adjusts effort to a supported value.
+        val adjustedEffort = CreateChatSelectionResolver.applyModel(runtimes[0], "haiku", currentEffort = "high")
+        assertEquals("low", adjustedEffort)
     }
 
     @Test

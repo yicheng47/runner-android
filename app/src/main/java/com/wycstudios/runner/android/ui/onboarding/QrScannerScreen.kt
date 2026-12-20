@@ -302,10 +302,23 @@ private fun CameraQrPreview(
     val lifecycleOwner = LocalLifecycleOwner.current
     val executor = remember { Executors.newSingleThreadExecutor() }
     val delivered = remember { AtomicBoolean(false) }
+    val disposed = remember { AtomicBoolean(false) }
+    val boundProvider = remember { mutableStateOf<ProcessCameraProvider?>(null) }
+    val boundPreview = remember { mutableStateOf<Preview?>(null) }
+    val boundAnalysis = remember { mutableStateOf<ImageAnalysis?>(null) }
 
     DisposableEffect(Unit) {
         onDispose {
-            executor.shutdown()
+            disposed.set(true)
+            boundAnalysis.value?.clearAnalyzer()
+            val useCases = listOfNotNull(boundPreview.value, boundAnalysis.value)
+            if (useCases.isNotEmpty()) {
+                runCatching { boundProvider.value?.unbind(*useCases.toTypedArray()) }
+            }
+            boundAnalysis.value = null
+            boundPreview.value = null
+            boundProvider.value = null
+            executor.shutdownNow()
         }
     }
 
@@ -318,8 +331,10 @@ private fun CameraQrPreview(
             val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
             cameraProviderFuture.addListener(
                 {
+                    if (disposed.get()) return@addListener
                     try {
                         val cameraProvider = cameraProviderFuture.get()
+                        if (disposed.get()) return@addListener
                         val preview = Preview.Builder().build().also {
                             it.surfaceProvider = previewView.surfaceProvider
                         }
@@ -333,20 +348,26 @@ private fun CameraQrPreview(
                                 )
                                 imageAnalysis.setAnalyzer(executor) { imageProxy ->
                                     try {
-                                        if (!delivered.get()) {
+                                        if (!disposed.get() && !delivered.get()) {
                                             val decoded = decodeQrFromImageProxy(imageProxy, reader, hints)
-                                            if (decoded != null) {
+                                            if (decoded != null && !disposed.get()) {
                                                 PairingLink.parse(decoded.trim()).fold(
                                                     onSuccess = { link ->
-                                                        if (delivered.compareAndSet(false, true)) {
-                                                            previewView.post { onQrDecoded(link) }
+                                                        if (!disposed.get() && delivered.compareAndSet(false, true)) {
+                                                            previewView.post {
+                                                                if (!disposed.get()) onQrDecoded(link)
+                                                            }
                                                         }
                                                     },
                                                     onFailure = { err ->
-                                                        val redacted = SecretRedactor.redact(
-                                                            err.message ?: "Not a valid Runner pairing QR code.",
-                                                        )
-                                                        previewView.post { onInvalidQr(redacted) }
+                                                        if (!disposed.get()) {
+                                                            val redacted = SecretRedactor.redact(
+                                                                err.message ?: "Not a valid Runner pairing QR code.",
+                                                            )
+                                                            previewView.post {
+                                                                if (!disposed.get()) onInvalidQr(redacted)
+                                                            }
+                                                        }
                                                     },
                                                 )
                                             }
@@ -356,6 +377,10 @@ private fun CameraQrPreview(
                                     }
                                 }
                             }
+                        if (disposed.get()) {
+                            analysis.clearAnalyzer()
+                            return@addListener
+                        }
                         cameraProvider.unbindAll()
                         cameraProvider.bindToLifecycle(
                             lifecycleOwner,
@@ -363,9 +388,14 @@ private fun CameraQrPreview(
                             preview,
                             analysis,
                         )
+                        boundProvider.value = cameraProvider
+                        boundPreview.value = preview
+                        boundAnalysis.value = analysis
                     } catch (err: Exception) {
-                        previewView.post {
-                            onCameraFailure(err.message ?: "Unable to open camera.")
+                        if (!disposed.get()) {
+                            previewView.post {
+                                if (!disposed.get()) onCameraFailure(err.message ?: "Unable to open camera.")
+                            }
                         }
                     }
                 },

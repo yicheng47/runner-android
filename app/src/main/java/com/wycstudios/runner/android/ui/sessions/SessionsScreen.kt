@@ -1,5 +1,7 @@
 package com.wycstudios.runner.android.ui.sessions
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -46,11 +48,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import com.wycstudios.runner.android.models.Computer
 import com.wycstudios.runner.android.models.RouteKind
 import com.wycstudios.runner.android.models.companion.Catalog
@@ -74,12 +79,12 @@ import com.wycstudios.runner.android.ui.components.StatusGlyph
 import com.wycstudios.runner.android.ui.components.platformIcon
 import com.wycstudios.runner.android.ui.navigation.AppNavState
 import com.wycstudios.runner.android.ui.navigation.AppRouter
+import com.wycstudios.runner.android.ui.navigation.CreateSheetDraft
 import com.wycstudios.runner.android.ui.navigation.Destination
 import com.wycstudios.runner.android.ui.navigation.SessionsView
+import com.wycstudios.runner.android.ui.permissions.LocalNetworkPermission
 import com.wycstudios.runner.android.ui.theme.RunnerThemeTokens
 import kotlinx.coroutines.launch
-
-private enum class ActiveCreateSheet { None, NewChat, NewMission, NewTerminal, NewProject }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -90,6 +95,7 @@ fun SessionsScreen(
     isSignedIn: Boolean,
 ) {
     val colors = RunnerThemeTokens.colors
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val computers by hosts.computers.collectAsState()
     val openHostFp by hosts.openSessionsHost.collectAsState()
@@ -113,18 +119,43 @@ fun SessionsScreen(
     var viewMenuOpen by remember { mutableStateOf(false) }
     var newMenuOpen by remember { mutableStateOf(false) }
     var hostSwitcherOpen by remember { mutableStateOf(false) }
-    var createSheet by remember { mutableStateOf(ActiveCreateSheet.None) }
-    var preselectedRoleId by remember { mutableStateOf<String?>(null) }
-    var preselectedCrewId by remember { mutableStateOf<String?>(null) }
+    var teamFilterFocused by remember { mutableStateOf(false) }
     var contextTarget by remember { mutableStateOf<SessionListItem?>(null) }
     var renameTarget by remember { mutableStateOf<SessionListItem?>(null) }
     var actionFeedback by remember { mutableStateOf<String?>(null) }
+    var hasLanGrant by remember { mutableStateOf(LocalNetworkPermission.hasGrant(context)) }
+    var askedLanPermission by remember { mutableStateOf(false) }
 
-    // Ensure an active computer is opened when paired computers exist and none is active yet.
-    LaunchedEffect(pairedComputers.size, openHostFp) {
-        if (pairedComputers.isNotEmpty() && openHostFp == null) {
-            val candidate = pairedComputers.firstOrNull { !it.isTurnedOff } ?: pairedComputers.first()
-            hosts.openHost(candidate.fingerprint)
+    val lanPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        askedLanPermission = true
+        hasLanGrant = granted
+        if (granted) {
+            hosts.requestOnLocalNetworkPermissionGranted()
+        }
+    }
+
+    LifecycleResumeEffect(Unit) {
+        val prev = hasLanGrant
+        val now = LocalNetworkPermission.hasGrant(context)
+        hasLanGrant = now
+        if (!prev && now) {
+            hosts.requestOnLocalNetworkPermissionGranted()
+        }
+        onPauseOrDispose { }
+    }
+
+    LaunchedEffect(navState.sessionsView) {
+        teamFilterFocused = false
+    }
+
+    // Application-scoped opener: never cancelled when openHostFp updates mid-dial.
+    val hasPaired = pairedComputers.isNotEmpty()
+    val needsInitialOpen = hasPaired && openHostFp == null
+    LaunchedEffect(needsInitialOpen) {
+        if (needsInitialOpen) {
+            hosts.requestEnsureOpenHost()
         }
     }
 
@@ -182,21 +213,19 @@ fun SessionsScreen(
                     hostConnected = connectionState is HostConnectionState.Connected,
                     onNewChat = {
                         newMenuOpen = false
-                        preselectedRoleId = null
-                        createSheet = ActiveCreateSheet.NewChat
+                        router.openCreateSheet(CreateSheetDraft.NewChat())
                     },
                     onNewMission = {
                         newMenuOpen = false
-                        preselectedCrewId = null
-                        createSheet = ActiveCreateSheet.NewMission
+                        router.openCreateSheet(CreateSheetDraft.NewMission())
                     },
                     onNewTerminal = {
                         newMenuOpen = false
-                        createSheet = ActiveCreateSheet.NewTerminal
+                        router.openCreateSheet(CreateSheetDraft.NewTerminal())
                     },
                     onNewProject = {
                         newMenuOpen = false
-                        createSheet = ActiveCreateSheet.NewProject
+                        router.openCreateSheet(CreateSheetDraft.NewProject())
                     },
                     onScanQr = {
                         newMenuOpen = false
@@ -241,13 +270,43 @@ fun SessionsScreen(
                         }
                     }
 
-                    // Active host connection / revoked / turned-off banners (1E parity).
+                    // Active host connection / local network permission / revoked banners (1E parity).
                     if (activeComputer != null) {
+                        if (!hasLanGrant && LocalNetworkPermission.isLanEnabledFor(activeComputer)) {
+                            item(key = "lan_perm_banner") {
+                                val settingsFallback = askedLanPermission && !LocalNetworkPermission.shouldShowRationale(context)
+                                val hasFallback = LocalNetworkPermission.hasNonLanFallback(activeComputer, isSignedIn)
+                                RunnerStatusBanner(
+                                    title = "Local network permission needed for LAN",
+                                    body = if (hasFallback) {
+                                        "Grant Local network permission to connect to ${activeComputer.name} over LAN. Tailscale and Relay routes remain usable."
+                                    } else {
+                                        "Grant Local network permission on Android so Runner can connect to ${activeComputer.name} over LAN."
+                                    },
+                                    tone = BannerTone.Warning,
+                                    icon = RunnerIcons.WifiOff,
+                                    primaryActionLabel = if (settingsFallback) "Open app settings" else "Allow local network",
+                                    onPrimaryAction = {
+                                        if (settingsFallback) {
+                                            LocalNetworkPermission.openAppSettings(context)
+                                        } else {
+                                            lanPermissionLauncher.launch(LocalNetworkPermission.PERMISSION)
+                                        }
+                                    },
+                                    secondaryActionLabel = "Edit routes",
+                                    onSecondaryAction = {
+                                        router.navigate(Destination.ComputerDetail(activeComputer.fingerprint))
+                                    },
+                                )
+                            }
+                        }
+
                         item(key = "conn_banner") {
                             HostConnectionBanner(
                                 computer = activeComputer,
                                 state = connectionState,
                                 isSignedIn = isSignedIn,
+                                hideLanPermissionError = !hasLanGrant && LocalNetworkPermission.isLanEnabledFor(activeComputer),
                                 onRepairQr = {
                                     router.navigate(Destination.QrScanner(expectedFingerprint = activeComputer.fingerprint))
                                 },
@@ -264,7 +323,7 @@ fun SessionsScreen(
                                     }
                                 },
                                 onRetry = {
-                                    scope.launch { hosts.openHost(activeComputer.fingerprint) }
+                                    hosts.requestOpenHost(activeComputer.fingerprint)
                                 },
                                 onEditRoutes = {
                                     router.navigate(Destination.ComputerDetail(activeComputer.fingerprint))
@@ -380,7 +439,7 @@ fun SessionsScreen(
                                 if (proj.pinned.isEmpty() && proj.projects.isEmpty() && proj.recents.isEmpty()) {
                                     item(key = "empty_ov") {
                                         EmptyOverviewCard(
-                                            onNewChat = { createSheet = ActiveCreateSheet.NewChat },
+                                            onNewChat = { router.openCreateSheet(CreateSheetDraft.NewChat()) },
                                         )
                                     }
                                 }
@@ -400,6 +459,29 @@ fun SessionsScreen(
                                 }
                             } else {
                                 val activeProj = SessionsProjector.projectActive(ov)
+                                if (activeProj.pinned.isNotEmpty()) {
+                                    item(key = "hdr_active_pinned") {
+                                        SectionHeaderRow(title = "PINNED")
+                                    }
+                                    items(activeProj.pinned, key = { "act_pin_${it.key}" }) { row ->
+                                        SessionRowBlock(
+                                            item = row,
+                                            showProjectSubtitle = true,
+                                            expandedRollups = navState.expandedRollups,
+                                            onToggleRollup = { router.toggleRollupExpanded(it) },
+                                            onOpenTab = { tab ->
+                                                val fp = activeComputer?.fingerprint ?: return@SessionRowBlock
+                                                val sid = tab.primarySessionId ?: return@SessionRowBlock
+                                                router.navigate(Destination.SessionStub(fp, sid, tab.tabId))
+                                            },
+                                            onOpenMission = { mission ->
+                                                val fp = activeComputer?.fingerprint ?: return@SessionRowBlock
+                                                router.navigate(Destination.MissionStub(fp, mission.id))
+                                            },
+                                            onLongPress = { contextTarget = it },
+                                        )
+                                    }
+                                }
                                 if (activeProj.active.isNotEmpty()) {
                                     item(key = "hdr_active") {
                                         SectionHeaderRow(title = "ACTIVE", count = activeProj.active.size)
@@ -443,7 +525,7 @@ fun SessionsScreen(
                                         )
                                     }
                                 }
-                                if (activeProj.active.isEmpty() && activeProj.terminals.isEmpty()) {
+                                if (activeProj.pinned.isEmpty() && activeProj.active.isEmpty() && activeProj.terminals.isEmpty()) {
                                     item(key = "empty_active") {
                                         Text(
                                             text = "No active sessions on ${activeComputer?.name ?: "this computer"}.",
@@ -462,6 +544,7 @@ fun SessionsScreen(
                                     placeholder = "Filter crews…",
                                     query = navState.teamFilterQuery,
                                     onQueryChange = { router.setTeamFilterQuery(it) },
+                                    onFocusChanged = { teamFilterFocused = it },
                                 )
                             }
                             val crews = SessionsProjector.projectCrews(catalog, navState.teamFilterQuery)
@@ -479,8 +562,7 @@ fun SessionsScreen(
                                     CrewRow(
                                         crew = crew,
                                         onClick = {
-                                            preselectedCrewId = crew.id
-                                            createSheet = ActiveCreateSheet.NewMission
+                                            router.openCreateSheet(CreateSheetDraft.NewMission(crewId = crew.id))
                                         },
                                     )
                                 }
@@ -493,6 +575,7 @@ fun SessionsScreen(
                                     placeholder = "Filter roles…",
                                     query = navState.teamFilterQuery,
                                     onQueryChange = { router.setTeamFilterQuery(it) },
+                                    onFocusChanged = { teamFilterFocused = it },
                                 )
                             }
                             val roles = SessionsProjector.projectRoles(catalog, navState.teamFilterQuery)
@@ -510,8 +593,7 @@ fun SessionsScreen(
                                     RoleRow(
                                         role = role,
                                         onClick = {
-                                            preselectedRoleId = role.id
-                                            createSheet = ActiveCreateSheet.NewChat
+                                            router.openCreateSheet(CreateSheetDraft.NewChat(roleId = role.id))
                                         },
                                     )
                                 }
@@ -522,8 +604,8 @@ fun SessionsScreen(
             }
         }
 
-        // Floating bottom controls — hidden during search input and on pushed screens.
-        if (!navState.searchActive) {
+        // Floating bottom controls — hidden during search/filter input and on pushed screens.
+        if (!navState.searchActive && !teamFilterFocused) {
             FloatingSessionsBottomBar(
                 activeComputer = activeComputer,
                 connectionState = connectionState,
@@ -531,7 +613,7 @@ fun SessionsScreen(
                     if (pairedComputers.isEmpty()) {
                         router.navigate(Destination.QrScanner())
                     } else {
-                        scope.launch { hosts.probeStandbyHosts() }
+                        hosts.requestProbeStandbyHosts()
                         hostSwitcherOpen = true
                     }
                 },
@@ -551,7 +633,7 @@ fun SessionsScreen(
             onDismiss = { hostSwitcherOpen = false },
             onSelectComputer = { fp ->
                 hostSwitcherOpen = false
-                scope.launch { hosts.openHost(fp) }
+                hosts.requestOpenHost(fp)
             },
             onOpenRoutesAndPairing = {
                 hostSwitcherOpen = false
@@ -564,62 +646,60 @@ fun SessionsScreen(
         )
     }
 
-    if (activeStore != null && activeComputer != null) {
-        when (createSheet) {
-            ActiveCreateSheet.None -> Unit
-            ActiveCreateSheet.NewChat -> NewChatSheet(
+    val activeDraft = navState.activeCreateSheet
+    if (activeDraft != null && activeStore != null && activeComputer != null) {
+        when (activeDraft) {
+            is CreateSheetDraft.NewChat -> NewChatSheet(
                 hostName = activeComputer.name,
                 hostStore = activeStore,
                 catalog = catalog,
                 overview = overview,
-                initialRoleId = preselectedRoleId,
-                onDismiss = {
-                    preselectedRoleId = null
-                    createSheet = ActiveCreateSheet.None
-                },
+                draft = activeDraft,
+                onUpdateDraft = { updated -> router.updateCreateSheet { updated } },
+                onDismiss = { router.closeCreateSheet() },
                 onCreated = { sessionId ->
-                    preselectedRoleId = null
-                    createSheet = ActiveCreateSheet.None
+                    router.closeCreateSheet()
                     scope.launch { activeStore.refreshOverview() }
                     router.navigate(Destination.SessionStub(activeComputer.fingerprint, sessionId, null))
                 },
             )
-            ActiveCreateSheet.NewMission -> NewMissionSheet(
+            is CreateSheetDraft.NewMission -> NewMissionSheet(
                 hostName = activeComputer.name,
                 hostStore = activeStore,
                 catalog = catalog,
                 overview = overview,
-                initialCrewId = preselectedCrewId,
-                onDismiss = {
-                    preselectedCrewId = null
-                    createSheet = ActiveCreateSheet.None
-                },
+                draft = activeDraft,
+                onUpdateDraft = { updated -> router.updateCreateSheet { updated } },
+                onDismiss = { router.closeCreateSheet() },
                 onCreated = { missionId ->
-                    preselectedCrewId = null
-                    createSheet = ActiveCreateSheet.None
+                    router.closeCreateSheet()
                     scope.launch { activeStore.refreshOverview() }
                     router.navigate(Destination.MissionStub(activeComputer.fingerprint, missionId))
                 },
             )
-            ActiveCreateSheet.NewTerminal -> NewTerminalSheet(
+            is CreateSheetDraft.NewTerminal -> NewTerminalSheet(
                 hostName = activeComputer.name,
                 hostStore = activeStore,
                 catalog = catalog,
                 overview = overview,
-                onDismiss = { createSheet = ActiveCreateSheet.None },
+                draft = activeDraft,
+                onUpdateDraft = { updated -> router.updateCreateSheet { updated } },
+                onDismiss = { router.closeCreateSheet() },
                 onCreated = { sessionId ->
-                    createSheet = ActiveCreateSheet.None
+                    router.closeCreateSheet()
                     scope.launch { activeStore.refreshOverview() }
                     router.navigate(Destination.SessionStub(activeComputer.fingerprint, sessionId, null))
                 },
             )
-            ActiveCreateSheet.NewProject -> NewProjectSheet(
+            is CreateSheetDraft.NewProject -> NewProjectSheet(
                 hostName = activeComputer.name,
                 hostStore = activeStore,
                 catalog = catalog,
-                onDismiss = { createSheet = ActiveCreateSheet.None },
+                draft = activeDraft,
+                onUpdateDraft = { updated -> router.updateCreateSheet { updated } },
+                onDismiss = { router.closeCreateSheet() },
                 onCreated = {
-                    createSheet = ActiveCreateSheet.None
+                    router.closeCreateSheet()
                     scope.launch {
                         activeStore.refreshOverview()
                         activeStore.refreshCatalog()
@@ -649,16 +729,16 @@ fun SessionsScreen(
             onStopOrResume = {
                 contextTarget = null
                 scope.launch {
-                    val stopped = targetForActions.status.effective() == Status.Stopped
+                    val shouldResume = targetForActions.isStoppedForAction
                     val res = when (targetForActions) {
                         is SessionListItem.TabRow -> {
                             val sid = targetForActions.primarySessionId
                             if (sid == null) Result.failure(IllegalStateException("Session ID unavailable."))
-                            else if (stopped) activeStore.resumeSession(sid)
+                            else if (shouldResume) activeStore.resumeSession(sid)
                             else activeStore.stopSession(sid)
                         }
                         is SessionListItem.MissionRow -> {
-                            if (stopped || !targetForActions.mission.running) {
+                            if (shouldResume) {
                                 activeStore.resumeMission(targetForActions.mission.id).map { }
                             } else {
                                 activeStore.stopMission(targetForActions.mission.id)
@@ -1321,6 +1401,7 @@ private fun InlineFilterBox(
     placeholder: String,
     query: String,
     onQueryChange: (String) -> Unit,
+    onFocusChanged: (Boolean) -> Unit,
 ) {
     val colors = RunnerThemeTokens.colors
     Row(
@@ -1345,7 +1426,9 @@ private fun InlineFilterBox(
                 singleLine = true,
                 textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.fg),
                 cursorBrush = SolidColor(colors.accent),
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .onFocusChanged { onFocusChanged(it.isFocused) },
             )
         }
         if (query.isNotEmpty()) {
@@ -1750,6 +1833,7 @@ private fun HostConnectionBanner(
     computer: Computer,
     state: HostConnectionState,
     isSignedIn: Boolean,
+    hideLanPermissionError: Boolean,
     onRepairQr: () -> Unit,
     onRepairPin: () -> Unit,
     onRetry: () -> Unit,
@@ -1791,7 +1875,8 @@ private fun HostConnectionBanner(
                 onSecondaryAction = onEditRoutes,
             )
         }
-        state is HostConnectionState.Error -> {
+        state is HostConnectionState.Error &&
+            !(hideLanPermissionError && state.message == com.wycstudios.runner.android.stores.LOCAL_NETWORK_PERMISSION_ERROR) -> {
             RunnerStatusBanner(
                 title = "Couldn't reach ${computer.name}",
                 body = state.message,
@@ -1916,6 +2001,7 @@ private fun FloatingSessionsBottomBar(
     ) {
         Row(
             modifier = Modifier
+                .weight(1f, fill = false)
                 .shadow(elevation = if (colors.isLight) 6.dp else 0.dp, shape = RoundedCornerShape(28.dp))
                 .clip(RoundedCornerShape(28.dp))
                 .background(colors.panel)
@@ -1939,7 +2025,7 @@ private fun FloatingSessionsBottomBar(
                     modifier = Modifier.size(16.dp),
                 )
             }
-            Column {
+            Column(modifier = Modifier.weight(1f, fill = false)) {
                 Text(
                     text = activeComputer?.name ?: "No computer",
                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
@@ -1970,6 +2056,7 @@ private fun FloatingSessionsBottomBar(
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.fg2,
                         maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
@@ -1982,6 +2069,8 @@ private fun FloatingSessionsBottomBar(
                 )
             }
         }
+
+        Spacer(modifier = Modifier.width(12.dp))
 
         Box(
             modifier = Modifier
@@ -2014,7 +2103,7 @@ private fun SessionContextActionsSheet(
     onArchive: () -> Unit,
 ) {
     val colors = RunnerThemeTokens.colors
-    val stopped = item.status.effective() == Status.Stopped
+    val stopped = item.isStoppedForAction
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),

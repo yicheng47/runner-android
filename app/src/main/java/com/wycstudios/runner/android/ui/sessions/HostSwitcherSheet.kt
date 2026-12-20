@@ -145,7 +145,7 @@ private fun HostSwitcherRow(
         isActive && activeConnectionState is HostConnectionState.Connecting -> "Connecting…"
         isActive && activeConnectionState is HostConnectionState.Revoked -> "Access revoked"
         computer.online -> {
-            val route = computer.activeRoute ?: computer.availableRoutes.firstOrNull()
+            val route = com.wycstudios.runner.android.ui.computers.ComputersMapProjector.verifiedStandbyRoute(computer)
             if (route != null) "${routeName(route)} · Standby" else "Standby"
         }
         else -> "Offline"

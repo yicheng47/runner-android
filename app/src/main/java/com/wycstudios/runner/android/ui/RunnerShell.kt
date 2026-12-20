@@ -137,13 +137,9 @@ fun RunnerShell(container: RunnerContainer) {
                     deviceName = prefs.deviceName,
                     onBack = { router.popBack() },
                     onSignedIn = {
-                        container.hosts.syncAccountHosts()
-                        if (navState.backStack.firstOrNull() == Destination.FirstLaunch) {
+                        container.hosts.requestSyncAccountHosts()
+                        if (router.onHubSignInCompleted()) {
                             container.preferencesStore.setHasSkippedOnboarding(true)
-                            router.resetToSessions()
-                            router.navigate(Destination.Computers)
-                        } else {
-                            router.popBack()
                         }
                     },
                 )
