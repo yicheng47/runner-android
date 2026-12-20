@@ -422,7 +422,7 @@ class ReviewRegressionTest {
             // Unsent debounced resize is remembered immediately for automatic reattach on replacement HostClient!
             store.scheduleViewportResize("s1", cols = 120, rows = 48, cellWidth = 9, cellHeight = 18)
 
-            // Disable LAN -> Hosts replaces HostClient with Tailscale -> subscriptions auto-restore ONCE with IfFree + 120x48!
+            // Disable LAN -> Hosts replaces HostClient with Tailscale -> subscriptions auto-restore ONCE with Take + 120x48!
             hosts.setRouteEnabled(lanHost.fingerprint, RouteKind.Lan, enabled = false)
             assertEquals(RouteKind.Tailscale, (hosts.activeHostClient()?.state?.value as HostConnectionState.Connected).route)
             waitUntil {
@@ -436,7 +436,7 @@ class ReviewRegressionTest {
             assertEquals(48, tsAttach.request.rows)
             assertEquals(9, tsAttach.request.cellWidth)
             assertEquals(18, tsAttach.request.cellHeight)
-            assertEquals(ControlMode.IfFree, tsAttach.request.control)
+            assertEquals(ControlMode.Take, tsAttach.request.control)
             assertNull(tsAttach.request.history)
             assertEquals(7L, tsAttach.request.resume)
 
@@ -695,7 +695,7 @@ class ReviewRegressionTest {
             val attaches = lanHost.receivedClientMessages.filterIsInstance<ClientMessage.Attach>()
             val completeAttach = attaches.single { it.request.session == "sComplete" }
             val midSnapAttach = attaches.single { it.request.session == "sMidSnap" }
-            assertEquals(ControlMode.IfFree, completeAttach.request.control)
+            assertEquals(ControlMode.Take, completeAttach.request.control)
             assertEquals(10L, completeAttach.request.resume)
             assertEquals(ControlMode.IfFree, midSnapAttach.request.control)
             assertNull("Mid-snapshot terminal must fall back to fresh snapshot (resume=null)", midSnapAttach.request.resume)
@@ -1237,7 +1237,7 @@ class ReviewRegressionTest {
             assertEquals("s1", attach.request.session)
             assertEquals(90, attach.request.cols)
             assertEquals(30, attach.request.rows)
-            assertEquals(ControlMode.IfFree, attach.request.control)
+            assertEquals(ControlMode.Take, attach.request.control)
             assertEquals(5L, attach.request.resume)
 
             pingObserver.cancel()

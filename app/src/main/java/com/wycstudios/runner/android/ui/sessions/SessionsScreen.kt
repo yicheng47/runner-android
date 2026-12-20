@@ -1589,15 +1589,23 @@ private fun SessionRowBlock(
         ) {
             when (item) {
                 is SessionListItem.TabRow -> {
+                    val stopped = item.status.effective() == Status.Stopped
                     when {
-                        !item.roleHandle.isNullOrBlank() -> RoleAvatar(seed = item.roleHandle, size = 22.dp)
-                        item.kind.effective() == SessionKind.Shell -> Icon(
-                            imageVector = RunnerIcons.Terminal,
-                            contentDescription = "Terminal",
-                            tint = if (item.status.effective() == Status.Stopped) colors.fg3 else colors.accent,
-                            modifier = Modifier.size(18.dp),
+                        !item.roleHandle.isNullOrBlank() -> RoleAvatar(
+                            seed = item.roleHandle,
+                            size = 22.dp,
+                            stopped = stopped,
                         )
-                        else -> RuntimeMark(runtime = item.runtime, size = 20.dp)
+                        item.kind.effective() == SessionKind.Shell -> RuntimeMark(
+                            runtime = "shell",
+                            size = 18.dp,
+                            stopped = stopped,
+                        )
+                        else -> RuntimeMark(
+                            runtime = item.runtime,
+                            size = 20.dp,
+                            stopped = stopped,
+                        )
                     }
                 }
                 is SessionListItem.MissionRow -> Icon(

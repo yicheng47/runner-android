@@ -1,5 +1,6 @@
 package com.wycstudios.runner.android.ui.components
 
+import androidx.annotation.DrawableRes
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -7,6 +8,7 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
@@ -17,6 +19,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -30,9 +33,13 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.PathBuilder
 import androidx.compose.ui.graphics.vector.path
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.wycstudios.runner.android.R
 import com.wycstudios.runner.android.models.companion.Status
+import com.wycstudios.runner.android.ui.theme.RunnerColors
 import com.wycstudios.runner.android.ui.theme.RunnerThemeTokens
 
 private fun lucideIcon(
@@ -586,60 +593,199 @@ fun StatusGlyph(
     }
 }
 
+/*
+MIT License
+
+Copyright (c) 2026 Lovecast Inc. (Claude and OpenAI marks from Orca)
+Copyright (c) 2023 LobeHub (Trae and Copilot marks)
+Copyright (c) 2025 Mario Zechner (pi mark traced from pi.dev/logo.svg)
+Copyright (c) 2025 Mario Zechner, 2025-2026 Can Bölük, 2026 Stencil Labs, Inc. (oh-my-pi mark from can1357/oh-my-pi/site/public/favicon.svg)
+Copyright (c) 2025 thesvg.org (Antigravity vector)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
+
+internal const val STOPPED_MARK_ALPHA: Float = 0.45f
+
+internal enum class RuntimeMarkKind {
+    Claude,
+    Codex,
+    Copilot,
+    Trae,
+    Cursor,
+    Grok,
+    Omp,
+    Pi,
+    Antigravity,
+    OpenCode,
+    Shell,
+    Unknown,
+}
+
+internal data class ResolvedRuntimeMark(
+    val kind: RuntimeMarkKind,
+    @param:DrawableRes val drawableRes: Int?,
+    val contentDescription: String,
+    val tint: Color,
+    val isFullColor: Boolean,
+    val alpha: Float,
+)
+
+internal fun resolveRuntimeMark(
+    runtime: String?,
+    colors: RunnerColors,
+    stopped: Boolean = false,
+): ResolvedRuntimeMark {
+    val alpha = if (stopped) STOPPED_MARK_ALPHA else 1f
+    return when (runtime?.trim()?.lowercase()) {
+        "claude-code", "claude", "claude code" -> ResolvedRuntimeMark(
+            kind = RuntimeMarkKind.Claude,
+            drawableRes = R.drawable.ic_runtime_claude,
+            contentDescription = "Claude Code",
+            tint = if (colors.isLight) Color(0xFFBF5435) else Color(0xFFD97757),
+            isFullColor = false,
+            alpha = alpha,
+        )
+        "codex" -> ResolvedRuntimeMark(
+            kind = RuntimeMarkKind.Codex,
+            drawableRes = R.drawable.ic_runtime_codex,
+            contentDescription = "Codex",
+            tint = colors.fg,
+            isFullColor = false,
+            alpha = alpha,
+        )
+        "copilot" -> ResolvedRuntimeMark(
+            kind = RuntimeMarkKind.Copilot,
+            drawableRes = R.drawable.ic_runtime_copilot,
+            contentDescription = "GitHub Copilot",
+            tint = if (colors.isLight) Color(0xFF8534F3) else Color(0xFFB48AFF),
+            isFullColor = false,
+            alpha = alpha,
+        )
+        "trae" -> ResolvedRuntimeMark(
+            kind = RuntimeMarkKind.Trae,
+            drawableRes = R.drawable.ic_runtime_trae,
+            contentDescription = "Trae",
+            tint = if (colors.isLight) Color(0xFF00834B) else Color(0xFF32F08C),
+            isFullColor = false,
+            alpha = alpha,
+        )
+        "cursor" -> ResolvedRuntimeMark(
+            kind = RuntimeMarkKind.Cursor,
+            drawableRes = R.drawable.ic_runtime_cursor,
+            contentDescription = "Cursor",
+            tint = colors.fg,
+            isFullColor = false,
+            alpha = alpha,
+        )
+        "grok" -> ResolvedRuntimeMark(
+            kind = RuntimeMarkKind.Grok,
+            drawableRes = R.drawable.ic_runtime_grok,
+            contentDescription = "Grok",
+            tint = colors.fg,
+            isFullColor = false,
+            alpha = alpha,
+        )
+        "omp", "oh-my-pi" -> ResolvedRuntimeMark(
+            kind = RuntimeMarkKind.Omp,
+            drawableRes = R.drawable.ic_runtime_omp,
+            contentDescription = "oh-my-pi",
+            tint = colors.fg,
+            isFullColor = false,
+            alpha = alpha,
+        )
+        "pi" -> ResolvedRuntimeMark(
+            kind = RuntimeMarkKind.Pi,
+            drawableRes = R.drawable.ic_runtime_pi,
+            contentDescription = "pi",
+            tint = Color.Unspecified,
+            isFullColor = true,
+            alpha = alpha,
+        )
+        "antigravity" -> ResolvedRuntimeMark(
+            kind = RuntimeMarkKind.Antigravity,
+            drawableRes = R.drawable.ic_runtime_antigravity,
+            contentDescription = "Antigravity",
+            tint = Color.Unspecified,
+            isFullColor = true,
+            alpha = alpha,
+        )
+        "opencode" -> ResolvedRuntimeMark(
+            kind = RuntimeMarkKind.OpenCode,
+            drawableRes = R.drawable.ic_runtime_opencode,
+            contentDescription = "OpenCode",
+            tint = Color.Unspecified,
+            isFullColor = true,
+            alpha = alpha,
+        )
+        "shell" -> ResolvedRuntimeMark(
+            kind = RuntimeMarkKind.Shell,
+            drawableRes = null,
+            contentDescription = "Shell",
+            tint = colors.accent,
+            isFullColor = false,
+            alpha = alpha,
+        )
+        else -> ResolvedRuntimeMark(
+            kind = RuntimeMarkKind.Unknown,
+            drawableRes = null,
+            contentDescription = "Session",
+            tint = colors.fg2,
+            isFullColor = false,
+            alpha = alpha,
+        )
+    }
+}
+
 @Composable
 fun RuntimeMark(
     runtime: String?,
     modifier: Modifier = Modifier,
     size: Dp = 18.dp,
+    stopped: Boolean = false,
 ) {
-    val colors = RunnerThemeTokens.colors
-    when (runtime?.lowercase()) {
-        "claude", "claude-code", "claude code" -> {
-            Canvas(modifier = modifier.size(size)) {
-                val center = Offset(this.size.width / 2f, this.size.height / 2f)
-                val r = this.size.minDimension * 0.42f
-                val tint = Color(0xFFD97757)
-                val stroke = 1.8.dp.toPx()
-                for (i in 0 until 8) {
-                    val rad = Math.toRadians(i * 45.0)
-                    val end = Offset(
-                        x = center.x + (r * kotlin.math.cos(rad)).toFloat(),
-                        y = center.y + (r * kotlin.math.sin(rad)).toFloat(),
-                    )
-                    drawLine(tint, center, end, strokeWidth = stroke, cap = StrokeCap.Round)
-                }
-            }
-        }
-        "codex" -> {
-            Canvas(modifier = modifier.size(size)) {
-                val pad = this.size.minDimension * 0.14f
-                val side = this.size.minDimension - pad * 2f
-                drawCircle(
-                    color = colors.fg2,
-                    radius = side / 2f,
-                    style = Stroke(width = 1.6.dp.toPx()),
-                )
-                drawCircle(
-                    color = colors.fg2,
-                    radius = side * 0.2f,
-                    style = Stroke(width = 1.4.dp.toPx()),
-                )
-            }
-        }
-        "antigravity" -> {
-            Icon(
-                imageVector = RunnerIcons.Sparkles,
-                contentDescription = "Antigravity",
-                tint = colors.info,
+    val resolved = resolveRuntimeMark(runtime, RunnerThemeTokens.colors, stopped)
+    val drawableRes = resolved.drawableRes
+    when {
+        drawableRes != null && resolved.isFullColor -> {
+            Image(
+                painter = painterResource(drawableRes),
+                contentDescription = resolved.contentDescription,
+                contentScale = ContentScale.Fit,
+                alpha = resolved.alpha,
                 modifier = modifier.size(size),
+            )
+        }
+        drawableRes != null -> {
+            Icon(
+                painter = painterResource(drawableRes),
+                contentDescription = resolved.contentDescription,
+                tint = resolved.tint,
+                modifier = modifier.size(size).alpha(resolved.alpha),
             )
         }
         else -> {
             Icon(
                 imageVector = RunnerIcons.Terminal,
-                contentDescription = "Session",
-                tint = colors.fg2,
-                modifier = modifier.size(size),
+                contentDescription = resolved.contentDescription,
+                tint = resolved.tint,
+                modifier = modifier.size(size).alpha(resolved.alpha),
             )
         }
     }

@@ -79,6 +79,7 @@ class RunnerApp : Application() {
             canUseLan = { LocalNetworkPermission.hasGrant(this) },
             ioDispatcher = Dispatchers.IO,
             onHostActivity = { keepAliveRef?.touchActivity() },
+            canAutoReconnect = { keepAliveRef?.allowForegroundAutoReconnect ?: true },
         )
         val router = AppRouter(
             hasPairedComputers = localComputerStore.current.computers.isNotEmpty(),

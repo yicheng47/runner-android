@@ -24,7 +24,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.getSystemService
-import androidx.lifecycle.compose.LifecycleResumeEffect
 import com.wycstudios.runner.android.models.companion.*
 import com.wycstudios.runner.android.services.connection.HostConnectionState
 import com.wycstudios.runner.android.stores.AppPreferences
@@ -39,7 +38,6 @@ import com.wycstudios.runner.android.ui.navigation.AppRouter
 import com.wycstudios.runner.android.ui.navigation.Destination
 import com.wycstudios.runner.android.ui.theme.RunnerThemeTokens
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
@@ -128,7 +126,12 @@ internal fun TerminalScreen(
                 Row(Modifier.clip(CircleShape).clickable(enabled = tab != null) { panes = true }
                     .padding(horizontal = 8.dp, vertical = 10.dp),
                     horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
-                    TerminalMark(presentation.kind, presentation.roleHandle, presentation.runtime)
+                    TerminalMark(
+                        kind = presentation.kind,
+                        handle = presentation.roleHandle,
+                        runtime = presentation.runtime,
+                        stopped = presentation.status.effective() == Status.Stopped,
+                    )
                     Text(presentation.title, Modifier.weight(1f, fill = false), color = colors.fg,
                         fontSize = 15.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     if (tab != null) Icon(RunnerIcons.ChevronDown, "Switch pane", Modifier.size(14.dp), tint = colors.fg2)
@@ -147,7 +150,14 @@ internal fun TerminalScreen(
                                         color = colors.fg2, fontSize = 12.sp)
                                 }
                             },
-                            leadingIcon = { TerminalMark(pane?.kind, pane?.roleHandle, pane?.runtime) },
+                            leadingIcon = {
+                                TerminalMark(
+                                    kind = pane?.kind,
+                                    handle = pane?.roleHandle,
+                                    runtime = pane?.runtime,
+                                    stopped = pane?.status?.status?.effective() == Status.Stopped,
+                                )
+                            },
                             trailingIcon = {
                                 if (sid == id) Icon(RunnerIcons.Check, "Selected", tint = colors.accent)
                                 else if (pane != null) StatusGlyph(pane.status.status, pane.status.unread)
@@ -254,7 +264,6 @@ internal fun TerminalPaneBody(
     val colors = RunnerThemeTokens.colors
     val context = LocalContext.current
     val clipboard = remember { context.getSystemService<ClipboardManager>() }
-    val scope = rememberCoroutineScope()
     val view = remember(controller) { TerminalView(context, controller) }
     LaunchedEffect(view) { controller.revision.collect { view.refresh() } }
     DisposableEffect(view) {
@@ -268,16 +277,6 @@ internal fun TerminalPaneBody(
                 prior?.draftText == next?.draftText && prior?.clipboardText == next?.clipboardText
         }
     }.collectAsState(initial = null)
-    LifecycleResumeEffect(host, sessionId) {
-        // A background socket abort can arrive just after resume. Retry once per foreground visit.
-        val retry = scope.launch {
-            val lost = host.connectionState.first { it !is HostConnectionState.Connected }
-            if (lost.canReconnectTerminal() && (lost as? HostConnectionState.Error)?.retryAfterSeconds == null) {
-                onReconnect()
-            }
-        }
-        onPauseOrDispose { retry.cancel() }
-    }
     val failure by controller.error.collectAsState()
     var modifiers by remember(sessionId) { mutableIntStateOf(0) }
     var draft by rememberSaveable(sessionId) { mutableStateOf(prefs.terminalTypingMode == TerminalTypingMode.Draft) }
@@ -436,12 +435,16 @@ internal fun TerminalPaneBody(
 }
 
 @Composable
-private fun TerminalMark(kind: SessionKind?, handle: String?, runtime: String?) {
+private fun TerminalMark(
+    kind: SessionKind?,
+    handle: String?,
+    runtime: String?,
+    stopped: Boolean = false,
+) {
     when {
-        kind == SessionKind.Shell -> Icon(RunnerIcons.Terminal, "Shell",
-            Modifier.size(18.dp), tint = RunnerThemeTokens.colors.accent)
-        !handle.isNullOrBlank() -> RoleAvatar(handle, size = 20.dp)
-        else -> RuntimeMark(runtime = runtime, size = 18.dp)
+        kind == SessionKind.Shell -> RuntimeMark(runtime = "shell", size = 18.dp, stopped = stopped)
+        !handle.isNullOrBlank() -> RoleAvatar(handle, size = 20.dp, stopped = stopped)
+        else -> RuntimeMark(runtime = runtime, size = 18.dp, stopped = stopped)
     }
 }
 

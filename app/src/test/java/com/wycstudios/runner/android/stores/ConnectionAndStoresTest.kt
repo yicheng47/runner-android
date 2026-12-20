@@ -9,6 +9,7 @@ import com.wycstudios.runner.android.models.PairingLink
 import com.wycstudios.runner.android.models.RELAY_CLIENT_SUBPROTOCOL
 import com.wycstudios.runner.android.models.RouteKind
 import com.wycstudios.runner.android.models.Secret
+import com.wycstudios.runner.android.models.companion.ActionRequest
 import com.wycstudios.runner.android.models.companion.ClientMessage
 import com.wycstudios.runner.android.models.companion.ClipboardPush
 import com.wycstudios.runner.android.models.companion.Closed
@@ -16,6 +17,7 @@ import com.wycstudios.runner.android.models.companion.ClosedReason
 import com.wycstudios.runner.android.models.companion.Closing
 import com.wycstudios.runner.android.models.companion.ClosingReason
 import com.wycstudios.runner.android.models.companion.CompanionJson
+import com.wycstudios.runner.android.models.companion.ControlMode
 import com.wycstudios.runner.android.models.companion.Controller
 import com.wycstudios.runner.android.models.companion.FeedAppended
 import com.wycstudios.runner.android.models.companion.FeedContent
@@ -934,6 +936,245 @@ class ConnectionAndStoresTest {
             client3.disconnect()
             client3.close()
         } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun terminalAttachAndResumePassTakeControlAndConvergePostResizedViewport(): Unit = runBlocking {
+        val scope = testScope()
+        val host = FakeRunnerHost()
+        val dialer = object : WebSocketDialer {
+            override suspend fun connect(request: WebSocketDialRequest) =
+                WebSocketDialResult.Connected(host.acceptConnection(scope))
+        }
+        val client = HostClient(host.fingerprint, dialer, scope, closeSettleTimeoutMs = 50L)
+        val store = HostStore(host.fingerprint, scope, viewportDebounceMs = 40L)
+        try {
+            store.bindClient(client)
+            val routes = listOf(RouteTarget.Direct(RouteKind.Lan, DirectEndpoint("192.168.1.42", 41920)))
+            client.connect(routes, pairKeysFor(host)).getOrThrow()
+            waitUntil { store.connectionState.value is HostConnectionState.Connected }
+
+            val terminal = store.openTerminal("s1")
+            val phoneGrid = Grid(cols = 44, rows = 28, cellWidth = 9, cellHeight = 18)
+            terminal.viewport(phoneGrid)
+            terminal.attach()
+            waitUntil { store.terminals.value["s1"]?.attached == true }
+
+            val firstAttach = host.receivedClientMessages.filterIsInstance<ClientMessage.Attach>().single()
+            assertEquals(ControlMode.Take, firstAttach.request.control)
+            assertEquals(44, firstAttach.request.cols)
+            assertEquals(28, firstAttach.request.rows)
+            assertEquals(9, firstAttach.request.cellWidth)
+            assertEquals(18, firstAttach.request.cellHeight)
+
+            val server = host.activeServerSessions.single()
+            // Host delivers Controller.You with stale desktop dimensions -> HostStore schedules convergence Viewport!
+            server.sendMessage(
+                HostMessage.ResizedPush(
+                    Resized("s1", seq = 2L, cols = 120, rows = 40, cellWidth = 9, cellHeight = 18, controller = Controller.You),
+                ),
+            )
+            waitUntil { host.receivedClientMessages.any { it is ClientMessage.Viewport } }
+            val convergeViewport = host.receivedClientMessages.filterIsInstance<ClientMessage.Viewport>().single()
+            assertEquals(44, convergeViewport.request.cols)
+            assertEquals(28, convergeViewport.request.rows)
+            assertEquals(9, convergeViewport.request.cellWidth)
+            assertEquals(18, convergeViewport.request.cellHeight)
+
+            // Once host echoes phone size, no further spurious Viewport resize is scheduled.
+            server.sendMessage(
+                HostMessage.ResizedPush(
+                    Resized("s1", seq = 3L, cols = 44, rows = 28, cellWidth = 9, cellHeight = 18, controller = Controller.You),
+                ),
+            )
+            delay(150)
+            assertEquals(1, host.receivedClientMessages.count { it is ClientMessage.Viewport })
+
+            // Stopped session resumed via TerminalController re-attaches with ControlMode.Take.
+            server.sendMessage(HostMessage.ClosedPush(Closed("s1", ClosedReason.Stopped)))
+            waitUntil { store.terminals.value["s1"]?.closedReason == ClosedReason.Stopped }
+            assertTrue(terminal.resume().isSuccess)
+            waitUntil { host.receivedClientMessages.count { it is ClientMessage.Attach } == 2 }
+            assertTrue(host.receivedClientMessages.any { it is ClientMessage.Action && it.request is ActionRequest.Resume })
+            val resumeAttach = host.receivedClientMessages.filterIsInstance<ClientMessage.Attach>().last()
+            assertEquals(ControlMode.Take, resumeAttach.request.control)
+            assertEquals(44, resumeAttach.request.cols)
+            assertEquals(28, resumeAttach.request.rows)
+        } finally {
+            store.releaseTerminal("s1")
+            client.disconnect()
+            client.close()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun newerMeasuredViewportDuringConvergenceIsNotOverwrittenByStaleResized(): Unit = runBlocking {
+        val scope = testScope()
+        val host = FakeRunnerHost()
+        val dialer = object : WebSocketDialer {
+            override suspend fun connect(request: WebSocketDialRequest) =
+                WebSocketDialResult.Connected(host.acceptConnection(scope))
+        }
+        val routes = listOf(RouteTarget.Direct(RouteKind.Lan, DirectEndpoint("192.168.1.42", 41920)))
+        val keys = pairKeysFor(host)
+        val client = HostClient(host.fingerprint, dialer, scope, closeSettleTimeoutMs = 50L)
+        val store = HostStore(host.fingerprint, scope, viewportDebounceMs = 80L)
+        try {
+            store.bindClient(client)
+            client.connect(routes, keys).getOrThrow()
+            waitUntil { store.connectionState.value is HostConnectionState.Connected }
+
+            val terminal = store.openTerminal("s1")
+            terminal.viewport(Grid(cols = 44, rows = 28, cellWidth = 9, cellHeight = 18))
+            terminal.attach()
+            waitUntil { store.terminals.value["s1"]?.attached == true }
+
+            val server = host.activeServerSessions.single()
+            // Old desktop size arrives -> triggers convergence toward phone grid.
+            server.sendMessage(
+                HostMessage.ResizedPush(
+                    Resized("s1", seq = 2L, cols = 120, rows = 40, cellWidth = 9, cellHeight = 18, controller = Controller.You),
+                ),
+            )
+            waitUntil { store.terminals.value["s1"]?.controller == Controller.You }
+
+            // Before convergence fires, IME opens -> newer measured grid (44x18) arrives, followed by a stale 44x28 Resized.
+            terminal.viewport(Grid(cols = 44, rows = 18, cellWidth = 9, cellHeight = 18))
+            server.sendMessage(
+                HostMessage.ResizedPush(
+                    Resized("s1", seq = 3L, cols = 44, rows = 28, cellWidth = 9, cellHeight = 18, controller = Controller.You),
+                ),
+            )
+
+            waitUntil { host.receivedClientMessages.any { it is ClientMessage.Viewport } }
+            delay(150)
+            val sentViewports = host.receivedClientMessages.filterIsInstance<ClientMessage.Viewport>()
+            assertEquals(1, sentViewports.size)
+            assertEquals(44, sentViewports.single().request.cols)
+            assertEquals(18, sentViewports.single().request.rows)
+
+            // Reconnect must also keep authoritative desiredAttachments = 44x18 (never clobbered back to 44x28).
+            client.disconnect()
+            waitUntil { store.terminals.value["s1"]?.attached == false }
+            host.receivedClientMessages.clear()
+            client.connect(routes, keys).getOrThrow()
+            waitUntil { host.receivedClientMessages.any { it is ClientMessage.Attach } }
+            val reattach = host.receivedClientMessages.filterIsInstance<ClientMessage.Attach>().single()
+            assertEquals(44, reattach.request.cols)
+            assertEquals(18, reattach.request.rows)
+        } finally {
+            store.releaseTerminal("s1")
+            client.disconnect()
+            client.close()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun reconnectControlContinuityRestoresResumedControllerAndClearsOnDetachOrRelease(): Unit = runBlocking {
+        val scope = testScope()
+        var replyResumed = false
+        val host = FakeRunnerHost(
+            onClientMessage = { msg, reply ->
+                when (msg) {
+                    is ClientMessage.Attach -> reply(
+                        HostMessage.Result(
+                            ResultMessage(
+                                msg.request.id,
+                                CompanionJson.parseToJsonElement("""{"resumed":$replyResumed}"""),
+                            ),
+                        ),
+                    )
+                    else -> msg.requestId()?.let { id -> reply(HostMessage.Result(ResultMessage(id, JsonNull))) }
+                }
+            },
+        )
+        val dialer = object : WebSocketDialer {
+            override suspend fun connect(request: WebSocketDialRequest) =
+                WebSocketDialResult.Connected(host.acceptConnection(scope))
+        }
+        val routes = listOf(RouteTarget.Direct(RouteKind.Lan, DirectEndpoint("192.168.1.42", 41920)))
+        val keys = pairKeysFor(host)
+        val client = HostClient(host.fingerprint, dialer, scope, closeSettleTimeoutMs = 50L)
+        val store = HostStore(host.fingerprint, scope, viewportDebounceMs = 40L)
+        try {
+            store.bindClient(client)
+            client.connect(routes, keys).getOrThrow()
+            val server1 = host.activeServerSessions.single()
+
+            // 1. sYou holds control; sPendingTake has an unacknowledged Take attach; sDesktop lost control to Desktop.
+            store.attachTerminal("sYou", 44, 28, 9, 18, control = ControlMode.Take).getOrThrow()
+            store.attachTerminal("sPendingTake", 44, 28, 9, 18, control = ControlMode.Take).getOrThrow()
+            store.attachTerminal("sDesktop", 44, 28, 9, 18, control = ControlMode.Take).getOrThrow()
+
+            server1.sendMessage(HostMessage.SnapshotPush(Snapshot("sYou", seq = 7L, cols = 44, rows = 28, data = TerminalBytes("ok".toByteArray()), more = false)))
+            server1.sendMessage(HostMessage.ResizedPush(Resized("sYou", seq = 7L, cols = 44, rows = 28, cellWidth = 9, cellHeight = 18, controller = Controller.You)))
+            server1.sendMessage(HostMessage.SnapshotPush(Snapshot("sDesktop", seq = 9L, cols = 44, rows = 28, data = TerminalBytes("ok".toByteArray()), more = false)))
+            server1.sendMessage(HostMessage.ResizedPush(Resized("sDesktop", seq = 9L, cols = 44, rows = 28, cellWidth = 9, cellHeight = 18, controller = Controller.You)))
+            server1.sendMessage(HostMessage.ResizedPush(Resized("sDesktop", seq = 10L, cols = 120, rows = 40, cellWidth = 9, cellHeight = 18, controller = Controller.Desktop)))
+            waitUntil {
+                store.terminals.value["sYou"]?.controller == Controller.You &&
+                    store.terminals.value["sDesktop"]?.controller == Controller.Desktop
+            }
+
+            // Disconnect and reconnect with host returning AttachResult(resumed = true) and NO fresh Resized!
+            client.disconnect()
+            waitUntil { store.terminals.value["sYou"]?.attached == false }
+            assertEquals(Controller.None, store.terminals.value["sYou"]?.controller)
+            assertEquals(Controller.None, store.terminals.value["sDesktop"]?.controller)
+
+            host.receivedClientMessages.clear()
+            replyResumed = true
+            client.connect(routes, keys).getOrThrow()
+            waitUntil { host.receivedClientMessages.count { it is ClientMessage.Attach } == 3 }
+            waitUntil {
+                store.terminals.value["sYou"]?.attached == true &&
+                    store.terminals.value["sPendingTake"]?.attached == true &&
+                    store.terminals.value["sDesktop"]?.attached == true
+            }
+
+            val reattaches = host.receivedClientMessages.filterIsInstance<ClientMessage.Attach>().associateBy { it.request.session }
+            assertEquals(ControlMode.Take, reattaches.getValue("sYou").request.control)
+            assertEquals(7L, reattaches.getValue("sYou").request.resume)
+            assertEquals(ControlMode.Take, reattaches.getValue("sPendingTake").request.control)
+            assertEquals(ControlMode.IfFree, reattaches.getValue("sDesktop").request.control)
+            assertEquals(10L, reattaches.getValue("sDesktop").request.resume)
+
+            // Resumed attaches without a fresh Resized restore priorController instead of leaving Controller.None.
+            assertEquals(Controller.You, store.terminals.value["sYou"]?.controller)
+            assertEquals(Controller.Desktop, store.terminals.value["sDesktop"]?.controller)
+
+            // 2. detachTerminal and releaseTerminal clear per-session control tracking.
+            store.detachTerminal("sYou").getOrThrow()
+            store.detachTerminal("sPendingTake").getOrThrow()
+            store.detachTerminal("sDesktop").getOrThrow()
+            store.attachTerminal("sYou", 44, 28, 9, 18, control = ControlMode.IfFree).getOrThrow()
+
+            val ctrl = store.openTerminal("sRelease")
+            ctrl.viewport(Grid(44, 28, 9, 18))
+            ctrl.attach()
+            waitUntil { store.terminals.value["sRelease"]?.attached == true }
+            host.activeServerSessions.last().sendMessage(
+                HostMessage.ResizedPush(Resized("sRelease", seq = 1L, cols = 44, rows = 28, cellWidth = 9, cellHeight = 18, controller = Controller.You)),
+            )
+            waitUntil { store.terminals.value["sRelease"]?.controller == Controller.You }
+            store.releaseTerminal("sRelease")
+            store.attachTerminal("sRelease", 44, 28, 9, 18, control = ControlMode.IfFree).getOrThrow()
+
+            client.disconnect()
+            waitUntil { store.terminals.value["sYou"]?.attached == false }
+            host.receivedClientMessages.clear()
+            client.connect(routes, keys).getOrThrow()
+            waitUntil { host.receivedClientMessages.count { it is ClientMessage.Attach } == 2 }
+            val afterClear = host.receivedClientMessages.filterIsInstance<ClientMessage.Attach>().associateBy { it.request.session }
+            assertEquals(ControlMode.IfFree, afterClear.getValue("sYou").request.control)
+            assertEquals(ControlMode.IfFree, afterClear.getValue("sRelease").request.control)
+        } finally {
+            client.disconnect()
+            client.close()
             scope.cancel()
         }
     }
