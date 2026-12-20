@@ -21,6 +21,8 @@ Gradle's `buildTerminal` task invokes [scripts/build-ghostty.sh](../../scripts/b
 
 Zig builds a PIC static archive in ReleaseFast mode with the supplied dependency directory and SIMD disabled. The release's build metadata uses the Ghostty application version `1.4.1-dev`. The VT release itself is `vt-1.0.2` at `573c4a21e02311ae87844af26b6a7a179f82858e`. NDK Clang links the archive and [JNI bridge](../../app/src/main/terminal/native/ghostty.c) into `jni/<abi>/librunner_vt.so` for `arm64-v8a` and `x86_64` targeting API 31. The linker uses `-z max-page-size=16384`. The script prints every LOAD segment with `llvm-readelf -lW` and fails for alignment below `0x4000`. Gradle packages only the Android libraries. The separate `buildHostTerminal` task links the same bridge for JVM tests on the build machine.
 
+The text renderer consumes no Kitty graphics, so both builds set `-Dvt-features=-kitty-graphics`. Ghostty still consumes those escape sequences. This removes Wuffs, whose hidden allocation stubs in a libc-free Zig archive otherwise intercept JNI's `calloc` and `free` on Android. The script checks the final dynamic symbols with `llvm-nm` and fails unless both calls resolve through Android's libc.
+
 Ghostty's MIT license and dependency notices are under `app/src/main/assets/licenses/`. The four JetBrainsMonoNerdFontMono faces, OFL and Nerd Fonts notice are under `app/src/main/assets/fonts/`.
 
 ## Ownership and ordering

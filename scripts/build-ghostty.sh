@@ -3,7 +3,7 @@ set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 native="$root/app/src/main/terminal/native"
-build="$root/app/build/ghostty"
+build="${2:-$root/app/build/ghostty}"
 version=1.0.2
 src="libghostty-vt-$version"
 mkdir -p "$build"
@@ -29,8 +29,9 @@ if ! cmp -s "$native/preceding.zig" "$src/.preceding"; then
 fi
 
 compile_vt() {
+    # Wuffs supplies hidden calloc/free stubs in no-libc builds that shadow Bionic in JNI.
     (cd "$src" && zig build --system "../$src-deps" -Demit-lib-vt -Demit-xcframework=false \
-        -Doptimize=ReleaseFast -Dsimd=false -Dversion-string=1.4.1-dev \
+        -Doptimize=ReleaseFast -Dsimd=false -Dvt-features=-kitty-graphics -Dversion-string=1.4.1-dev \
         -Dtarget="$1" --prefix "../$2")
 }
 
@@ -56,6 +57,10 @@ for abi in arm64-v8a x86_64; do
     "$bin/$arch-linux-android31-clang" "${common[@]}" "$abi/lib/libghostty-vt.a" \
         -Wl,-z,max-page-size=16384,-z,defs,--exclude-libs,ALL,-soname,librunner_vt.so -lm -o "$lib"
     "$bin/llvm-strip" --strip-unneeded "$lib"
+    "$bin/llvm-nm" -D -u "$lib" | awk -v abi="$abi" '
+        $2 == "calloc@LIBC" { alloc=1 }
+        $2 == "free@LIBC" { release=1 }
+        END { if (!alloc || !release) { print abi, "JNI must import calloc and free from libc"; exit 1 } }'
     "$bin/llvm-readelf" -lW "$lib" | awk -v abi="$abi" '
         $1 == "LOAD" { print abi, $0; n++; if (length($NF) < 6 || (length($NF) == 6 && $NF < "0x4000")) bad=1 }
         END { exit (!n || bad) }'

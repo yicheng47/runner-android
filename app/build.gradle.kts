@@ -89,7 +89,7 @@ val buildTerminal = tasks.register<BuildTerminalTask>("buildTerminal") {
     inputs.files(rootProject.file("scripts/build-ghostty.sh"), fileTree("src/main/terminal/native"))
     jni.set(ghostty.map { it.dir("jni") })
     environment("ANDROID_HOME", androidComponents.sdkComponents.sdkDirectory.get().asFile)
-    commandLine("bash", rootProject.file("scripts/build-ghostty.sh"), "android")
+    commandLine("bash", rootProject.file("scripts/build-ghostty.sh"), "android", ghostty.get().asFile)
 }
 androidComponents.onVariants { variant ->
     variant.sources.jniLibs?.addGeneratedSourceDirectory(buildTerminal, BuildTerminalTask::jni)
@@ -100,7 +100,7 @@ val buildHostTerminal by tasks.registering(Exec::class) {
     inputs.files(rootProject.file("scripts/build-ghostty.sh"), fileTree("src/main/terminal/native"))
     outputs.file(ghostty.map { it.file("host/${System.mapLibraryName("runner_vt")}") })
     environment("JAVA_HOME", System.getProperty("java.home"))
-    commandLine("bash", rootProject.file("scripts/build-ghostty.sh"), "host")
+    commandLine("bash", rootProject.file("scripts/build-ghostty.sh"), "host", ghostty.get().asFile)
 }
 tasks.withType<Test>().configureEach {
     dependsOn(buildHostTerminal)
