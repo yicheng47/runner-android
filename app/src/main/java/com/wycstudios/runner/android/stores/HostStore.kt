@@ -48,6 +48,7 @@ import com.wycstudios.runner.android.services.connection.HostEvent
 import com.wycstudios.runner.android.services.connection.ReceiptToken
 import com.wycstudios.runner.android.terminal.TerminalController
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -56,6 +57,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.dropWhile
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.decodeFromJsonElement
@@ -200,6 +202,11 @@ class HostStore(
 
     private val _overview = MutableStateFlow<Overview?>(null)
     val overview: StateFlow<Overview?> = _overview.asStateFlow()
+    private val _isLoadingOverview = MutableStateFlow(false)
+    val isLoadingOverview: StateFlow<Boolean> = _isLoadingOverview.asStateFlow()
+    private val _overviewLoadFailed = MutableStateFlow(false)
+    val overviewLoadFailed: StateFlow<Boolean> = _overviewLoadFailed.asStateFlow()
+    private var initialOpenAttempted = false
 
     private val _catalog = MutableStateFlow<Catalog?>(null)
     val catalog: StateFlow<Catalog?> = _catalog.asStateFlow()
@@ -271,12 +278,23 @@ class HostStore(
         text
     }
 
+    internal fun markOpenFailed() {
+        initialOpenAttempted = true
+        _isLoadingOverview.value = false
+    }
+
     fun bindClient(client: HostClient) {
         unbindClient(preserveState = true)
         boundClient = client
-        stateCollectorJob = scope.launch {
-            client.state.collect { state ->
+        _isLoadingOverview.value = !initialOpenAttempted && _overview.value == null
+        initialOpenAttempted = true
+        stateCollectorJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            // A newly bound client starts Disconnected before its first dial.
+            client.state.dropWhile { it == HostConnectionState.Disconnected }.collect { state ->
                 _connectionState.value = state
+                if (state !is HostConnectionState.Connecting && state !is HostConnectionState.Connected) {
+                    _isLoadingOverview.value = false
+                }
             }
         }
         eventCollectorJob = scope.launch {
@@ -300,6 +318,8 @@ class HostStore(
         stateCollectorJob = null
         eventCollectorJob = null
         boundClient = null
+        _isLoadingOverview.value = false
+        _overviewLoadFailed.value = false
         clearTransientTransportState()
         if (!preserveState) {
             synchronized(subscriptionLock) {
@@ -424,10 +444,15 @@ class HostStore(
 
     suspend fun refreshOverview(): Result<Overview> {
         val client = boundClient ?: return Result.failure(IllegalStateException("Host is not connected."))
-        return client.request { id -> ClientMessage.Overview(OverviewRequest(id)) }
-            .mapCatching { element ->
-                CompanionJson.decodeFromJsonElement<Overview>(element).also { _overview.value = it }
-            }
+        _overviewLoadFailed.value = false
+        val result = client.request { id -> ClientMessage.Overview(OverviewRequest(id)) }
+            .mapCatching { element -> CompanionJson.decodeFromJsonElement<Overview>(element) }
+        if (boundClient === client) {
+            result.onSuccess { _overview.value = it }
+            _overviewLoadFailed.value = result.isFailure && _overview.value == null
+            _isLoadingOverview.value = false
+        }
+        return result
     }
 
     suspend fun refreshCatalog(): Result<Catalog> {
@@ -969,6 +994,7 @@ class HostStore(
     }
 
     private fun handleDisconnected() {
+        _isLoadingOverview.value = false
         resubscribeJob?.cancel()
         resubscribeJob = null
         clearTransientTransportState()
@@ -1088,7 +1114,11 @@ class HostStore(
         receipt: ReceiptToken? = null,
     ) {
         when (message) {
-            is HostMessage.OverviewPush -> _overview.value = message.value
+            is HostMessage.OverviewPush -> {
+                _overview.value = message.value
+                _overviewLoadFailed.value = false
+                _isLoadingOverview.value = false
+            }
             is HostMessage.Status -> applyStatusPush(message.value)
             is HostMessage.Feed -> applyFeedAppended(message.value)
             is HostMessage.SnapshotPush -> synchronized(controllers) { applySnapshot(message.value, client, receipt) }
