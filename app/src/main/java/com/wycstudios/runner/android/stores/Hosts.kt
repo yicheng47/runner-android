@@ -44,6 +44,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -71,6 +73,15 @@ data class StandbyProbeSnapshot(
     val lanDiagnostic: DirectRouteDiagnostic? = null,
     val tailscaleDiagnostic: DirectRouteDiagnostic? = null,
 )
+
+data class SessionsState(
+    val computer: Computer?,
+    val isLoadingSessions: Boolean,
+    val directoryUnavailable: Boolean = false,
+) {
+    val sessionsComputerName: String
+        get() = computer?.name ?: if (isLoadingSessions) "Finding computers…" else "No computer"
+}
 
 /**
  * Process-scoped coordinator enforcing:
@@ -208,6 +219,39 @@ class Hosts(
             standbyMap = _standbyProbes.value,
         ),
     )
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    val sessions: StateFlow<SessionsState> = openSessionsHost.flatMapLatest { openFp ->
+        val loading = openFp?.let { hostStoreFor(it).isLoadingOverview } ?: flowOf(true)
+        combine(computers, accountStore.state, loading) { list, account, pending ->
+            sessionsState(list, account, openFp, pending)
+        }
+    }.stateIn(
+        scope, SharingStarted.Eagerly,
+        sessionsState(computers.value, accountStore.state.value, openFp = null, pending = true),
+    )
+
+    private fun sessionsState(
+        list: List<Computer>,
+        account: AccountState,
+        openFp: String?,
+        pending: Boolean,
+    ): SessionsState {
+        val selected = openFp ?: localStore.current.sessionsHost
+        val computer = list.firstOrNull { it.paired && it.fingerprint == selected }
+        if (computer == null) {
+            val signedIn = account as? AccountState.SignedIn
+            return SessionsState(
+                computer = null,
+                isLoadingSessions = signedIn?.initialHostSyncPending == true || localStore.current.sessionsHost != null,
+                directoryUnavailable = signedIn?.lastError != null,
+            )
+        }
+        val enabled = !computer.isTurnedOff && computer.availableRoutes.any {
+            it !in computer.routeOverride?.disabled.orEmpty()
+        }
+        return SessionsState(computer, pending && enabled && hostStoreFor(computer.fingerprint).overview.value == null)
+    }
 
     fun hostStoreFor(fingerprint: String): HostStore = synchronized(storesLock) {
         hostStores.getOrPut(fingerprint) {
@@ -481,10 +525,7 @@ class Hosts(
                     is HostIntent.EnsureOpen -> {
                         val isLatest = synchronized(dialLock) { intent.generation == latestOpenGeneration }
                         if (isLatest && _openSessionsHost.value == null) {
-                            val paired = localStore.current.computers
-                            if (paired.isNotEmpty()) {
-                                val candidate = paired.entries.firstOrNull { !it.value.isTurnedOff }?.key
-                                    ?: paired.keys.first()
+                            localStore.current.sessionsHost?.let { candidate ->
                                 runTrackableDial(candidate) { openHost(candidate) }
                             }
                         }
@@ -625,17 +666,26 @@ class Hosts(
         _standbyProbes.update { it - fingerprint }
         if (local.isTurnedOff) {
             closeActiveClientLocked()
+            localStore.selectComputer(fingerprint)
+            hostStoreFor(fingerprint).markOpenFailed()
             _openSessionsHost.value = fingerprint
             return Result.failure(IllegalStateException(OUTGOING_TURNED_OFF_ERROR))
         }
         val keys = try {
-            secretStore.getHostKeys(fingerprint)
+            secretStore.getHostKeys(fingerprint) ?: throw SecretStoreException("Missing saved keys for computer.")
         } catch (err: SecretStoreException) {
+            if (_openSessionsHost.value == null) {
+                hostStoreFor(fingerprint).markOpenFailed()
+                _activeConnection.value = fingerprint to HostConnectionState.Error("Could not load saved pairing keys.")
+                _openSessionsHost.value = fingerprint
+            }
             return Result.failure(err)
-        } ?: return Result.failure(IllegalStateException("Missing saved keys for computer."))
+        }
+        localStore.selectComputer(fingerprint)
         val targets = buildOrderedTargets(fingerprint, local)
         if (targets.isEmpty()) {
             closeActiveClientLocked()
+            hostStoreFor(fingerprint).markOpenFailed()
             _openSessionsHost.value = fingerprint
             val lanBlockedByPermission = local.lan != null &&
                 RouteKind.Lan !in local.routeOverride?.disabled.orEmpty() &&
@@ -657,7 +707,6 @@ class Hosts(
             }
         }
         closeActiveClientLocked()
-        _openSessionsHost.value = fingerprint
         _standbyProbes.update { it - fingerprint }
         return connectNewClientLocked(fingerprint, targets, keys)
     }
@@ -670,6 +719,7 @@ class Hosts(
         val client = createClient(fingerprint)
         val store = hostStoreFor(fingerprint)
         store.bindClient(client)
+        _openSessionsHost.value = fingerprint
         attachActiveClientLocked(client, autoReconnectArmed = AtomicBoolean(true))
 
         val result = try {
@@ -944,6 +994,9 @@ class Hosts(
         previousWasConnected: Boolean,
     ) {
         closeActiveClientLocked()
+        if (localStore.get(attemptedFp) == null) {
+            synchronized(storesLock) { hostStores.remove(attemptedFp) }
+        }
         if (previousOpenFp != null && localStore.get(previousOpenFp) != null) {
             _openSessionsHost.value = previousOpenFp
             val shouldReconnect = (previousOpenFp != attemptedFp || previousWasConnected) &&
@@ -1227,27 +1280,17 @@ class Hosts(
     }
 
     suspend fun syncAccountHosts(): Result<List<Computer>> {
-        val res = accountStore.refreshHostsWithContext()
-        res.onSuccess { synced ->
-            if (synced != null) {
-                val activeCred = accountStore.currentCredential()
-                if (activeCred != null &&
-                    activeCred.origin == synced.origin &&
-                    activeCred.credential.value == synced.credential.value
-                ) {
-                    val fingerprints = runCatching { secretStore.listHostKeyFingerprints() }.getOrDefault(emptySet())
-                    localStore.mergeRelayHosts(
-                        origin = synced.origin,
-                        relayHosts = synced.hosts,
-                        pairedKeyFingerprints = fingerprints,
-                        pairedAtLookup = { fp ->
-                            runCatching { secretStore.getHostKeys(fp)?.pairedAt }.getOrNull() ?: nowIso()
-                        },
-                    )
-                }
-            }
-        }
-        return res.map { it?.hosts.orEmpty() }
+        return accountStore.refreshHostsWithContext { synced ->
+            val fingerprints = runCatching { secretStore.listHostKeyFingerprints() }.getOrDefault(emptySet())
+            localStore.mergeRelayHosts(
+                origin = synced.origin,
+                relayHosts = synced.hosts,
+                pairedKeyFingerprints = fingerprints,
+                pairedAtLookup = { fp ->
+                    runCatching { secretStore.getHostKeys(fp)?.pairedAt }.getOrNull() ?: nowIso()
+                },
+            )
+        }.map { it?.hosts.orEmpty() }
     }
 
     /**

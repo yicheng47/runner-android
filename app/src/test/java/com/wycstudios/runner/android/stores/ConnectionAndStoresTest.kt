@@ -28,6 +28,7 @@ import com.wycstudios.runner.android.models.companion.ResultMessage
 import com.wycstudios.runner.android.models.companion.NeedsYouReason
 import com.wycstudios.runner.android.models.companion.Output
 import com.wycstudios.runner.android.models.companion.Overview
+import com.wycstudios.runner.android.models.companion.Pane
 import com.wycstudios.runner.android.models.companion.Resized
 import com.wycstudios.runner.android.models.companion.Session
 import com.wycstudios.runner.android.models.companion.SessionKind
@@ -35,6 +36,7 @@ import com.wycstudios.runner.android.models.companion.SessionStatus
 import com.wycstudios.runner.android.models.companion.Snapshot
 import com.wycstudios.runner.android.models.companion.Status
 import com.wycstudios.runner.android.models.companion.StatusPush
+import com.wycstudios.runner.android.models.companion.Tab
 import com.wycstudios.runner.android.models.companion.TerminalBytes
 import com.wycstudios.runner.android.services.account.AccountService
 import com.wycstudios.runner.android.services.account.HttpJsonResponse
@@ -62,13 +64,20 @@ import com.wycstudios.runner.android.terminal.TerminalKey
 import com.wycstudios.runner.android.testsupport.FakeRunnerHost
 import com.wycstudios.runner.android.testsupport.FakeWebSocketPair
 import com.wycstudios.runner.android.testsupport.InMemorySecretStore
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.encodeToJsonElement
 import org.junit.Assert.assertEquals
@@ -109,6 +118,289 @@ class ConnectionAndStoresTest {
             hostPublicKey = host.hostKeyPair.publicKeyCopy(),
             pairedAt = "2026-12-20T00:00:00Z",
         )
+    }
+
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun sessionsWaitOnlyForTheFirstDirectorySyncAndSettleOnEmptyUnpairedOrError() = runTest {
+        val unpaired = """{"hosts":[{"id":"42","name":"Studio","fingerprint":"630d cd29 66c4 3366 9112"}]}"""
+        for (response in listOf("{}", unpaired, null)) {
+            val secrets = InMemorySecretStore()
+            secrets.putAccountCredential(AccountCredential("https://runner.example", "1", Secret("test")))
+            var gate = CompletableDeferred<Unit>()
+            val http = object : JsonHttpClient {
+                override suspend fun postJson(url: String, bodyJson: String, bearerToken: Secret?): Result<HttpJsonResponse> {
+                    gate.await()
+                    return if (response == null) Result.failure(ConnectException("offline"))
+                    else Result.success(HttpJsonResponse(200, response))
+                }
+            }
+            val account = AccountStore(secrets, AccountService(http))
+            val hosts = sessionsHosts(backgroundScope, secrets, account)
+            assertEquals("Finding computers…", hosts.sessions.value.sessionsComputerName)
+            assertTrue(hosts.sessions.value.isLoadingSessions)
+            val sync = hosts.requestSyncAccountHosts()
+            runCurrent()
+            assertTrue(hosts.sessions.value.isLoadingSessions)
+            gate.complete(Unit)
+            sync.join()
+            runCurrent()
+            assertFalse(hosts.sessions.value.isLoadingSessions)
+            assertEquals(response == null, hosts.sessions.value.directoryUnavailable)
+            assertEquals("No computer", hosts.sessions.value.sessionsComputerName)
+            assertEquals(response == unpaired, hosts.computers.value.any { !it.paired })
+            gate = CompletableDeferred()
+            val refresh = hosts.requestSyncAccountHosts()
+            runCurrent()
+            assertFalse(hosts.sessions.value.isLoadingSessions)
+            assertEquals(response == null, hosts.sessions.value.directoryUnavailable)
+            gate.complete(Unit)
+            refresh.join()
+            account.signOut()
+            runCurrent()
+            assertFalse(hosts.sessions.value.isLoadingSessions)
+            assertFalse(hosts.sessions.value.directoryUnavailable)
+        }
+    }
+
+    private fun sessionsHosts(
+        scope: CoroutineScope,
+        secrets: InMemorySecretStore,
+        account: AccountStore = AccountStore(secrets, AccountService(unusedHttp)),
+        connect: suspend () -> WebSocketDialResult = { error("Unexpected dial") },
+    ): Hosts {
+        val dialer = object : WebSocketDialer {
+            override suspend fun connect(request: WebSocketDialRequest) = connect()
+        }
+        return Hosts(secrets, LocalComputerStore(tempFolder.root), account, PreferencesStore(tempFolder.root), dialer, scope)
+    }
+
+    private fun saveComputer(host: FakeRunnerHost, secrets: InMemorySecretStore, name: String = "Studio") {
+        val keys = pairKeysFor(host)
+        secrets.putHostKeys(keys)
+        LocalComputerStore(tempFolder.root).upsertPaired(
+            host.fingerprint, name, keys.pairedAt, lan = DirectEndpoint("192.168.1.42", 41920),
+        )
+    }
+
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun sessionsRememberSelectionAndKeepRowsThroughDisconnectAndReconnect() = runTest {
+        val host = FakeRunnerHost()
+        val secrets = InMemorySecretStore()
+        saveComputer(host, secrets, "Old name")
+        saveComputer(FakeRunnerHost(), secrets, "Other computer")
+        val previous = sessionsHosts(backgroundScope, secrets) {
+            WebSocketDialResult.Connected(host.acceptConnection(backgroundScope))
+        }
+        previous.openHost(host.fingerprint).getOrThrow()
+        previous.disconnectActiveHost()
+
+        var gate = CompletableDeferred<Unit>()
+        val hosts = sessionsHosts(backgroundScope, secrets) {
+            gate.await()
+            WebSocketDialResult.Connected(host.acceptConnection(backgroundScope))
+        }
+        val store = hosts.hostStoreFor(host.fingerprint)
+        assertEquals("Studio", hosts.sessions.value.sessionsComputerName)
+        assertTrue(hosts.sessions.value.isLoadingSessions)
+        val opening = hosts.requestEnsureOpenHost()
+        runCurrent()
+        assertEquals(host.fingerprint, hosts.openSessionsHost.value)
+        assertEquals(HostConnectionState.Connecting, store.connectionState.value)
+        assertTrue(store.isLoadingOverview.value)
+        assertTrue(hosts.sessions.value.isLoadingSessions)
+        gate.complete(Unit)
+        opening.join()
+        runCurrent()
+        assertTrue(store.connectionState.value is HostConnectionState.Connected)
+        assertTrue(store.isLoadingOverview.value)
+        assertTrue(hosts.sessions.value.isLoadingSessions)
+
+        val overview = Overview(
+            projects = emptyList(),
+            tabs = listOf(Tab("t1", name = "Main", pinned = true, panes = Pane.Leaf("s1"), shells = emptyList())),
+            missions = emptyList(),
+            sessions = mapOf(
+                "s1" to Session(kind = SessionKind.Chat, title = "Main", status = SessionStatus(status = Status.Idle, unread = false)),
+            ),
+        )
+        host.onClientMessage = { msg, reply ->
+            reply(HostMessage.Result(ResultMessage(msg.requestId()!!, CompanionJson.encodeToJsonElement(overview))))
+        }
+        store.refreshOverview().getOrThrow()
+        runCurrent()
+        assertFalse(store.isLoadingOverview.value)
+        assertFalse(hosts.sessions.value.isLoadingSessions)
+        hosts.disconnectActiveHost()
+        runCurrent()
+        assertFalse(hosts.sessions.value.isLoadingSessions)
+        assertEquals(overview, store.overview.value)
+        gate = CompletableDeferred()
+        val retry = hosts.requestOpenHost(host.fingerprint)
+        runCurrent()
+        assertEquals(HostConnectionState.Connecting, store.connectionState.value)
+        assertFalse(hosts.sessions.value.isLoadingSessions)
+        assertEquals(overview, store.overview.value)
+        gate.complete(Unit)
+        retry.join()
+        runCurrent()
+        assertFalse(hosts.sessions.value.isLoadingSessions)
+        assertEquals(overview, store.overview.value)
+    }
+
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun pausedOrFailedFirstOverviewEndsLoadingAndAPushCanStillPopulateTheList() = runTest {
+        val host = FakeRunnerHost()
+        val secrets = InMemorySecretStore()
+        saveComputer(host, secrets)
+        fun newHosts() = sessionsHosts(backgroundScope, secrets) {
+            WebSocketDialResult.Connected(host.acceptConnection(backgroundScope))
+        }
+        val paused = newHosts()
+        paused.openHost(host.fingerprint).getOrThrow()
+        runCurrent()
+        assertTrue(paused.sessions.value.isLoadingSessions)
+        host.activeServerSessions.last().sendMessage(HostMessage.ClosingNotice(Closing(ClosingReason.Paused)))
+        runCurrent()
+        assertTrue(paused.activeConnectionState.value.second is HostConnectionState.Paused)
+        assertFalse(paused.sessions.value.isLoadingSessions)
+        paused.disconnectActiveHost()
+
+        val hosts = newHosts()
+        hosts.openHost(host.fingerprint).getOrThrow()
+        val store = hosts.hostStoreFor(host.fingerprint)
+        assertTrue(store.isLoadingOverview.value)
+        assertFalse(store.overviewLoadFailed.value)
+        assertTrue(store.refreshOverview().isFailure)
+        runCurrent()
+        assertTrue(store.connectionState.value is HostConnectionState.Connected)
+        assertTrue(store.overviewLoadFailed.value)
+        assertFalse(hosts.sessions.value.isLoadingSessions)
+        val empty = Overview(emptyList(), emptyList(), emptyList(), emptyMap())
+        host.activeServerSessions.last().sendMessage(HostMessage.OverviewPush(empty))
+        runCurrent()
+        assertEquals(empty, store.overview.value)
+        assertFalse(store.overviewLoadFailed.value)
+        assertTrue(store.refreshOverview().isFailure)
+        assertFalse(store.overviewLoadFailed.value)
+        assertEquals(empty, store.overview.value)
+        assertFalse(hosts.sessions.value.isLoadingSessions)
+    }
+
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun failedFirstDialEndsLoadingDuringBackoffAndAutomaticRetry() = runTest {
+        val host = FakeRunnerHost()
+        val secrets = InMemorySecretStore()
+        saveComputer(host, secrets)
+        var attempts = 0
+        val hosts = sessionsHosts(backgroundScope, secrets) {
+            if (++attempts > 1) delay(100)
+            WebSocketDialResult.Failed(ConnectException("offline"), DirectProbeFailureKind.ConnectionRefused)
+        }
+        hosts.setForeground(true)
+        hosts.requestEnsureOpenHost().join()
+        runCurrent()
+        assertTrue(hosts.activeConnectionState.value.second is HostConnectionState.Error)
+        assertFalse(hosts.sessions.value.isLoadingSessions)
+        advanceTimeBy(Hosts.DEFAULT_AUTO_RECONNECT_BASE_DELAY_MS)
+        runCurrent()
+        assertEquals(2, attempts)
+        assertEquals(HostConnectionState.Connecting, hosts.activeConnectionState.value.second)
+        assertFalse(hosts.sessions.value.isLoadingSessions)
+        advanceTimeBy(101)
+        assertFalse(hosts.sessions.value.isLoadingSessions)
+    }
+
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun disabledRoutesAndTurnedOffComputerSettleWithoutADial() = runTest {
+        val host = FakeRunnerHost()
+        val secrets = InMemorySecretStore()
+        saveComputer(host, secrets)
+        val local = LocalComputerStore(tempFolder.root)
+        local.setRouteEnabled(host.fingerprint, RouteKind.Lan, false)
+        val hosts = sessionsHosts(backgroundScope, secrets)
+        assertFalse(hosts.sessions.value.isLoadingSessions)
+        hosts.requestEnsureOpenHost().join()
+        runCurrent()
+        assertFalse(hosts.sessions.value.isLoadingSessions)
+        local.setRouteEnabled(host.fingerprint, RouteKind.Lan, true)
+        local.setTurnedOff(host.fingerprint, true)
+        val cold = sessionsHosts(backgroundScope, secrets) {
+            WebSocketDialResult.Connected(host.acceptConnection(backgroundScope))
+        }
+        assertFalse(cold.sessions.value.isLoadingSessions)
+        cold.requestEnsureOpenHost().join()
+        runCurrent()
+        assertTrue(cold.sessions.value.computer!!.isTurnedOff)
+        assertFalse(cold.sessions.value.isLoadingSessions)
+        cold.requestSetTurnedOff(host.fingerprint, false).join()
+        runCurrent()
+        assertTrue(cold.activeConnectionState.value.second is HostConnectionState.Connected)
+        assertFalse(cold.sessions.value.isLoadingSessions)
+        assertFalse(cold.hostStoreFor(host.fingerprint).overviewLoadFailed.value)
+    }
+
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun recoveryShowsOverviewFailureOnlyAfterTheRequestFailsAndClearsItOnRetry() = runTest {
+        val host = FakeRunnerHost()
+        val secrets = InMemorySecretStore()
+        saveComputer(host, secrets)
+        val hosts = sessionsHosts(backgroundScope, secrets) {
+            WebSocketDialResult.Connected(host.acceptConnection(backgroundScope))
+        }
+        val store = hosts.hostStoreFor(host.fingerprint)
+        hosts.openHost(host.fingerprint).getOrThrow()
+        assertTrue(store.refreshOverview().isFailure)
+        assertTrue(store.overviewLoadFailed.value)
+        hosts.disconnectActiveHost()
+        assertFalse(store.overviewLoadFailed.value)
+        hosts.openHost(host.fingerprint).getOrThrow()
+        runCurrent()
+        assertFalse(hosts.sessions.value.isLoadingSessions)
+        assertFalse(store.overviewLoadFailed.value)
+
+        val empty = Overview(emptyList(), emptyList(), emptyList(), emptyMap())
+        var response = CompletableDeferred<JsonElement>()
+        host.onClientMessage = { msg, reply ->
+            reply(HostMessage.Result(ResultMessage(msg.requestId()!!, response.await())))
+        }
+        val failed = async { store.refreshOverview() }
+        runCurrent()
+        assertFalse(store.overviewLoadFailed.value)
+        response.complete(JsonNull)
+        assertTrue(failed.await().isFailure)
+        assertTrue(store.overviewLoadFailed.value)
+
+        response = CompletableDeferred()
+        val retry = async { store.refreshOverview() }
+        runCurrent()
+        assertFalse(store.overviewLoadFailed.value)
+        assertFalse(hosts.sessions.value.isLoadingSessions)
+        response.complete(CompanionJson.encodeToJsonElement(empty))
+        assertEquals(empty, retry.await().getOrThrow())
+        assertFalse(store.overviewLoadFailed.value)
+    }
+
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun abortedFirstPairingDoesNotConsumeTheFirstOverviewLoad() = runTest {
+        val host = FakeRunnerHost()
+        val secret = makePairingSecret()
+        val link = PairingLink(host.fingerprint, secret, name = "Studio", lan = "192.168.1.42")
+        val hosts = sessionsHosts(backgroundScope, InMemorySecretStore()) {
+            WebSocketDialResult.Connected(host.acceptConnection(backgroundScope))
+        }
+        assertTrue(hosts.pairWithLink(link).isFailure)
+        host.pairingSecret = secret.value
+        hosts.pairWithLink(link).getOrThrow()
+        runCurrent()
+        assertTrue(hosts.sessions.value.isLoadingSessions)
+        assertFalse(hosts.hostStoreFor(host.fingerprint).overviewLoadFailed.value)
     }
 
     @Test

@@ -85,7 +85,13 @@ data class LocalComputer(
 data class LocalDirectory(
     val version: Int = CURRENT_VERSION,
     val computers: Map<String, LocalComputer> = emptyMap(),
+    val selectedFingerprint: String? = null,
 ) {
+    val sessionsHost: String?
+        get() = selectedFingerprint?.takeIf { it in computers }
+            ?: computers.entries.firstOrNull { !it.value.isTurnedOff }?.key
+            ?: computers.keys.firstOrNull()
+
     companion object {
         const val CURRENT_VERSION: Int = 1
     }
@@ -174,13 +180,23 @@ class LocalComputerStore(
             tailscale = nextTs,
             routeOverride = routeOverride,
         )
-        mutateAndSave { it.copy(computers = it.computers + (fingerprint to entry)) }
+        mutateAndSave { it.copy(computers = it.computers + (fingerprint to entry), selectedFingerprint = fingerprint) }
         entry
+    }
+
+    fun selectComputer(fingerprint: String) = synchronized(lock) {
+        if (current.selectedFingerprint == fingerprint || fingerprint !in current.computers) return
+        mutateAndSave { it.copy(selectedFingerprint = fingerprint) }
     }
 
     fun remove(fingerprint: String): Boolean = synchronized(lock) {
         if (fingerprint !in _directory.value.computers) return false
-        mutateAndSave { it.copy(computers = it.computers - fingerprint) }
+        mutateAndSave {
+            it.copy(
+                computers = it.computers - fingerprint,
+                selectedFingerprint = it.selectedFingerprint?.takeUnless { fp -> fp == fingerprint },
+            )
+        }
         true
     }
 

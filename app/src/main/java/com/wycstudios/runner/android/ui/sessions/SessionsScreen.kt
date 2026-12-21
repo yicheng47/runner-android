@@ -1,7 +1,14 @@
 package com.wycstudios.runner.android.ui.sessions
 
+import android.animation.ValueAnimator
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.EaseInOut
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -16,6 +23,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -46,11 +54,16 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -101,14 +114,13 @@ fun SessionsScreen(
     val openHostFp by hosts.openSessionsHost.collectAsState()
     val activeConnPair by hosts.activeConnectionState.collectAsState()
 
-    val pairedComputers = remember(computers) { computers.filter { it.paired } }
-    val activeComputer = remember(pairedComputers, openHostFp) {
-        pairedComputers.firstOrNull { it.fingerprint == openHostFp } ?: pairedComputers.firstOrNull()
-    }
+    val sessions by hosts.sessions.collectAsState()
+    val activeComputer = sessions.computer
     val activeStore: HostStore? = remember(activeComputer?.fingerprint) {
         activeComputer?.fingerprint?.let { hosts.hostStoreFor(it) }
     }
     val overview by activeStore?.overview?.collectAsState() ?: remember { mutableStateOf<Overview?>(null) }
+    val overviewLoadFailed = activeStore?.overviewLoadFailed?.collectAsState()?.value == true
     val catalog by activeStore?.catalog?.collectAsState() ?: remember { mutableStateOf<Catalog?>(null) }
     val connectionState = if (activeConnPair.first == activeComputer?.fingerprint) {
         activeConnPair.second
@@ -116,8 +128,10 @@ fun SessionsScreen(
         HostConnectionState.Disconnected
     }
 
-    var viewMenuOpen by remember { mutableStateOf(false) }
-    var newMenuOpen by remember { mutableStateOf(false) }
+    val sessionsView = navState.sessionsView == SessionsView.Projects || navState.sessionsView == SessionsView.Active
+    val showLoading = sessions.isLoadingSessions && overview == null && (sessionsView || activeComputer == null)
+    var viewMenuOpen by remember(showLoading) { mutableStateOf(false) }
+    var newMenuOpen by remember(showLoading) { mutableStateOf(false) }
     var hostSwitcherOpen by remember { mutableStateOf(false) }
     var teamFilterFocused by remember { mutableStateOf(false) }
     var contextTarget by remember { mutableStateOf<SessionListItem?>(null) }
@@ -160,8 +174,7 @@ fun SessionsScreen(
     }
 
     // Application-scoped opener: never cancelled when openHostFp updates mid-dial.
-    val hasPaired = pairedComputers.isNotEmpty()
-    val needsInitialOpen = hasPaired && openHostFp == null
+    val needsInitialOpen = activeComputer != null && openHostFp == null
     LaunchedEffect(needsInitialOpen) {
         if (needsInitialOpen) {
             hosts.requestEnsureOpenHost()
@@ -170,9 +183,11 @@ fun SessionsScreen(
 
     Box(modifier = Modifier.fillMaxSize()) {
         Column(modifier = Modifier.fillMaxSize()) {
-            if (pairedComputers.isEmpty()) {
+            if (activeComputer == null && !showLoading) {
                 UnpairedTopBar(onScanQr = { router.navigate(Destination.QrScanner()) })
                 UnpairedGuideContent(
+                    directoryUnavailable = sessions.directoryUnavailable,
+                    onRetryDirectory = { hosts.requestSyncAccountHosts() },
                     deepLinkError = navState.deepLinkError,
                     onDismissError = { router.clearDeepLinkError() },
                     onScanQr = { router.navigate(Destination.QrScanner()) },
@@ -204,6 +219,7 @@ fun SessionsScreen(
             } else {
                 SessionsRootTopBar(
                     currentView = navState.sessionsView,
+                    loading = showLoading,
                     crewsCount = catalog?.crews?.size ?: 0,
                     rolesCount = catalog?.roles?.size ?: 0,
                     viewMenuOpen = viewMenuOpen,
@@ -213,8 +229,7 @@ fun SessionsScreen(
                         viewMenuOpen = false
                         router.setSessionsView(it)
                     },
-                    showSearchButton = navState.sessionsView == SessionsView.Projects ||
-                        navState.sessionsView == SessionsView.Active,
+                    showSearchButton = sessionsView,
                     onOpenSearch = { router.openSearch() },
                     newMenuOpen = newMenuOpen,
                     onToggleNewMenu = { newMenuOpen = !newMenuOpen },
@@ -256,11 +271,15 @@ fun SessionsScreen(
                     contentPadding = PaddingValues(
                         start = 16.dp,
                         end = 16.dp,
-                        top = 6.dp,
+                        top = if (showLoading) 0.dp else 6.dp,
                         bottom = contentBottomPad,
                     ),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    if (showLoading) {
+                        item(key = "loading_sessions") { SessionsLoadingList() }
+                        return@LazyColumn
+                    }
                     if (navState.deepLinkError != null) {
                         item(key = "deeplink_err") {
                             RunnerStatusBanner(
@@ -322,6 +341,7 @@ fun SessionsScreen(
                             HostConnectionBanner(
                                 computer = activeComputer,
                                 state = connectionState,
+                                overviewUnavailable = sessionsView && overview == null && overviewLoadFailed,
                                 isSignedIn = isSignedIn,
                                 hideLanPermissionError = !hasLanGrant && LocalNetworkPermission.isLanEnabledFor(activeComputer),
                                 onRepairQr = {
@@ -340,7 +360,11 @@ fun SessionsScreen(
                                     }
                                 },
                                 onRetry = {
-                                    hosts.requestOpenHost(activeComputer.fingerprint)
+                                    if (connectionState is HostConnectionState.Connected) {
+                                        scope.launch { activeStore?.refreshOverview() }
+                                    } else {
+                                        hosts.requestOpenHost(activeComputer.fingerprint)
+                                    }
                                 },
                                 onEditRoutes = {
                                     router.navigate(Destination.ComputerDetail(activeComputer.fingerprint))
@@ -353,21 +377,7 @@ fun SessionsScreen(
                     when (navState.sessionsView) {
                         SessionsView.Projects -> {
                             val ov = overview
-                            if (ov == null) {
-                                item(key = "loading_projects") {
-                                    EmptySessionsNotice(
-                                        connected = connectionState is HostConnectionState.Connected,
-                                        connecting = connectionState is HostConnectionState.Connecting,
-                                        hostName = activeComputer?.name ?: "computer",
-                                        onRefresh = {
-                                            scope.launch {
-                                                activeStore?.refreshOverview()
-                                                activeStore?.refreshCatalog()
-                                            }
-                                        },
-                                    )
-                                }
-                            } else {
+                            if (ov != null) {
                                 val proj = SessionsProjector.projectProjects(ov, navState.collapsedProjects)
                                 if (proj.pinned.isNotEmpty()) {
                                     item(key = "hdr_pinned") {
@@ -469,16 +479,7 @@ fun SessionsScreen(
 
                         SessionsView.Active -> {
                             val ov = overview
-                            if (ov == null) {
-                                item(key = "loading_active") {
-                                    EmptySessionsNotice(
-                                        connected = connectionState is HostConnectionState.Connected,
-                                        connecting = connectionState is HostConnectionState.Connecting,
-                                        hostName = activeComputer?.name ?: "computer",
-                                        onRefresh = { scope.launch { activeStore?.refreshOverview() } },
-                                    )
-                                }
-                            } else {
+                            if (ov != null) {
                                 val activeProj = SessionsProjector.projectActive(ov)
                                 if (activeProj.pinned.isNotEmpty()) {
                                     item(key = "hdr_active_pinned") {
@@ -637,9 +638,11 @@ fun SessionsScreen(
         if (!navState.searchActive && !teamFilterFocused) {
             FloatingSessionsBottomBar(
                 activeComputer = activeComputer,
+                computerName = sessions.sessionsComputerName,
+                loading = sessions.isLoadingSessions,
                 connectionState = connectionState,
                 onOpenHostSwitcher = {
-                    if (pairedComputers.isEmpty()) {
+                    if (activeComputer == null) {
                         router.navigate(Destination.QrScanner())
                     } else {
                         hosts.requestProbeStandbyHosts()
@@ -654,7 +657,7 @@ fun SessionsScreen(
         }
     }
 
-    if (hostSwitcherOpen) {
+    if (hostSwitcherOpen && activeComputer != null) {
         HostSwitcherSheet(
             computers = computers,
             openHostFingerprint = openHostFp,
@@ -868,6 +871,8 @@ private fun UnpairedTopBar(onScanQr: () -> Unit) {
 
 @Composable
 private fun UnpairedGuideContent(
+    directoryUnavailable: Boolean,
+    onRetryDirectory: () -> Unit,
     deepLinkError: String?,
     onDismissError: () -> Unit,
     onScanQr: () -> Unit,
@@ -892,6 +897,19 @@ private fun UnpairedGuideContent(
                     onSecondaryAction = onDismissError,
                 )
             }
+        }
+        if (directoryUnavailable) {
+            item {
+                RunnerStatusBanner(
+                    title = "Computer directory unavailable",
+                    body = "Check your connection and try again.",
+                    tone = BannerTone.Warning,
+                    icon = RunnerIcons.WifiOff,
+                    primaryActionLabel = "Retry",
+                    onPrimaryAction = onRetryDirectory,
+                )
+            }
+            return@LazyColumn
         }
         item {
             Spacer(modifier = Modifier.height(24.dp))
@@ -1012,6 +1030,7 @@ private fun GuideStepRow(
 @Composable
 private fun SessionsRootTopBar(
     currentView: SessionsView,
+    loading: Boolean,
     crewsCount: Int,
     rolesCount: Int,
     viewMenuOpen: Boolean,
@@ -1041,6 +1060,7 @@ private fun SessionsRootTopBar(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .alpha(if (loading) 0.55f else 1f)
             .padding(horizontal = 16.dp, vertical = 10.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
@@ -1052,7 +1072,7 @@ private fun SessionsRootTopBar(
                     .clip(RoundedCornerShape(20.dp))
                     .background(colors.panel)
                     .border(1.dp, colors.lineStrong, RoundedCornerShape(20.dp))
-                    .clickable(onClick = onToggleViewMenu)
+                    .clickable(enabled = !loading, onClick = onToggleViewMenu)
                     .padding(horizontal = 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1137,7 +1157,7 @@ private fun SessionsRootTopBar(
                         .clip(CircleShape)
                         .background(colors.panel)
                         .border(1.dp, colors.lineStrong, CircleShape)
-                        .clickable(onClick = onOpenSearch),
+                        .clickable(enabled = !loading, onClick = onOpenSearch),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
@@ -1156,7 +1176,7 @@ private fun SessionsRootTopBar(
                         .clip(CircleShape)
                         .background(colors.accentTint)
                         .border(1.dp, colors.accentBorder, CircleShape)
-                        .clickable(onClick = onToggleNewMenu),
+                        .clickable(enabled = !loading, onClick = onToggleNewMenu),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
@@ -1876,6 +1896,7 @@ private fun RoleRow(
 private fun HostConnectionBanner(
     computer: Computer,
     state: HostConnectionState,
+    overviewUnavailable: Boolean,
     isSignedIn: Boolean,
     hideLanPermissionError: Boolean,
     onRepairQr: () -> Unit,
@@ -1932,7 +1953,8 @@ private fun HostConnectionBanner(
                 onSecondaryAction = onEditRoutes,
             )
         }
-        state is HostConnectionState.RouteDisabled -> {
+        state is HostConnectionState.RouteDisabled ||
+            computer.availableRoutes.none { it !in computer.routeOverride?.disabled.orEmpty() } -> {
             RunnerStatusBanner(
                 title = "Route disabled",
                 body = "No enabled routes are available for ${computer.name}. Turn on LAN, Tailscale, or Relay.",
@@ -1942,38 +1964,75 @@ private fun HostConnectionBanner(
                 onPrimaryAction = onEditRoutes,
             )
         }
+        state is HostConnectionState.Disconnected || state is HostConnectionState.Paused -> {
+            RunnerStatusBanner(
+                title = "${computer.name} is offline",
+                body = "Reconnect to update sessions.",
+                tone = BannerTone.Warning,
+                icon = RunnerIcons.WifiOff,
+                primaryActionLabel = "Retry",
+                onPrimaryAction = onRetry,
+                secondaryActionLabel = "Edit routes",
+                onSecondaryAction = onEditRoutes,
+            )
+        }
+        state is HostConnectionState.Connecting -> {
+            RunnerStatusBanner(
+                title = "Reconnecting to ${computer.name}…",
+                body = "Sessions will update when the connection returns.",
+                tone = BannerTone.Neutral,
+                icon = RunnerIcons.WifiOff,
+            )
+        }
+        state is HostConnectionState.Connected && overviewUnavailable -> {
+            RunnerStatusBanner(
+                title = "Sessions unavailable",
+                body = "Couldn’t load sessions from ${computer.name}.",
+                tone = BannerTone.Warning,
+                icon = RunnerIcons.AlertTriangle,
+                primaryActionLabel = "Retry",
+                onPrimaryAction = onRetry,
+            )
+        }
         else -> Unit
     }
 }
 
 @Composable
-private fun EmptySessionsNotice(
-    connected: Boolean,
-    connecting: Boolean,
-    hostName: String,
-    onRefresh: () -> Unit,
-) {
+private fun SessionsLoadingList() {
     val colors = RunnerThemeTokens.colors
-    RunnerCard(modifier = Modifier.padding(top = 12.dp)) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(20.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Text(
-                text = when {
-                    connecting -> "Connecting to $hostName…"
-                    connected -> "Loading sessions from $hostName…"
-                    else -> "Waiting for $hostName"
-                },
-                style = MaterialTheme.typography.titleSmall,
-                color = colors.fg,
-            )
-            if (connected) {
-                TextButton(onClick = onRefresh) {
-                    Text("Refresh", color = colors.accent)
+    val pulse = if (ValueAnimator.areAnimatorsEnabled()) {
+        rememberInfiniteTransition(label = "Sessions").animateFloat(
+            initialValue = 1f,
+            targetValue = 0.55f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1200, easing = EaseInOut),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "Loading opacity",
+        )
+    } else null
+    val rowColor = if (colors.isLight) colors.line else colors.raised
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clearAndSetSemantics { contentDescription = "Loading sessions" }
+            .graphicsLayer { alpha = pulse?.value ?: 1f },
+    ) {
+        for ((section, widths) in listOf(52 to listOf(150, 212), 70 to listOf(184, 122, 240, 168, 204, 136))) {
+            Box(Modifier.height(44.dp).padding(top = 18.dp)) {
+                Spacer(Modifier.size(section.dp, 8.dp).background(colors.lineStrong, RoundedCornerShape(4.dp)))
+            }
+            for (width in widths) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().height(52.dp).padding(horizontal = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
+                        Spacer(Modifier.size(16.dp).background(rowColor, RoundedCornerShape(5.dp)))
+                    }
+                    Spacer(Modifier.size(width.dp, 10.dp).background(rowColor, RoundedCornerShape(5.dp)))
                 }
             }
         }
@@ -2014,6 +2073,8 @@ private fun EmptyOverviewCard(onNewChat: () -> Unit) {
 @Composable
 private fun FloatingSessionsBottomBar(
     activeComputer: Computer?,
+    computerName: String,
+    loading: Boolean,
     connectionState: HostConnectionState,
     onOpenHostSwitcher: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -2021,6 +2082,7 @@ private fun FloatingSessionsBottomBar(
 ) {
     val colors = RunnerThemeTokens.colors
     val connected = connectionState as? HostConnectionState.Connected
+    val discovering = loading && activeComputer == null
     val routeSubtitle = when {
         activeComputer == null -> "Pair a computer to start"
         activeComputer.isTurnedOff -> "Turned off"
@@ -2033,7 +2095,7 @@ private fun FloatingSessionsBottomBar(
             val rtt = connected.rttMs ?: activeComputer.activeRttMs
             if (rtt != null) "$label · $rtt ms" else label
         }
-        connectionState is HostConnectionState.Connecting -> "Connecting…"
+        loading || connectionState is HostConnectionState.Connecting -> "Connecting…"
         connectionState is HostConnectionState.Revoked -> "Access revoked"
         else -> "Offline"
     }
@@ -2050,7 +2112,7 @@ private fun FloatingSessionsBottomBar(
                 .clip(RoundedCornerShape(28.dp))
                 .background(colors.panel)
                 .border(1.dp, colors.lineStrong, RoundedCornerShape(28.dp))
-                .clickable(onClick = onOpenHostSwitcher)
+                .clickable(enabled = !discovering, onClick = onOpenHostSwitcher)
                 .padding(start = 8.dp, end = 14.dp, top = 7.dp, bottom = 7.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -2069,15 +2131,22 @@ private fun FloatingSessionsBottomBar(
                     modifier = Modifier.size(16.dp),
                 )
             }
-            Column(modifier = Modifier.weight(1f, fill = false)) {
+            val typography = MaterialTheme.typography
+            val labelHeight = with(LocalDensity.current) {
+                typography.titleSmall.lineHeight.toDp() + typography.bodySmall.lineHeight.toDp()
+            }
+            Column(
+                modifier = Modifier.weight(1f, fill = false).heightIn(min = labelHeight),
+                verticalArrangement = Arrangement.Center,
+            ) {
                 Text(
-                    text = activeComputer?.name ?: "No computer",
-                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                    text = computerName,
+                    style = if (discovering) typography.titleSmall else typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                     color = if (activeComputer == null) colors.fg2 else colors.fg,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Row(
+                if (!discovering) Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {

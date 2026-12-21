@@ -46,6 +46,7 @@ sealed class AccountState {
         val account: Account,
         val hosts: List<Computer> = emptyList(),
         val syncing: Boolean = false,
+        val initialHostSyncPending: Boolean = true,
         val lastError: String? = null,
     ) : AccountState()
 }
@@ -309,29 +310,41 @@ class AccountStore(
     suspend fun refreshHosts(): Result<List<Computer>> =
         refreshHostsWithContext().map { it?.hosts.orEmpty() }
 
-    internal suspend fun refreshHostsWithContext(): Result<SyncedAccountHosts?> {
+    internal suspend fun refreshHostsWithContext(
+        merge: (SyncedAccountHosts) -> Unit = {},
+    ): Result<SyncedAccountHosts?> {
         val (cred, reqGen) = synchronized(stateLock) {
             val current = _state.value as? AccountState.SignedIn ?: return Result.success(null)
             val active = currentCredentialLocked() ?: return Result.success(null)
-            _state.value = current.copy(syncing = true, lastError = null)
+            _state.value = current.copy(syncing = true)
             active to generation.get()
         }
         return service.listAccountHosts(cred.origin, cred.credential)
+            .mapCatching { hosts ->
+                val synced = SyncedAccountHosts(cred.origin, cred.credential, hosts)
+                if (generation.get() == reqGen && currentCredential() == cred) merge(synced)
+                synced
+            }
             .fold(
-                onSuccess = { hosts ->
+                onSuccess = { synced ->
                     val accepted = synchronized(stateLock) {
                         if (generation.get() != reqGen || currentCredentialLocked() != cred) {
                             false
                         } else {
                             val latest = _state.value as? AccountState.SignedIn
                             if (latest != null) {
-                                _state.value = latest.copy(hosts = hosts, syncing = false, lastError = null)
+                                _state.value = latest.copy(
+                                    hosts = synced.hosts,
+                                    syncing = false,
+                                    initialHostSyncPending = false,
+                                    lastError = null,
+                                )
                             }
                             true
                         }
                     }
                     if (accepted) {
-                        Result.success(SyncedAccountHosts(cred.origin, cred.credential, hosts))
+                        Result.success(synced)
                     } else {
                         Result.failure(CancellationException("Account changed during host sync."))
                     }
@@ -351,7 +364,8 @@ class AccountStore(
                                 if (latest != null) {
                                     _state.value = latest.copy(
                                         syncing = false,
-                                        lastError = err.message?.let(SecretRedactor::redact),
+                                        initialHostSyncPending = false,
+                                        lastError = err.message?.let(SecretRedactor::redact) ?: "Computer directory unavailable.",
                                     )
                                 }
                             }
