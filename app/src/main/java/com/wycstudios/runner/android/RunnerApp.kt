@@ -18,6 +18,7 @@ import com.wycstudios.runner.android.services.keystore.SecretStore
 import com.wycstudios.runner.android.stores.AccountStore
 import com.wycstudios.runner.android.stores.Hosts
 import com.wycstudios.runner.android.stores.PreferencesStore
+import com.wycstudios.runner.android.ui.launch.ColdLaunchCoverGate
 import com.wycstudios.runner.android.ui.navigation.AppRouter
 import com.wycstudios.runner.android.ui.permissions.LocalNetworkPermission
 import kotlinx.coroutines.CoroutineScope
@@ -48,7 +49,11 @@ class RunnerContainer(
     val keepAliveController: KeepAliveController,
     val networkMonitor: NetworkMonitor,
     val notificationDispatcher: NotificationDispatcher,
-)
+    private val coldLaunchCoverGate: ColdLaunchCoverGate = ColdLaunchCoverGate(),
+) {
+    fun consumeColdLaunchCover(hasSavedInstanceState: Boolean = false): Boolean =
+        coldLaunchCoverGate.consume(hasSavedInstanceState = hasSavedInstanceState)
+}
 
 class RunnerApp : Application() {
     lateinit var container: RunnerContainer
