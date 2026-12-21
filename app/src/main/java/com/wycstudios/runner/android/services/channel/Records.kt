@@ -25,7 +25,9 @@ class Records(
     private val inFlight = ArrayDeque<InFlightFrame>()
     private var inFlightCost: Int = 0
     private var incoming = ByteArrayOutputStream()
-    private var handling: Pair<Int, Int>? = null
+    private class PendingCredit(var bytes: Int, var cost: Int)
+    private val handling = ArrayDeque<PendingCredit>()
+    private var handlingCost = 0
     private var outgoingBytes: ByteArray? = null
     private var outgoingOffset: Int = 0
 
@@ -91,7 +93,7 @@ class Records(
         return ChannelFraming.frame(FrameKind.Data, encrypted)
     }
 
-    fun receive(frameBytes: ByteArray): ByteArray? {
+    fun receive(frameBytes: ByteArray, allowReadAhead: Boolean = false): ByteArray? {
         val cost = frameBytes.size + 64
         val body = ChannelFraming.body(frameBytes, FrameKind.Data)
         val record = noise.readMessage(body)
@@ -101,7 +103,8 @@ class Records(
         val payloadLen = record.size - 1
         return when (record[0].toInt() and 0xff) {
             0, 1 -> {
-                if (handling != null ||
+                if ((handling.isNotEmpty() && !allowReadAhead) ||
+                    handlingCost + cost > MAX_IN_FLIGHT ||
                     payloadLen > receiveCredit ||
                     incoming.size() + payloadLen > MAX_MESSAGE_SIZE
                 ) {
@@ -110,11 +113,20 @@ class Records(
                 receiveCredit -= payloadLen
                 incoming.write(record, 1, payloadLen)
                 if (record[0].toInt() == 0) {
-                    owed += payloadLen
-                    owedCost += cost
+                    // Credit is cumulative. Even a later fragment would credit the oldest unparsed output.
+                    val previous = handling.lastOrNull()
+                    if (previous == null) {
+                        owed += payloadLen
+                        owedCost += cost
+                    } else {
+                        previous.bytes += payloadLen
+                        previous.cost += cost
+                        handlingCost += cost
+                    }
                     null
                 } else {
-                    handling = payloadLen to cost
+                    handling.addLast(PendingCredit(payloadLen, cost))
+                    handlingCost += cost
                     val assembled = incoming.toByteArray()
                     incoming = ByteArrayOutputStream()
                     assembled
@@ -150,10 +162,10 @@ class Records(
     }
 
     fun handled() {
-        val current = handling ?: return
-        handling = null
-        owed += current.first
-        owedCost += current.second
+        val current = handling.removeFirstOrNull() ?: return
+        handlingCost -= current.cost
+        owed += current.bytes
+        owedCost += current.cost
     }
 
     fun zeroize() {

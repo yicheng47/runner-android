@@ -56,7 +56,7 @@ object ComputersMapProjector {
                     computer = activeComp,
                     role = MapNodeRole.Active,
                     route = connected.route,
-                    rttMs = connected.rttMs ?: activeComp.activeRttMs,
+                    rttMs = connected.rttMs,
                 )
                 activeNode = node
                 reachable.add(node)
@@ -172,8 +172,8 @@ object RouteControlProjector {
                     diagnostic = computer.lanDiagnostic,
                     enabled = enabled,
                     isActiveConnected = connected?.route == RouteKind.Lan,
-                    activeRttMs = if (connected?.route == RouteKind.Lan) connected.rttMs ?: computer.activeRttMs
-                    else if (computer.activeRoute == RouteKind.Lan) computer.activeRttMs else null,
+                    activeRttMs = if (connected?.route == RouteKind.Lan) connected.rttMs
+                    else if (connected == null && computer.activeRoute == RouteKind.Lan) computer.activeRttMs else null,
                     turnedOff = turnedOff,
                     permissionBlocked = !hasLanPermission,
                 )
@@ -184,8 +184,8 @@ object RouteControlProjector {
                     diagnostic = computer.tailscaleDiagnostic,
                     enabled = enabled,
                     isActiveConnected = connected?.route == RouteKind.Tailscale,
-                    activeRttMs = if (connected?.route == RouteKind.Tailscale) connected.rttMs ?: computer.activeRttMs
-                    else if (computer.activeRoute == RouteKind.Tailscale) computer.activeRttMs else null,
+                    activeRttMs = if (connected?.route == RouteKind.Tailscale) connected.rttMs
+                    else if (connected == null && computer.activeRoute == RouteKind.Tailscale) computer.activeRttMs else null,
                     turnedOff = turnedOff,
                     permissionBlocked = false,
                 )

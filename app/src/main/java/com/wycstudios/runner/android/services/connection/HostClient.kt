@@ -46,6 +46,11 @@ import kotlinx.serialization.json.JsonElement
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
+internal fun monotonicTimeMs(): Long = System.nanoTime() / 1_000_000L
+
+private fun elapsedRttMs(sentAtMs: Long, receivedAtMs: Long): Int =
+    (receivedAtMs - sentAtMs).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+
 /**
  * Tracks per-origin Relay `Retry-After` cooldown windows across reconnects and probes without
  * blocking direct LAN/Tailscale routes.
@@ -188,6 +193,7 @@ class HostClient(
     private val relayCooldown: RelayCooldownTracker = RelayCooldownTracker(clockMs),
     private val onRelayUnauthenticated: ((origin: String, credential: Secret) -> Unit)? = null,
     private val isRelayCredentialValid: ((origin: String, credential: Secret) -> Boolean)? = null,
+    private val monotonicMs: () -> Long = ::monotonicTimeMs,
 ) {
     private val scope = CoroutineScope(parentScope.coroutineContext + SupervisorJob(parentScope.coroutineContext[Job]))
     private val nextRequestId = AtomicLong(1L)
@@ -207,9 +213,12 @@ class HostClient(
 
         data class SendPing(
             val id: Long,
-            val sentAtMs: Long,
             val response: CompletableDeferred<Result<Int>>,
-        ) : ActorCmd()
+        ) : ActorCmd() {
+            var sentAtMs: Long? = null
+        }
+
+        data class CancelPing(val id: Long) : ActorCmd()
 
         data class AckReceipt(
             val token: ReceiptToken,
@@ -232,9 +241,10 @@ class HostClient(
         val connection: WebSocketConnection,
         val channel: SecureChannel,
         val welcome: Welcome,
-        val rttMs: Int?,
         val relayAuth: Pair<String, Secret>? = null,
     )
+
+    private class OutboundMessage(val bytes: ByteArray, val ping: ActorCmd.SendPing? = null)
 
     private class ActorHandle(
         val commands: Channel<ActorCmd>,
@@ -442,10 +452,16 @@ class HostClient(
             ?: return Result.failure(IllegalStateException("Host is not connected."))
         val id = nextRequestId.getAndIncrement()
         val deferred = CompletableDeferred<Result<Int>>()
-        if (!handle.commands.trySend(ActorCmd.SendPing(id, clockMs(), deferred)).isSuccess) {
+        if (!handle.commands.trySend(ActorCmd.SendPing(id, deferred)).isSuccess) {
             return Result.failure(IllegalStateException("Host is not connected."))
         }
-        return deferred.await()
+        return try {
+            deferred.await()
+        } catch (cancelled: CancellationException) {
+            deferred.cancel()
+            handle.commands.trySend(ActorCmd.CancelPing(id))
+            throw cancelled
+        }
     }
 
     fun acknowledgeReceipt(token: ReceiptToken) {
@@ -489,8 +505,11 @@ class HostClient(
         val job = scope.launch(start = CoroutineStart.LAZY) {
             var session = initialSession
             val pendingRequests = LinkedHashMap<Long, CompletableDeferred<Result<JsonElement>>>()
-            val pendingPings = LinkedHashMap<Long, Pair<Long, CompletableDeferred<Result<Int>>>>()
-            val outboundQueue = ArrayDeque<ByteArray>()
+            val pendingPings = LinkedHashMap<Long, ActorCmd.SendPing>()
+            val outboundQueue = ArrayDeque<OutboundMessage>()
+            var writingPing: ActorCmd.SendPing? = null
+            val incomingMessages = ArrayDeque<HostMessage?>()
+            var running = true
             var closingReason: ClosingReason? = null
             var terminalState: HostConnectionState = HostConnectionState.Disconnected
             var pendingReceipt: ReceiptToken? = null
@@ -498,10 +517,83 @@ class HostClient(
             suspend fun flushOutgoing() {
                 while (true) {
                     if (!session.channel.sending() && outboundQueue.isNotEmpty()) {
-                        session.channel.queueMessage(outboundQueue.removeFirst())
+                        val next = outboundQueue.removeFirst()
+                        if (next.ping?.response?.isCancelled == true) {
+                            pendingPings.remove(next.ping.id)
+                            continue
+                        }
+                        session.channel.queueMessage(next.bytes)
+                        writingPing = next.ping
                     }
                     val frame = session.channel.nextFrame(clockMs()) ?: break
-                    if (!session.connection.send(frame)) break
+                    // Credit records can precede a queued ping, and a ping can itself span a credit boundary.
+                    val ping = writingPing?.takeUnless { session.channel.sending() }
+                    if (ping != null) {
+                        writingPing = null
+                        ping.sentAtMs = monotonicMs()
+                    }
+                    if (!session.connection.send(frame)) {
+                        if (ping != null) {
+                            pendingPings.remove(ping.id)
+                            ping.response.complete(Result.failure(IllegalStateException("Failed to send ping.")))
+                        }
+                        break
+                    }
+                }
+            }
+
+            fun completePing(id: Long, receivedAtMs: Long) {
+                val ping = pendingPings[id] ?: return
+                val sentAtMs = ping.sentAtMs ?: return
+                pendingPings.remove(id)
+                if (ping.response.isCancelled) return
+                val rtt = elapsedRttMs(sentAtMs, receivedAtMs)
+                val cur = _state.value
+                if (cur is HostConnectionState.Connected) _state.value = cur.copy(rttMs = rtt)
+                ping.response.complete(Result.success(rtt))
+            }
+
+            fun deferTerminal(msg: HostMessage, id: String, seq: Long) {
+                val token = ReceiptToken(session.connectionId, id, seq, globalNextFrameId.getAndIncrement())
+                pendingReceipt = token
+                _eventChannel.trySend(HostEvent.Message(msg, receipt = token))
+            }
+
+            suspend fun deliverMessage(msg: HostMessage?) {
+                if (deferTerminalHandled) {
+                    when (msg) {
+                        is HostMessage.SnapshotPush -> return deferTerminal(msg, msg.value.session, msg.value.seq)
+                        is HostMessage.OutputPush -> return deferTerminal(msg, msg.value.session, msg.value.seq)
+                        else -> Unit
+                    }
+                }
+
+                session.channel.markHandled()
+                flushOutgoing()
+                when (msg) {
+                    null, is HostMessage.PongMessage -> Unit
+                    is HostMessage.Result -> pendingRequests.remove(msg.value.id)?.complete(Result.success(msg.value.result))
+                    is HostMessage.Error -> {
+                        val reqId = msg.value.id
+                        if (reqId != null) {
+                            pendingRequests.remove(reqId)?.complete(Result.failure(CompanionErrorException(msg.value)))
+                        } else {
+                            _eventChannel.trySend(HostEvent.Message(msg))
+                        }
+                    }
+                    is HostMessage.ClosingNotice -> {
+                        val reason = msg.value.reason.effective()
+                        terminalState = when (reason) {
+                            ClosingReason.Paused -> HostConnectionState.Paused(reason)
+                            ClosingReason.RouteDisabled -> HostConnectionState.RouteDisabled(session.route)
+                            else -> return
+                        }
+                        closingReason = reason
+                        _eventChannel.trySend(HostEvent.ClosingReceived(reason))
+                        settleClose(session.connection, session.channel)
+                        running = false
+                    }
+                    else -> _eventChannel.trySend(HostEvent.Message(msg))
                 }
             }
 
@@ -509,9 +601,11 @@ class HostClient(
                 val err = IllegalStateException(reason)
                 for ((_, d) in pendingRequests) d.complete(Result.failure(err))
                 pendingRequests.clear()
-                for ((_, p) in pendingPings) p.second.complete(Result.failure(err))
+                for ((_, p) in pendingPings) p.response.complete(Result.failure(err))
                 pendingPings.clear()
+                writingPing = null
                 outboundQueue.clear()
+                incomingMessages.clear()
             }
 
             fun drainClosedCommands(reason: String) {
@@ -526,21 +620,25 @@ class HostClient(
                             cmd.ack.complete(false)
                         }
                         is ActorCmd.Disconnect -> cmd.ack.complete(Unit)
-                        is ActorCmd.AckReceipt -> Unit
+                        is ActorCmd.AckReceipt, is ActorCmd.CancelPing -> Unit
                     }
                 }
             }
 
             try {
-                var running = true
                 while (running) {
+                    if (pendingReceipt == null && incomingMessages.isNotEmpty()) {
+                        deliverMessage(incomingMessages.removeFirst())
+                        continue
+                    }
                     select<Unit> {
-                        cmdChannel.onReceive { cmd ->
-                            when (cmd) {
+                        cmdChannel.onReceiveCatching { received ->
+                            when (val cmd = received.getOrNull()) {
+                                null -> running = false
                                 is ActorCmd.SendRequest -> {
                                     pendingRequests[cmd.id] = cmd.response
                                     try {
-                                        outboundQueue.addLast(ClientMessage.encodeToBytes(cmd.message))
+                                        outboundQueue.addLast(OutboundMessage(ClientMessage.encodeToBytes(cmd.message)))
                                         flushOutgoing()
                                     } catch (err: Throwable) {
                                         pendingRequests.remove(cmd.id)
@@ -548,17 +646,18 @@ class HostClient(
                                     }
                                 }
                                 is ActorCmd.SendPing -> {
-                                    pendingPings[cmd.id] = cmd.sentAtMs to cmd.response
+                                    if (cmd.response.isCancelled) return@onReceiveCatching
+                                    pendingPings[cmd.id] = cmd
                                     try {
-                                        outboundQueue.addLast(
-                                            ClientMessage.encodeToBytes(ClientMessage.Ping(PingRequest(cmd.id))),
-                                        )
+                                        val bytes = ClientMessage.encodeToBytes(ClientMessage.Ping(PingRequest(cmd.id)))
+                                        outboundQueue.addLast(OutboundMessage(bytes, cmd))
                                         flushOutgoing()
                                     } catch (err: Throwable) {
                                         pendingPings.remove(cmd.id)
                                         cmd.response.complete(Result.failure(err))
                                     }
                                 }
+                                is ActorCmd.CancelPing -> pendingPings.remove(cmd.id)
                                 is ActorCmd.AckReceipt -> {
                                     if (pendingReceipt == cmd.token && session.connectionId == cmd.token.connectionId) {
                                         pendingReceipt = null
@@ -581,7 +680,6 @@ class HostClient(
                                         _state.value = HostConnectionState.Connected(
                                             route = session.route,
                                             welcome = session.welcome,
-                                            rttMs = session.rttMs,
                                         )
                                         settleClose(old.connection, old.channel)
                                         if (!cmd.isStillAllowed()) {
@@ -611,7 +709,9 @@ class HostClient(
                             }
                         }
 
-                        if (pendingReceipt == null) {
+                        if (pendingReceipt == null ||
+                            (pendingPings.isNotEmpty() && incomingMessages.lastOrNull() !is HostMessage.ClosingNotice)
+                        ) {
                             session.connection.incoming.onReceiveCatching { received ->
                                 val frame = received.getOrNull()
                                 if (frame == null) {
@@ -622,113 +722,20 @@ class HostClient(
                                     when (frame) {
                                         is TransportFrame.Binary -> {
                                             val event = try {
-                                                session.channel.onFrame(frame.bytes)
+                                                session.channel.onFrame(frame.bytes, allowReadAhead = pendingReceipt != null)
                                             } catch (err: Throwable) {
                                                 terminalState = HostConnectionState.Error(err.message ?: "Channel error.")
                                                 running = false
                                                 null
                                             }
-                                            flushOutgoing()
                                             when (event) {
                                                 is ChannelEvent.Message -> {
                                                     val msg = HostMessage.decode(event.payload).getOrNull()
-                                                    if (msg != null) {
-                                                        when (msg) {
-                                                            is HostMessage.Result -> {
-                                                                session.channel.markHandled()
-                                                                flushOutgoing()
-                                                                pendingRequests.remove(msg.value.id)
-                                                                    ?.complete(Result.success(msg.value.result))
-                                                            }
-                                                            is HostMessage.Error -> {
-                                                                session.channel.markHandled()
-                                                                flushOutgoing()
-                                                                val reqId = msg.value.id
-                                                                if (reqId != null) {
-                                                                    pendingRequests.remove(reqId)
-                                                                        ?.complete(Result.failure(CompanionErrorException(msg.value)))
-                                                                } else {
-                                                                    _eventChannel.trySend(HostEvent.Message(msg))
-                                                                }
-                                                            }
-                                                            is HostMessage.PongMessage -> {
-                                                                session.channel.markHandled()
-                                                                flushOutgoing()
-                                                                val pending = pendingPings.remove(msg.value.id)
-                                                                if (pending != null) {
-                                                                    val rtt = (clockMs() - pending.first).coerceAtLeast(0L).toInt()
-                                                                    val cur = _state.value
-                                                                    if (cur is HostConnectionState.Connected) {
-                                                                        _state.value = cur.copy(rttMs = rtt)
-                                                                    }
-                                                                    pending.second.complete(Result.success(rtt))
-                                                                }
-                                                            }
-                                                            is HostMessage.ClosingNotice -> {
-                                                                session.channel.markHandled()
-                                                                flushOutgoing()
-                                                                when (msg.value.reason.effective()) {
-                                                                    ClosingReason.Paused -> {
-                                                                        closingReason = ClosingReason.Paused
-                                                                        _eventChannel.trySend(HostEvent.ClosingReceived(ClosingReason.Paused))
-                                                                        terminalState = HostConnectionState.Paused(ClosingReason.Paused)
-                                                                        settleClose(session.connection, session.channel)
-                                                                        running = false
-                                                                    }
-                                                                    ClosingReason.RouteDisabled -> {
-                                                                        closingReason = ClosingReason.RouteDisabled
-                                                                        _eventChannel.trySend(HostEvent.ClosingReceived(ClosingReason.RouteDisabled))
-                                                                        terminalState = HostConnectionState.RouteDisabled(session.route)
-                                                                        settleClose(session.connection, session.channel)
-                                                                        running = false
-                                                                    }
-                                                                    else -> {
-                                                                        // Unknown closing reasons are ignored so the socket stays alive (desktop parity).
-                                                                    }
-                                                                }
-                                                            }
-                                                            is HostMessage.SnapshotPush -> {
-                                                                if (deferTerminalHandled) {
-                                                                    val token = ReceiptToken(
-                                                                        connectionId = session.connectionId,
-                                                                        sessionId = msg.value.session,
-                                                                        seq = msg.value.seq,
-                                                                        frameId = globalNextFrameId.getAndIncrement(),
-                                                                    )
-                                                                    pendingReceipt = token
-                                                                    _eventChannel.trySend(HostEvent.Message(msg, receipt = token))
-                                                                } else {
-                                                                    session.channel.markHandled()
-                                                                    flushOutgoing()
-                                                                    _eventChannel.trySend(HostEvent.Message(msg))
-                                                                }
-                                                            }
-                                                            is HostMessage.OutputPush -> {
-                                                                if (deferTerminalHandled) {
-                                                                    val token = ReceiptToken(
-                                                                        connectionId = session.connectionId,
-                                                                        sessionId = msg.value.session,
-                                                                        seq = msg.value.seq,
-                                                                        frameId = globalNextFrameId.getAndIncrement(),
-                                                                    )
-                                                                    pendingReceipt = token
-                                                                    _eventChannel.trySend(HostEvent.Message(msg, receipt = token))
-                                                                } else {
-                                                                    session.channel.markHandled()
-                                                                    flushOutgoing()
-                                                                    _eventChannel.trySend(HostEvent.Message(msg))
-                                                                }
-                                                            }
-                                                            else -> {
-                                                                session.channel.markHandled()
-                                                                flushOutgoing()
-                                                                _eventChannel.trySend(HostEvent.Message(msg))
-                                                            }
-                                                        }
-                                                    } else {
-                                                        session.channel.markHandled()
-                                                        flushOutgoing()
+                                                    if (msg is HostMessage.PongMessage) {
+                                                        completePing(msg.value.id, monotonicMs())
                                                     }
+                                                    // Keep a FIFO credit slot even for a pong that completed out of order.
+                                                    incomingMessages.addLast(msg)
                                                 }
                                                 is ChannelEvent.Rejected -> {
                                                     // Plaintext reject never wipes saved keys.
@@ -741,6 +748,7 @@ class HostClient(
                                                 }
                                                 else -> Unit
                                             }
+                                            if (running) flushOutgoing()
                                         }
                                         is TransportFrame.Closed -> {
                                             terminalState = when {
@@ -795,7 +803,6 @@ class HostClient(
         _state.value = HostConnectionState.Connected(
             route = initialSession.route,
             welcome = initialSession.welcome,
-            rttMs = initialSession.rttMs,
         )
         _eventChannel.trySend(
             HostEvent.Connected(
@@ -835,7 +842,6 @@ class HostClient(
         deviceName: String,
         expectedHostFingerprint: String?,
     ): Result<Pair<LiveSession, ByteArray>> {
-        val startedAt = clockMs()
         val dialResult = dialTarget(target)
         val conn = when (dialResult) {
             is RouteDialResult.Connected -> dialResult.connection
@@ -867,7 +873,6 @@ class HostClient(
                 throw sendFailureOrRelayClose(conn, target.kind, relayAuth, "Failed to send pair finish.")
             }
             val welcome = exchangeHelloWelcome(conn, channel, target.kind, relayAuth)
-            val rtt = (clockMs() - startedAt).coerceAtLeast(0L).toInt()
             Result.success(
                 LiveSession(
                     connectionId = globalNextConnectionId.getAndIncrement(),
@@ -875,7 +880,6 @@ class HostClient(
                     connection = conn,
                     channel = channel,
                     welcome = welcome,
-                    rttMs = rtt,
                     relayAuth = relayAuth,
                 ) to paired.hostPublicKey,
             )
@@ -891,7 +895,6 @@ class HostClient(
         target: RouteTarget,
         keys: PairedHostKeys,
     ): Result<LiveSession> {
-        val startedAt = clockMs()
         val dialResult = dialTarget(target)
         val conn = when (dialResult) {
             is RouteDialResult.Connected -> dialResult.connection
@@ -918,7 +921,6 @@ class HostClient(
                 else -> throw ChannelException(ChannelReject.BadHandshake)
             }
             val welcome = exchangeHelloWelcome(conn, channel, target.kind, relayAuth)
-            val rtt = (clockMs() - startedAt).coerceAtLeast(0L).toInt()
             Result.success(
                 LiveSession(
                     connectionId = globalNextConnectionId.getAndIncrement(),
@@ -926,7 +928,6 @@ class HostClient(
                     connection = conn,
                     channel = channel,
                     welcome = welcome,
-                    rttMs = rtt,
                     relayAuth = relayAuth,
                 ),
             )
@@ -1114,7 +1115,7 @@ class HostClient(
             }
 
         /**
-         * Ephemeral authenticated direct probe (`Noise_IK` + `hello`/`welcome` v1) used by both
+         * Ephemeral authenticated direct probe (`Noise_IK`, `hello`/`welcome` and `ping`/`pong` v1) used by both
          * standby reachability checks and verified **Test & Save** manual endpoint edits.
          */
         suspend fun probeDirectEndpoint(
@@ -1125,9 +1126,9 @@ class HostClient(
             timeoutMs: Long = 5_000L,
             clockMs: () -> Long = System::currentTimeMillis,
             helloBuild: String = BuildConfig.VERSION_NAME,
+            monotonicMs: () -> Long = ::monotonicTimeMs,
         ): DirectEndpointTestResult {
             require(routeKind != RouteKind.Relay) { "Standby/manual probes only support direct routes." }
-            val startedAt = clockMs()
             val dialResult = DirectRoute.dial(dialer, routeKind, endpoint, timeoutMs)
             val conn = when (dialResult) {
                 is RouteDialResult.Connected -> dialResult.connection
@@ -1200,8 +1201,10 @@ class HostClient(
                         is ChannelEvent.Message -> {
                             val parsed = HostMessage.decode(ev.payload).getOrNull()
                             if (parsed is HostMessage.WelcomeMessage && parsed.value.version == PROTOCOL_VERSION) {
-                                val rtt = (clockMs() - startedAt).coerceAtLeast(0L).toInt()
-                                return DirectEndpointTestResult.Reachable(rttMs = rtt)
+                                channel.markHandled()
+                                return withTimeoutOrNull(timeoutMs) {
+                                    pingDirectEndpoint(conn, channel, clockMs, monotonicMs)
+                                } ?: DirectEndpointTestResult.Failed(DirectProbeFailureKind.TimedOut, "Timed out waiting for pong.")
                             }
                             return DirectEndpointTestResult.Failed(
                                 DirectProbeFailureKind.Unreachable,
@@ -1215,6 +1218,8 @@ class HostClient(
                         else -> return DirectEndpointTestResult.Failed(DirectProbeFailureKind.Unreachable, "Unexpected channel event.")
                     }
                 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (_: ChannelException) {
                 return DirectEndpointTestResult.Failed(DirectProbeFailureKind.HostMismatch, "Different computer answered.")
             } catch (err: Throwable) {
@@ -1227,6 +1232,44 @@ class HostClient(
                 conn.cancel()
                 channel.close()
             }
+        }
+
+        private suspend fun pingDirectEndpoint(
+            conn: WebSocketConnection,
+            channel: SecureChannel,
+            clockMs: () -> Long,
+            monotonicMs: () -> Long,
+        ): DirectEndpointTestResult {
+            val failed = DirectEndpointTestResult.Failed(DirectProbeFailureKind.Unreachable, "Host did not answer ping.")
+            for (frame in channel.drainOutgoingFrames(clockMs())) if (!conn.send(frame)) return failed
+            val ping = PingRequest(1L)
+            channel.queueMessage(ClientMessage.encodeToBytes(ClientMessage.Ping(ping)))
+            val frame = channel.nextFrame(clockMs()) ?: return failed
+            val sentAtMs = monotonicMs()
+            if (!conn.send(frame)) return failed
+            for (reply in conn.incoming) {
+                when (reply) {
+                    is TransportFrame.Failure -> throw reply.cause
+                    is TransportFrame.Closed -> return failed
+                    is TransportFrame.Binary -> when (val event = channel.onFrame(reply.bytes)) {
+                        is ChannelEvent.Message -> {
+                            val msg = HostMessage.decode(event.payload).getOrNull()
+                            if (msg is HostMessage.PongMessage && msg.value.id == ping.id) {
+                                return DirectEndpointTestResult.Reachable(elapsedRttMs(sentAtMs, monotonicMs()))
+                            }
+                            if (msg is HostMessage.ClosingNotice || msg is HostMessage.Error) return failed
+                            channel.markHandled()
+                        }
+                        is ChannelEvent.Rejected -> return DirectEndpointTestResult.Failed(
+                            DirectProbeFailureKind.HostMismatch, "Host rejected probe: ${event.rawReason}.",
+                        )
+                        null -> Unit
+                        else -> return failed
+                    }
+                }
+                for (out in channel.drainOutgoingFrames(clockMs())) if (!conn.send(out)) return failed
+            }
+            return failed
         }
     }
 }

@@ -20,6 +20,7 @@ import com.wycstudios.runner.android.services.connection.HostConnectionState
 import com.wycstudios.runner.android.services.connection.RelayCooldownTracker
 import com.wycstudios.runner.android.services.connection.RouteTarget
 import com.wycstudios.runner.android.services.connection.WebSocketDialer
+import com.wycstudios.runner.android.services.connection.monotonicTimeMs
 import com.wycstudios.runner.android.services.keystore.LocalComputer
 import com.wycstudios.runner.android.services.keystore.LocalComputerStore
 import com.wycstudios.runner.android.services.keystore.PairedHostKeys
@@ -115,6 +116,7 @@ class Hosts(
     private val autoReconnectBaseDelayMs: Long = DEFAULT_AUTO_RECONNECT_BASE_DELAY_MS,
     private val autoReconnectMaxDelayMs: Long = DEFAULT_AUTO_RECONNECT_MAX_DELAY_MS,
     private val autoReconnectMaxAttempts: Int = DEFAULT_AUTO_RECONNECT_MAX_ATTEMPTS,
+    private val monotonicMs: () -> Long = ::monotonicTimeMs,
 ) {
     private val reconcileMutex = Mutex()
     private val standbyProbeSemaphore = Semaphore(STANDBY_PROBE_CONCURRENCY)
@@ -1099,6 +1101,7 @@ class Hosts(
                                 keys = keys,
                                 timeoutMs = standbyProbeTimeoutMs,
                                 clockMs = clockMs,
+                                monotonicMs = monotonicMs,
                                 helloBuild = helloBuild,
                             )
                         ) {
@@ -1134,7 +1137,7 @@ class Hosts(
     }
 
     /**
-     * Tests a candidate direct endpoint with authenticated `Noise_IK` + `hello`/`welcome` (v1)
+     * Tests a candidate direct endpoint with authenticated `Noise_IK`, `hello`/`welcome` and `ping`/`pong` (v1)
      * without mutating persisted state.
      */
     suspend fun testDirectEndpoint(
@@ -1173,13 +1176,14 @@ class Hosts(
             keys = keys,
             timeoutMs = handshakeTimeoutMs,
             clockMs = clockMs,
+            monotonicMs = monotonicMs,
             helloBuild = helloBuild,
         )
     }
 
     /**
      * Verified **Test & Save**: probes the candidate LAN/Tailscale endpoint with authenticated
-     * `Noise_IK` + `hello`/`welcome` (v1), and persists it to [LocalComputerStore] ONLY on success.
+     * `Noise_IK`, `hello`/`welcome` and `ping`/`pong` (v1), and persists it to [LocalComputerStore] ONLY on success.
      */
     suspend fun testAndSaveDirectEndpoint(
         fingerprint: String,
@@ -1199,6 +1203,7 @@ class Hosts(
             _standbyProbes.update { current ->
                 val prev = current[fingerprint] ?: StandbyProbeSnapshot()
                 current + (fingerprint to prev.copy(
+                    rttMs = if (prev.reachableRoute == route) probe.rttMs else prev.rttMs,
                     lanDiagnostic = if (route == RouteKind.Lan) null else prev.lanDiagnostic,
                     tailscaleDiagnostic = if (route == RouteKind.Tailscale) null else prev.tailscaleDiagnostic,
                 ))
@@ -1345,6 +1350,7 @@ class Hosts(
         dialer = dialer,
         parentScope = scope,
         clockMs = clockMs,
+        monotonicMs = monotonicMs,
         handshakeTimeoutMs = handshakeTimeoutMs,
         closeSettleTimeoutMs = closeSettleTimeoutMs,
         helloBuild = helloBuild,

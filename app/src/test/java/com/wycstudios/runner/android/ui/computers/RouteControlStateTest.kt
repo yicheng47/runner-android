@@ -149,6 +149,12 @@ class RouteControlStateTest {
         assertTrue(lanRow.badgeActive)
         assertTrue(lanRow.enabled)
 
+        val previous = computer.copy(activeRoute = RouteKind.Tailscale, activeRttMs = 250)
+        val upgrading = connected.copy(rttMs = null)
+        val pending = RouteControlProjector.project(previous, upgrading, RouteKind.defaultPriority(), isSignedIn = true)
+        assertEquals("Active", pending.rows.first { it.kind == RouteKind.Lan }.badgeText)
+        assertNull(ComputersMapProjector.project(listOf(previous), previous.fingerprint, upgrading).activeNode!!.rttMs)
+
         val relayRow = proj.rows[2]
         assertEquals("Off", relayRow.badgeText)
         assertFalse(relayRow.enabled)

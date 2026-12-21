@@ -54,7 +54,7 @@ class SecureChannel private constructor(
     val isEstablished: Boolean
         get() = state is State.Established
 
-    fun onFrame(frame: ByteArray): ChannelEvent? {
+    fun onFrame(frame: ByteArray, allowReadAhead: Boolean = false): ChannelEvent? {
         ChannelFraming.parseRejectFrame(frame)?.let { (reject, rawReason) ->
             close()
             return ChannelEvent.Rejected(reject = reject, rawReason = rawReason)
@@ -85,7 +85,7 @@ class SecureChannel private constructor(
             }
             is State.Established -> {
                 val payload = try {
-                    s.records.receive(frame)
+                    s.records.receive(frame, allowReadAhead)
                 } catch (err: Throwable) {
                     close()
                     throw err

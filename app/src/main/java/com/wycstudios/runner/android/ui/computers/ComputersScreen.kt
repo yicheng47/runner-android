@@ -541,7 +541,7 @@ private fun PairedComputerRow(
     val subtitle = when {
         computer.isTurnedOff -> "Turned off"
         connected != null -> {
-            val rtt = connected.rttMs ?: computer.activeRttMs
+            val rtt = connected.rttMs
             if (rtt != null) "Connected · $rtt ms" else "Connected"
         }
         activeConn is HostConnectionState.Revoked -> "Access revoked · Re-pair"

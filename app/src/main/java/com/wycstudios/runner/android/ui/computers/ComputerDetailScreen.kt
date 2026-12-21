@@ -227,7 +227,7 @@ fun ComputerDetailScreen(
                                 computer.isTurnedOff -> "Turned off"
                                 connected != null -> {
                                     val r = RouteControlProjector.shortLabel(connected.route)
-                                    val rtt = connected.rttMs ?: computer.activeRttMs
+                                    val rtt = connected.rttMs
                                     if (rtt != null) "Connected · $r · $rtt ms · encrypted"
                                     else "Connected · $r · encrypted"
                                 }
@@ -272,7 +272,7 @@ fun ComputerDetailScreen(
                             computer.isTurnedOff -> "Turned off"
                             connected != null -> {
                                 val r = RouteControlProjector.shortLabel(connected.route)
-                                val rtt = connected.rttMs ?: computer.activeRttMs
+                                val rtt = connected.rttMs
                                 if (rtt != null) "$r · $rtt ms →" else "$r →"
                             }
                             else -> "Standby"
@@ -836,7 +836,7 @@ private fun ManualEndpointEditorSheet(
             testing = false
             when (result) {
                 is DirectEndpointTestResult.Reachable -> {
-                    feedbackSuccess = "Authenticated handshake succeeded (${result.rttMs} ms)."
+                    feedbackSuccess = "Authenticated (${result.rttMs} ms RTT)."
                     onDismiss()
                 }
                 is DirectEndpointTestResult.Failed -> {

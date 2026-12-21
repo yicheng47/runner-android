@@ -139,7 +139,7 @@ private fun HostSwitcherRow(
     val subtitle = when {
         computer.isTurnedOff -> "Turned off"
         isActive && connected != null -> {
-            val rtt = connected.rttMs ?: computer.activeRttMs
+            val rtt = connected.rttMs
             if (rtt != null) "${routeName(connected.route)} · $rtt ms" else routeName(connected.route)
         }
         isActive && activeConnectionState is HostConnectionState.Connecting -> "Connecting…"

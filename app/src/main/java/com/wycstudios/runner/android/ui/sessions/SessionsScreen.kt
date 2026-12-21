@@ -2092,7 +2092,7 @@ private fun FloatingSessionsBottomBar(
                 RouteKind.Tailscale -> "Tailscale"
                 RouteKind.Relay -> "Relay"
             }
-            val rtt = connected.rttMs ?: activeComputer.activeRttMs
+            val rtt = connected.rttMs
             if (rtt != null) "$label · $rtt ms" else label
         }
         loading || connectionState is HostConnectionState.Connecting -> "Connecting…"

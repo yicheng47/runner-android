@@ -10,6 +10,7 @@ import com.wycstudios.runner.android.models.RELAY_CLIENT_SUBPROTOCOL
 import com.wycstudios.runner.android.models.RouteKind
 import com.wycstudios.runner.android.models.Secret
 import com.wycstudios.runner.android.models.companion.ActionRequest
+import com.wycstudios.runner.android.models.companion.Catalog
 import com.wycstudios.runner.android.models.companion.ClientMessage
 import com.wycstudios.runner.android.models.companion.ClipboardPush
 import com.wycstudios.runner.android.models.companion.Closed
@@ -24,6 +25,8 @@ import com.wycstudios.runner.android.models.companion.FeedContent
 import com.wycstudios.runner.android.models.companion.FeedEntry
 import com.wycstudios.runner.android.models.companion.FeedPage
 import com.wycstudios.runner.android.models.companion.HostMessage
+import com.wycstudios.runner.android.models.companion.InputRequest
+import com.wycstudios.runner.android.models.companion.Pong
 import com.wycstudios.runner.android.models.companion.ResultMessage
 import com.wycstudios.runner.android.models.companion.NeedsYouReason
 import com.wycstudios.runner.android.models.companion.Output
@@ -38,23 +41,29 @@ import com.wycstudios.runner.android.models.companion.Status
 import com.wycstudios.runner.android.models.companion.StatusPush
 import com.wycstudios.runner.android.models.companion.Tab
 import com.wycstudios.runner.android.models.companion.TerminalBytes
+import com.wycstudios.runner.android.observeActiveHost
 import com.wycstudios.runner.android.services.account.AccountService
 import com.wycstudios.runner.android.services.account.HttpJsonResponse
 import com.wycstudios.runner.android.services.account.JsonHttpClient
 import com.wycstudios.runner.android.services.channel.ChannelReject
+import com.wycstudios.runner.android.services.channel.FrameKind
 import com.wycstudios.runner.android.services.channel.HostFingerprintMismatchException
 import com.wycstudios.runner.android.services.channel.X25519KeyPair
 import com.wycstudios.runner.android.services.connection.DirectRoute
 import com.wycstudios.runner.android.services.connection.HostClient
 import com.wycstudios.runner.android.services.connection.HostConnectionState
+import com.wycstudios.runner.android.services.connection.HostEvent
 import com.wycstudios.runner.android.services.connection.RelayCloseCode
 import com.wycstudios.runner.android.services.connection.RelayRoute
 import com.wycstudios.runner.android.services.connection.RouteDialFailure
 import com.wycstudios.runner.android.services.connection.RouteDialResult
 import com.wycstudios.runner.android.services.connection.RouteTarget
+import com.wycstudios.runner.android.services.connection.TransportFrame
+import com.wycstudios.runner.android.services.connection.WebSocketConnection
 import com.wycstudios.runner.android.services.connection.WebSocketDialRequest
 import com.wycstudios.runner.android.services.connection.WebSocketDialResult
 import com.wycstudios.runner.android.services.connection.WebSocketDialer
+import com.wycstudios.runner.android.services.keepalive.KeepAliveController
 import com.wycstudios.runner.android.services.keystore.AccountCredential
 import com.wycstudios.runner.android.services.keystore.LocalComputerStore
 import com.wycstudios.runner.android.services.keystore.PairedHostKeys
@@ -71,18 +80,23 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.encodeToJsonElement
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -517,6 +531,7 @@ class ConnectionAndStoresTest {
                 dialOrder.toList(),
             )
             assertEquals(RouteKind.Tailscale, (hosts.activeHostClient()?.state?.value as HostConnectionState.Connected).route)
+            assertNull((hosts.activeHostClient()?.state?.value as HostConnectionState.Connected).rttMs)
             assertNotNull(secretStore.getHostKeys(host.fingerprint))
 
             // Verify fingerprint mismatch fails pairing and does not overwrite keys.
@@ -573,7 +588,7 @@ class ConnectionAndStoresTest {
                 fingerprint = host.fingerprint,
                 dialer = raceDialer,
                 parentScope = scope,
-                clockMs = { clock.get() },
+                monotonicMs = { clock.get() },
                 closeSettleTimeoutMs = 50L,
             )
             val orderedTargets = listOf(
@@ -608,6 +623,7 @@ class ConnectionAndStoresTest {
             val upgraded = client.probeHigherPriorityRoutes(orderedTargets, keys)
             assertEquals(RouteKind.Lan, upgraded)
             assertEquals(RouteKind.Lan, (client.state.value as HostConnectionState.Connected).route)
+            assertNull((client.state.value as HostConnectionState.Connected).rttMs)
             assertEquals("unsent CJK draft 你好", hostStore.terminals.value["s1"]?.draftText)
 
             client.disconnect()
@@ -617,6 +633,278 @@ class ConnectionAndStoresTest {
         } finally {
             scope.cancel()
         }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun delayedConnectStandbyAndManualProbeOnlyReportMatchingWirePong() = runTest {
+        val host = FakeRunnerHost()
+        val fp = host.fingerprint
+        val secrets = InMemorySecretStore().apply { putHostKeys(pairKeysFor(host)) }
+        val local = LocalComputerStore(tempFolder.newFolder())
+        val endpoint = DirectEndpoint("192.168.1.42", 41920)
+        local.upsertPaired(fp, "Studio", "2026-12-20T00:00:00Z", lan = endpoint)
+        var wall = 0L
+        var wireMs = 5L
+        host.onClientMessage = { msg, reply ->
+            if (msg is ClientMessage.Ping) {
+                reply(HostMessage.PongMessage(Pong(msg.request.id + 1)))
+                wall -= 60_000L
+                delay(wireMs)
+                reply(HostMessage.PongMessage(Pong(msg.request.id)))
+            }
+        }
+        val dialer = object : WebSocketDialer {
+            override suspend fun connect(request: WebSocketDialRequest): WebSocketDialResult {
+                delay(250)
+                wall += 250L
+                return WebSocketDialResult.Connected(host.acceptConnection(backgroundScope))
+            }
+        }
+        val hosts = Hosts(
+            secrets, local, AccountStore(secrets, AccountService(unusedHttp)), PreferencesStore(tempFolder.newFolder()),
+            dialer, backgroundScope, clockMs = { wall }, monotonicMs = { testScheduler.currentTime }, handshakeTimeoutMs = 500L,
+        )
+        assertEquals(5, hosts.probeStandbyHosts().getValue(fp).rttMs)
+        wireMs = 600L
+        val result = hosts.testAndSaveDirectEndpoint(fp, RouteKind.Lan, "192.168.1.43", 41920)
+        assertEquals(DirectProbeFailureKind.TimedOut, (result as DirectEndpointTestResult.Failed).kind)
+        assertEquals(endpoint, local.get(fp)?.lan?.endpoint)
+        wireMs = 7L
+        assertEquals(
+            DirectEndpointTestResult.Reachable(7),
+            hosts.testAndSaveDirectEndpoint(fp, RouteKind.Lan, "192.168.1.43", 41920),
+        )
+        runCurrent()
+        assertEquals(7, hosts.computers.value.single().activeRttMs)
+        hosts.openHost(fp).getOrThrow()
+        val client = hosts.activeHostClient()!!
+        assertNull((client.state.value as HostConnectionState.Connected).rttMs)
+        val cancelledPing = async { client.ping() }
+        runCurrent()
+        cancelledPing.cancel()
+        advanceTimeBy(10)
+        assertNull((client.state.value as HostConnectionState.Connected).rttMs)
+        wireMs = 5L
+        assertEquals(5, client.ping().getOrThrow())
+        assertEquals(5, (client.state.value as HostConnectionState.Connected).rttMs)
+        hosts.openHost(null)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private suspend fun TestScope.connectWithDelayedCredit(): Pair<HostClient, Channel<TransportFrame>> {
+        val host = FakeRunnerHost()
+        val respond = host.onClientMessage
+        host.onClientMessage = { msg, reply ->
+            if (msg is ClientMessage.Ping) delay(5)
+            respond(msg, reply)
+        }
+        val delayed = Channel<TransportFrame>(Channel.UNLIMITED)
+        val dialer = object : WebSocketDialer {
+            override suspend fun connect(request: WebSocketDialRequest): WebSocketDialResult {
+                val socket = host.acceptConnection(backgroundScope)
+                backgroundScope.launch {
+                    var frameCount = 0
+                    for (frame in socket.incoming) {
+                        // Hold the first credit grant after Accept and Welcome.
+                        if (++frameCount == 3) delay(250)
+                        delayed.send(frame)
+                    }
+                }
+                return WebSocketDialResult.Connected(object : WebSocketConnection by socket {
+                    override val incoming = delayed
+                })
+            }
+        }
+        val client = HostClient(host.fingerprint, dialer, backgroundScope, monotonicMs = { testScheduler.currentTime })
+        val target = RouteTarget.Direct(RouteKind.Lan, DirectEndpoint("192.168.1.42", 41920))
+        client.connect(listOf(target), pairKeysFor(host)).getOrThrow()
+        return client to delayed
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun pingExcludesTimeQueuedBehindCreditBlockedInput() = runTest {
+        val (client, _) = connectWithDelayedCredit()
+        val input = async {
+            client.request { ClientMessage.Input(InputRequest(it, "s", TerminalBytes(ByteArray(420_000)))) }
+        }
+        val cancelled = async { client.ping() }
+        val ping = async { client.ping() }
+        advanceTimeBy(200)
+        cancelled.cancel()
+        assertFalse(input.isCompleted)
+        assertFalse(ping.isCompleted)
+        assertEquals(5, ping.await().getOrThrow())
+        input.await().getOrThrow()
+        client.disconnect()
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun closingClientWithOutstandingPingSettlesTheActor() = runTest(UnconfinedTestDispatcher()) {
+        val (client, _) = connectWithDelayedCredit()
+        val ping = async { client.ping() }
+        runCurrent()
+        assertFalse(ping.isCompleted)
+        client.close()
+        assertTrue(ping.await().isFailure)
+        assertEquals(HostConnectionState.Disconnected, client.state.value)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun channelFailureWhilePingIsQueuedFailsBothCallsWithoutWritingToClosedChannel() = runTest {
+        for (reject in listOf(true, false)) {
+            val (client, incoming) = connectWithDelayedCredit()
+            val input = async {
+                client.request { ClientMessage.Input(InputRequest(it, "s", TerminalBytes(ByteArray(420_000)))) }
+            }
+            val ping = async { client.ping() }
+            runCurrent()
+            assertFalse(input.isCompleted)
+            assertFalse(ping.isCompleted)
+            val frame = if (reject) ChannelReject.UnknownDevice.frame() else byteArrayOf(FrameKind.Data.code, 0)
+            incoming.send(TransportFrame.Binary(frame))
+            assertTrue(input.await().isFailure)
+            assertTrue(ping.await().isFailure)
+            if (reject) {
+                assertTrue(client.state.value is HostConnectionState.Revoked)
+            } else {
+                assertTrue(client.state.value is HostConnectionState.Error)
+            }
+            client.close()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun pongPassesUnparsedOutputWithoutReleasingItsCreditOrDeliveringLaterOutput() = runTest {
+        val host = FakeRunnerHost()
+        var writes = 0
+        val dialer = object : WebSocketDialer {
+            override suspend fun connect(request: WebSocketDialRequest): WebSocketDialResult {
+                val socket = host.acceptConnection(backgroundScope)
+                return WebSocketDialResult.Connected(object : WebSocketConnection by socket {
+                    override suspend fun send(bytes: ByteArray): Boolean {
+                        writes++
+                        return socket.send(bytes)
+                    }
+                })
+            }
+        }
+        val client = HostClient(host.fingerprint, dialer, backgroundScope, monotonicMs = { testScheduler.currentTime })
+        val target = RouteTarget.Direct(RouteKind.Lan, DirectEndpoint("192.168.1.42", 41920))
+        client.connect(listOf(target), pairKeysFor(host)).getOrThrow()
+        assertTrue(client.eventChannel.receive() is HostEvent.Connected)
+        val server = host.activeServerSessions.single()
+        server.sendMessage(HostMessage.OutputPush(Output("s", 1, TerminalBytes(ByteArray(40_000)))))
+        val receipt = (client.eventChannel.receive() as HostEvent.Message).receipt!!
+        val before = writes
+        host.onClientMessage = { msg, reply ->
+            if (msg is ClientMessage.Ping) {
+                reply(HostMessage.OutputPush(Output("s", 2, TerminalBytes(ByteArray(60_000)))))
+                delay(5)
+                reply(HostMessage.PongMessage(Pong(msg.request.id)))
+            }
+        }
+        assertEquals(5, withTimeout(100L) { client.ping() }.getOrThrow())
+        client.acknowledgeReceipt(receipt.copy(frameId = -1))
+        advanceTimeBy(250)
+        assertEquals("Only the ping, no credit grant", before + 1, writes)
+        assertTrue(client.eventChannel.tryReceive().isFailure)
+        client.acknowledgeReceipt(receipt)
+        val second = (client.eventChannel.receive() as HostEvent.Message).receipt!!
+        assertEquals(2L, second.seq)
+        assertEquals(before + 2, writes)
+        client.acknowledgeReceipt(second)
+        client.disconnect()
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun foregroundAndUpgradesRefreshAfterSyncWithOnePeriodicPingLoop() = runTest {
+        val host = FakeRunnerHost()
+        val fp = host.fingerprint
+        val secrets = InMemorySecretStore().apply { putHostKeys(pairKeysFor(host)) }
+        val local = LocalComputerStore(tempFolder.newFolder())
+        val prefs = PreferencesStore(tempFolder.newFolder())
+        local.upsertPaired(
+            fp, "Studio", "2026-12-20T00:00:00Z",
+            lan = DirectEndpoint("192.168.1.42", 41920), tailscale = DirectEndpoint("100.64.0.9", 41920),
+        )
+        var lanAvailable = false
+        val dialer = object : WebSocketDialer {
+            override suspend fun connect(request: WebSocketDialRequest): WebSocketDialResult {
+                if (!lanAvailable && request.url.contains("192.168.1.42")) {
+                    return WebSocketDialResult.Failed(ConnectException(), DirectProbeFailureKind.Unreachable)
+                }
+                return WebSocketDialResult.Connected(host.acceptConnection(backgroundScope))
+            }
+        }
+        val hosts = Hosts(
+            secrets, local, AccountStore(secrets, AccountService(unusedHttp)), prefs, dialer, backgroundScope,
+            monotonicMs = { testScheduler.currentTime },
+        )
+        val keepAlive = KeepAliveController(null, backgroundScope, hosts, prefs)
+        val store = hosts.hostStoreFor(fp)
+        val overview = Overview(emptyList(), emptyList(), emptyList(), emptyMap())
+        val catalog = Catalog(emptyList(), emptyList(), emptyList(), "", emptyList(), emptyList(), emptyList())
+        var pings = 0
+        var nextRtt = 5L
+        host.onClientMessage = { msg, reply ->
+            when (msg) {
+                is ClientMessage.Overview -> reply(HostMessage.Result(ResultMessage(msg.request.id, CompanionJson.encodeToJsonElement(overview))))
+                is ClientMessage.Action -> {
+                    delay(800)
+                    reply(HostMessage.Result(ResultMessage(msg.request.id, CompanionJson.encodeToJsonElement(catalog))))
+                }
+                is ClientMessage.Ping -> {
+                    pings++
+                    delay(nextRtt)
+                    nextRtt = 5L
+                    reply(HostMessage.PongMessage(Pong(msg.request.id)))
+                }
+                else -> Unit
+            }
+        }
+        backgroundScope.launch { observeActiveHost(hosts, keepAlive.appInForeground) }
+        keepAlive.onForegroundChanged(true)
+        runCurrent()
+        hosts.openHost(fp).getOrThrow()
+        advanceTimeBy(900)
+        assertEquals(overview, store.overview.value)
+        assertEquals(catalog, store.catalog.value)
+        assertEquals(0, pings)
+        advanceTimeBy(500)
+        assertEquals(1, pings)
+
+        lanAvailable = true
+        nextRtt = 150L
+        assertEquals(RouteKind.Lan, hosts.probeHigherRouteForActiveHost())
+        advanceTimeBy(1_500)
+        assertEquals(150, (store.connectionState.value as HostConnectionState.Connected).rttMs)
+        advanceTimeBy(1_100)
+        assertEquals(5, (store.connectionState.value as HostConnectionState.Connected).rttMs)
+        assertEquals(3, pings)
+
+        repeat(2) {
+            keepAlive.onForegroundChanged(false)
+            val before = pings
+            advanceTimeBy(60_000)
+            assertEquals(before, pings)
+            nextRtt = 150L
+            keepAlive.onForegroundChanged(true)
+            advanceTimeBy(1_000)
+            assertEquals(5, (store.connectionState.value as HostConnectionState.Connected).rttMs)
+            assertEquals(before + 2, pings)
+            advanceTimeBy(30_000)
+            assertEquals(before + 3, pings)
+        }
+        hosts.openHost(null)
+        val before = pings
+        advanceTimeBy(60_000)
+        assertEquals(before, pings)
     }
 
     @Test

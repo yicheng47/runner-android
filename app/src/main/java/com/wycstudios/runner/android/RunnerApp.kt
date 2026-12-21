@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.Application
 import android.os.Build
 import android.os.Bundle
+import com.wycstudios.runner.android.models.RouteKind
 import com.wycstudios.runner.android.services.account.AccountService
 import com.wycstudios.runner.android.services.account.OkHttpJsonHttpClient
 import com.wycstudios.runner.android.services.connection.HostConnectionState
@@ -23,13 +24,17 @@ import com.wycstudios.runner.android.ui.navigation.AppRouter
 import com.wycstudios.runner.android.ui.permissions.LocalNetworkPermission
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -180,30 +185,8 @@ class RunnerApp : Application() {
         accountStore: AccountStore,
         hosts: Hosts,
     ) {
-        var pingLoopJob: Job? = null
         appScope.launch {
-            hosts.activeConnectionState
-                .map { (fp, state) ->
-                    val connected = state as? HostConnectionState.Connected
-                    if (fp != null && connected != null) fp to connected.route else null
-                }
-                .distinctUntilChanged()
-                .collect { active ->
-                    pingLoopJob?.cancel()
-                    pingLoopJob = null
-                    if (active != null) {
-                        val (fp, _) = active
-                        val store = hosts.hostStoreFor(fp)
-                        launch { store.refreshOverview() }
-                        launch { store.refreshCatalog() }
-                        pingLoopJob = launch {
-                            while (isActive) {
-                                store.ping()
-                                delay(30_000L)
-                            }
-                        }
-                    }
-                }
+            observeActiveHost(hosts, container.keepAliveController.appInForeground)
         }
 
         appScope.launch {
@@ -213,4 +196,34 @@ class RunnerApp : Application() {
             hosts.requestEnsureOpenHost()
         }
     }
+}
+
+internal suspend fun observeActiveHost(hosts: Hosts, appInForeground: StateFlow<Boolean>) {
+    hosts.activeConnectionState
+        .map { (fp, state) ->
+            val connected = state as? HostConnectionState.Connected
+            if (fp != null && connected != null) fp to connected.route else null
+        }
+        .distinctUntilChanged()
+        .collectLatest { active ->
+            val (fp, route) = active ?: return@collectLatest
+            val store = hosts.hostStoreFor(fp)
+            coroutineScope {
+                launch { store.refreshOverview() }
+                launch { store.refreshCatalog() }
+            }
+            appInForeground.collectLatest foreground@{ visible ->
+                if (!visible) return@foreground
+                // Let foreground recovery's health ping and overview refresh settle first.
+                delay(500L)
+                while (currentCoroutineContext().isActive) {
+                    val rtt = withTimeoutOrNull(5_000L) { store.ping().getOrNull() }
+                    if (route == RouteKind.Lan && rtt != null && rtt > 100) {
+                        delay(1_000L)
+                        withTimeoutOrNull(5_000L) { store.ping() }
+                    }
+                    delay(30_000L)
+                }
+            }
+        }
 }
