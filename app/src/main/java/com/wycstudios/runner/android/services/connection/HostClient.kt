@@ -440,17 +440,23 @@ class HostClient(
         return null
     }
 
-    suspend fun request(build: (Long) -> ClientMessage): Result<JsonElement> {
+    internal fun enqueueRequest(build: (Long) -> ClientMessage): CompletableDeferred<Result<JsonElement>> {
+        val deferred = CompletableDeferred<Result<JsonElement>>()
         val handle = synchronized(actorLock) { activeActor }
-            ?: return Result.failure(IllegalStateException("Host is not connected."))
+        if (handle == null) {
+            deferred.complete(Result.failure(IllegalStateException("Host is not connected.")))
+            return deferred
+        }
         val id = nextRequestId.getAndIncrement()
         val msg = build(id)
-        val deferred = CompletableDeferred<Result<JsonElement>>()
         if (!handle.commands.trySend(ActorCmd.SendRequest(id, msg, deferred)).isSuccess) {
-            return Result.failure(IllegalStateException("Host is not connected."))
+            deferred.complete(Result.failure(IllegalStateException("Host is not connected.")))
         }
-        return deferred.await()
+        return deferred
     }
+
+    suspend fun request(build: (Long) -> ClientMessage): Result<JsonElement> =
+        enqueueRequest(build).await()
 
     suspend fun ping(): Result<Int> {
         val handle = synchronized(actorLock) { activeActor }

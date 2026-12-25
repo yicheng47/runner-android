@@ -62,6 +62,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.dropWhile
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.decodeFromJsonElement
 
 data class MissionFeedState(
@@ -194,6 +195,31 @@ class HostStore(
         var lastAttachControl: ControlMode = ControlMode.IfFree,
         var receivedControl: Boolean = false,
         var priorController: Controller = Controller.None,
+        var pendingTakeControlCount: Int = 0,
+        var youTransitions: Long = 0L,
+    )
+
+    private data class AttachDispatch(
+        val attachGen: Long,
+        val control: ControlMode,
+        val effectiveResume: Long?,
+        val controlState: TerminalControlState,
+        val deferred: CompletableDeferred<Result<JsonElement>>,
+    )
+
+    private data class FollowUpTakeDispatch(
+        val controlState: TerminalControlState,
+        val youCountBefore: Long,
+        val deferred: CompletableDeferred<Result<JsonElement>>,
+    )
+
+    private data class TakeControlDispatch(
+        val attachGen: Long?,
+        val controlState: TerminalControlState,
+        val priorControl: ControlMode,
+        val priorReceived: Boolean,
+        val youCountBefore: Long,
+        val deferred: CompletableDeferred<Result<JsonElement>>,
     )
 
     private data class PendingReceiptEntry(
@@ -253,7 +279,9 @@ class HostStore(
     private val pendingDetachAcks = HashMap<String, Int>()
     private val retiredTerminalSessions = HashSet<String>()
     private val sessionAttachGenerations = HashMap<String, Long>()
+    private val sessionAttachmentTokens = HashMap<String, Long>()
     private var nextAttachGeneration: Long = 1L
+    private var nextAttachmentToken: Long = 1L
     private val terminalControlStates = LinkedHashMap<String, TerminalControlState>()
     private var activeConnectionId: Long = 0L
     private var lastRestoredConnectionId: Long = 0L
@@ -280,6 +308,7 @@ class HostStore(
                 backgroundSuspendedAttachments.remove(id)
                 retiredTerminalSessions.add(id)
                 sessionAttachGenerations.remove(id)
+                sessionAttachmentTokens.remove(id)
                 terminalControlStates.remove(id)
             }
             synchronized(viewportDebounceJobs) { viewportDebounceJobs.remove(id)?.cancel() }
@@ -310,6 +339,7 @@ class HostStore(
                 state.lastAttachControl = ControlMode.IfFree
                 state.receivedControl = false
                 state.priorController = Controller.None
+                state.pendingTakeControlCount = 0
             }
         }
     }
@@ -324,6 +354,7 @@ class HostStore(
         val toAck = ArrayList<Pair<HostClient, ReceiptToken>>()
         val ackedBytesBySession = LinkedHashMap<String, Long>()
         var connId = 0L
+        val enqueuedDetaches = ArrayList<Pair<String, CompletableDeferred<Result<JsonElement>>>>()
         val suspendedIds: List<String> = synchronized(controllers) {
             val mounted = controllers.keys.toSet()
             val ids = synchronized(subscriptionLock) {
@@ -337,8 +368,12 @@ class HostStore(
                         hadController = sessionId in mounted,
                     )
                     sessionAttachGenerations.remove(sessionId)
+                    sessionAttachmentTokens.remove(sessionId)
                     if (client != null) {
                         pendingDetachAcks[sessionId] = (pendingDetachAcks[sessionId] ?: 0) + 1
+                        enqueuedDetaches.add(
+                            sessionId to client.enqueueRequest { id -> ClientMessage.Detach(SessionRequest(id, sessionId)) },
+                        )
                     }
                     terminalControlStates[sessionId] = TerminalControlState()
                     sessionId
@@ -402,9 +437,9 @@ class HostStore(
         val activeClient = client ?: return CompletableDeferred(Unit)
         return scope.launch(start = CoroutineStart.UNDISPATCHED) {
             coroutineScope {
-                for (sessionId in suspendedIds) {
+                for ((sessionId, deferred) in enqueuedDetaches) {
                     launch(start = CoroutineStart.UNDISPATCHED) {
-                        val res = activeClient.request { id -> ClientMessage.Detach(SessionRequest(id, sessionId)) }
+                        val res = deferred.await()
                         if (res.isFailure && res.exceptionOrNull() !is CompanionErrorException) {
                             decrementPendingDetachAckIfStillBound(activeClient, connId, sessionId)
                         }
@@ -420,10 +455,12 @@ class HostStore(
      * when it reclaimed the terminal while Android was backgrounded.
      */
     fun resumeBackgroundSuspendedTerminals(): Job {
-        val toResume = synchronized(controllers) {
+        var expectedConnId: Long? = null
+        val toResume: List<Pair<String, Long>> = synchronized(controllers) {
             val mounted = controllers.keys.toSet()
-            val ids = synchronized(subscriptionLock) {
+            val resumed = synchronized(subscriptionLock) {
                 if (backgroundSuspendedAttachments.isEmpty()) return CompletableDeferred(Unit)
+                expectedConnId = activeConnectionId.takeIf { it != 0L }
                 val snapshot = backgroundSuspendedAttachments.entries.toList()
                 backgroundSuspendedAttachments.clear()
                 snapshot.mapNotNull { (sessionId, entry) ->
@@ -431,12 +468,14 @@ class HostStore(
                     retiredTerminalSessions.remove(sessionId)
                     sessionAttachGenerations.remove(sessionId)
                     desiredAttachments[sessionId] = entry.desired
+                    val token = nextAttachmentToken++
+                    sessionAttachmentTokens[sessionId] = token
                     terminalControlStates[sessionId] = TerminalControlState()
-                    sessionId
+                    sessionId to token
                 }
             }
-            if (ids.isNotEmpty()) {
-                val resumeSet = ids.toHashSet()
+            if (resumed.isNotEmpty()) {
+                val resumeSet = resumed.mapTo(HashSet()) { it.first }
                 _terminals.update { map ->
                     map.mapValues { (sessionId, cur) ->
                         if (sessionId in resumeSet) {
@@ -447,7 +486,7 @@ class HostStore(
                     }
                 }
             }
-            ids
+            resumed
         }
         if (toResume.isEmpty()) return CompletableDeferred(Unit)
 
@@ -456,19 +495,19 @@ class HostStore(
             ?: return CompletableDeferred(Unit)
         return scope.launch(start = CoroutineStart.UNDISPATCHED) {
             coroutineScope {
-                for (sessionId in toResume) {
+                for ((sessionId, token) in toResume) {
                     launch(start = CoroutineStart.UNDISPATCHED) {
-                        if (boundClient !== client) return@launch
-                        val desired = synchronized(subscriptionLock) { desiredAttachments[sessionId] }
-                            ?: return@launch
-                        sendAttach(
+                        val attachResult = sendAttachOrSkip(
                             client = client,
                             sessionId = sessionId,
-                            desired = desired,
-                            control = ControlMode.IfFree,
+                            registerDesired = null,
+                            controlOverride = ControlMode.IfFree,
                             history = null,
                             welcomeOverride = welcome,
-                        ).onSuccess {
+                            expectedToken = token,
+                            expectedConnectionId = expectedConnId,
+                        ) ?: return@launch
+                        attachResult.onSuccess {
                             synchronized(controllers) { controllers[sessionId] }?.onAttachmentRestored()
                         }.onFailure { err ->
                             if (err is CompanionErrorException) {
@@ -550,6 +589,7 @@ class HostStore(
                 desiredFollows.clear()
                 desiredAttachments.clear()
                 backgroundSuspendedAttachments.clear()
+                sessionAttachmentTokens.clear()
                 terminalControlStates.clear()
                 lastRestoredConnectionId = 0L
             }
@@ -999,63 +1039,106 @@ class HostStore(
     ): Result<AttachResult> {
         val client = boundClient ?: return Result.failure(IllegalStateException("Host is not connected."))
         val desired = DesiredAttachment(cols, rows, cellWidth, cellHeight)
-        synchronized(subscriptionLock) {
-            backgroundSuspendedAttachments.remove(sessionId)
-            retiredTerminalSessions.remove(sessionId)
-            desiredAttachments[sessionId] = desired
-        }
-        return sendAttach(
+        return sendAttachOrSkip(
             client = client,
             sessionId = sessionId,
-            desired = desired,
-            control = control,
+            registerDesired = desired,
+            controlOverride = control,
             history = history,
-        )
+        ) ?: Result.failure(IllegalStateException("Host is not connected."))
     }
 
-    private suspend fun sendAttach(
+    /**
+     * Atomically validates attachment ownership, assigns a new attach generation, and enqueues
+     * [ClientMessage.Attach] under [subscriptionLock] so a concurrent suspend/detach cannot race
+     * ahead of the enqueue on the live socket, then awaits the reply outside the lock. Returns
+     * `null` when an automatic restore/resume was superseded before enqueueing.
+     */
+    private suspend fun sendAttachOrSkip(
         client: HostClient,
         sessionId: String,
-        desired: DesiredAttachment,
-        control: ControlMode,
+        registerDesired: DesiredAttachment?,
+        controlOverride: ControlMode?,
         history: Long?,
         welcomeOverride: Welcome? = null,
-    ): Result<AttachResult> {
+        expectedToken: Long? = null,
+        expectedConnectionId: Long? = null,
+    ): Result<AttachResult>? {
         val welcome = welcomeOverride ?: (client.state.value as? HostConnectionState.Connected)?.welcome
-        val existing = _terminals.value[sessionId]
-        val canResume = welcome?.supportsTerminalResume == true &&
-            existing != null &&
-            existing.hasCompleteSnapshot &&
-            !existing.snapshotInProgress &&
-            existing.lastSeq > 0L
-        val effectiveResume = if (canResume) existing.lastSeq else null
-        val attachGen = synchronized(subscriptionLock) {
+        val dispatch = synchronized(subscriptionLock) {
+            if (boundClient !== client) return@synchronized null
+            if (expectedConnectionId != null && activeConnectionId != expectedConnectionId) {
+                return@synchronized null
+            }
+            val desired = if (registerDesired != null) {
+                backgroundSuspendedAttachments.remove(sessionId)
+                retiredTerminalSessions.remove(sessionId)
+                desiredAttachments[sessionId] = registerDesired
+                sessionAttachmentTokens[sessionId] = nextAttachmentToken++
+                registerDesired
+            } else {
+                if (sessionId in backgroundSuspendedAttachments || sessionId in retiredTerminalSessions) {
+                    return@synchronized null
+                }
+                if (expectedToken != null && sessionAttachmentTokens[sessionId] != expectedToken) {
+                    return@synchronized null
+                }
+                if (sessionAttachGenerations[sessionId] != null) {
+                    return@synchronized null
+                }
+                desiredAttachments[sessionId] ?: return@synchronized null
+            }
+            val controlState = terminalControlStates.getOrPut(sessionId) { TerminalControlState() }
+            val control = controlOverride ?: when {
+                controlState.heldControl -> ControlMode.Take
+                controlState.pendingTakeControlCount > 0 -> ControlMode.Take
+                !controlState.receivedControl && controlState.lastAttachControl == ControlMode.Take -> ControlMode.Take
+                else -> ControlMode.IfFree
+            }
+            val existing = _terminals.value[sessionId]
+            val canResume = welcome?.supportsTerminalResume == true &&
+                existing != null &&
+                existing.hasCompleteSnapshot &&
+                !existing.snapshotInProgress &&
+                existing.lastSeq > 0L
+            val effectiveResume = if (canResume) existing.lastSeq else null
             val gen = nextAttachGeneration++
             sessionAttachGenerations[sessionId] = gen
-            val controlState = terminalControlStates.getOrPut(sessionId) { TerminalControlState() }
             controlState.lastAttachControl = control
             controlState.receivedControl = false
-            gen
-        }
-
-        return client.request { id ->
-            ClientMessage.Attach(
-                AttachRequest(
-                    id = id,
-                    session = sessionId,
-                    cols = desired.cols,
-                    rows = desired.rows,
-                    cellWidth = desired.cellWidth,
-                    cellHeight = desired.cellHeight,
-                    control = control,
-                    history = history,
-                    resume = effectiveResume,
-                ),
+            controlState.pendingTakeControlCount = 0
+            val deferred = client.enqueueRequest { id ->
+                ClientMessage.Attach(
+                    AttachRequest(
+                        id = id,
+                        session = sessionId,
+                        cols = desired.cols,
+                        rows = desired.rows,
+                        cellWidth = desired.cellWidth,
+                        cellHeight = desired.cellHeight,
+                        control = control,
+                        history = history,
+                        resume = effectiveResume,
+                    ),
+                )
+            }
+            AttachDispatch(
+                attachGen = gen,
+                control = control,
+                effectiveResume = effectiveResume,
+                controlState = controlState,
+                deferred = deferred,
             )
-        }.mapCatching { element ->
+        } ?: return null
+
+        val attachGen = dispatch.attachGen
+        val control = dispatch.control
+        val effectiveResume = dispatch.effectiveResume
+        val attachResult = dispatch.deferred.await().mapCatching { element ->
             val parsed = runCatching { CompanionJson.decodeFromJsonElement<AttachResult>(element) }
                 .getOrDefault(AttachResult(resumed = false))
             var shouldConverge = false
+            var followUpTake: FollowUpTakeDispatch? = null
             synchronized(controllers) {
                 val (stillCurrent, receivedFreshControl, restoredController) = synchronized(subscriptionLock) {
                     if (boundClient !== client ||
@@ -1081,6 +1164,33 @@ class HostStore(
                     } else {
                         null
                     }
+                    // runnerd >= v0.22.3 downgrades any Attach with a non-null resume seq to IfFree,
+                    // even when control=take and even when resume falls back to a cold attach (e.g. a
+                    // half-open prior Wi-Fi channel still holds control). Enqueue TakeControl
+                    // atomically under subscriptionLock so a concurrent Detach always orders after it.
+                    if (control == ControlMode.Take &&
+                        effectiveResume != null &&
+                        sessionId !in backgroundSuspendedAttachments
+                    ) {
+                        desiredAttachments[sessionId]?.let { latestDesired ->
+                            val cs = controlState ?: terminalControlStates.getOrPut(sessionId) { TerminalControlState() }
+                            cs.lastAttachControl = ControlMode.Take
+                            cs.pendingTakeControlCount++
+                            val deferred = client.enqueueRequest { id ->
+                                ClientMessage.TakeControl(
+                                    ViewportRequest(
+                                        id = id,
+                                        session = sessionId,
+                                        cols = latestDesired.cols,
+                                        rows = latestDesired.rows,
+                                        cellWidth = latestDesired.cellWidth,
+                                        cellHeight = latestDesired.cellHeight,
+                                    ),
+                                )
+                            }
+                            followUpTake = FollowUpTakeDispatch(cs, cs.youTransitions, deferred)
+                        }
+                    }
                     Triple(true, alreadyReceived, restored)
                 }
                 if (!stillCurrent) return@synchronized
@@ -1103,7 +1213,7 @@ class HostStore(
                         closedReason = null,
                     ))
                 }
-                if (restoredController != null && updatedController == Controller.You) {
+                if (followUpTake == null && restoredController != null && updatedController == Controller.You) {
                     shouldConverge = synchronized(subscriptionLock) {
                         desiredAttachments[sessionId]?.let { it.cols != updatedCols || it.rows != updatedRows } == true
                     }
@@ -1112,33 +1222,75 @@ class HostStore(
             if (shouldConverge) {
                 scheduleViewportConvergence(sessionId)
             }
-            parsed
+            parsed to followUpTake
         }
+        val (parsed, followUpTake) = attachResult.getOrElse { return Result.failure(it) }
+        if (followUpTake != null) {
+            val (capturedState, youCountBefore, takeDeferred) = followUpTake
+            var settled = false
+            try {
+                val takeResult = takeDeferred.await()
+                settled = true
+                synchronized(subscriptionLock) {
+                    val cs = terminalControlStates[sessionId]
+                    if (cs === capturedState &&
+                        boundClient === client &&
+                        sessionAttachGenerations[sessionId] == attachGen
+                    ) {
+                        cs.pendingTakeControlCount = (cs.pendingTakeControlCount - 1).coerceAtLeast(0)
+                        if (takeResult.exceptionOrNull() !is CompanionErrorException &&
+                            !cs.heldControl &&
+                            cs.youTransitions == youCountBefore
+                        ) {
+                            cs.lastAttachControl = ControlMode.Take
+                            cs.receivedControl = false
+                        }
+                    }
+                }
+            } finally {
+                if (!settled) {
+                    synchronized(subscriptionLock) {
+                        val cs = terminalControlStates[sessionId]
+                        if (cs === capturedState &&
+                            boundClient === client &&
+                            sessionAttachGenerations[sessionId] == attachGen
+                        ) {
+                            cs.pendingTakeControlCount = (cs.pendingTakeControlCount - 1).coerceAtLeast(0)
+                        }
+                    }
+                }
+            }
+        }
+        return Result.success(parsed)
     }
 
     suspend fun detachTerminal(sessionId: String): Result<Unit> {
         val client = boundClient
-        val connId = synchronized(controllers) {
-            val id = synchronized(subscriptionLock) {
+        val (connId, detachDeferred) = synchronized(controllers) {
+            val pair = synchronized(subscriptionLock) {
                 desiredAttachments.remove(sessionId)
                 backgroundSuspendedAttachments.remove(sessionId)
                 retiredTerminalSessions.add(sessionId)
                 sessionAttachGenerations.remove(sessionId)
-                if (client != null) {
+                sessionAttachmentTokens.remove(sessionId)
+                val deferred = if (client != null) {
                     pendingDetachAcks[sessionId] = (pendingDetachAcks[sessionId] ?: 0) + 1
+                    client.enqueueRequest { id -> ClientMessage.Detach(SessionRequest(id, sessionId)) }
+                } else {
+                    null
                 }
                 terminalControlStates.remove(sessionId)
-                activeConnectionId
+                activeConnectionId to deferred
             }
             synchronized(viewportDebounceJobs) { viewportDebounceJobs.remove(sessionId)?.cancel() }
             _terminals.update { map ->
                 val cur = map[sessionId] ?: return@update map
                 map + (sessionId to cur.copy(attached = false, controller = Controller.None))
             }
-            id
+            pair
         }
-        if (client == null) return Result.failure(IllegalStateException("Host is not connected."))
-        val res = client.request { id -> ClientMessage.Detach(SessionRequest(id, sessionId)) }
+        if (client == null || detachDeferred == null) return Result.failure(IllegalStateException("Host is not connected."))
+        val res = detachDeferred.await()
         if (res.isFailure && res.exceptionOrNull() !is CompanionErrorException) {
             decrementPendingDetachAckIfStillBound(client, connId, sessionId)
         }
@@ -1165,40 +1317,84 @@ class HostStore(
         cellHeight: Int? = null,
     ): Result<Unit> {
         val client = boundClient ?: return Result.failure(IllegalStateException("Host is not connected."))
-        rememberDesiredViewport(sessionId, cols, rows, cellWidth, cellHeight)
-        val priorTracking = synchronized(subscriptionLock) {
-            if (sessionId in desiredAttachments) {
-                val cs = terminalControlStates.getOrPut(sessionId) { TerminalControlState() }
-                val snapshot = cs.lastAttachControl to cs.receivedControl
-                cs.lastAttachControl = ControlMode.Take
-                cs.receivedControl = false
-                snapshot
-            } else {
-                null
+        val dispatch = synchronized(subscriptionLock) {
+            if (boundClient !== client ||
+                sessionId !in desiredAttachments ||
+                sessionId in backgroundSuspendedAttachments ||
+                sessionId in retiredTerminalSessions
+            ) {
+                return Result.failure(IllegalStateException())
             }
-        }
-        return client.request { id ->
-            ClientMessage.TakeControl(
-                ViewportRequest(
-                    id = id,
-                    session = sessionId,
-                    cols = cols,
-                    rows = rows,
-                    cellWidth = cellWidth,
-                    cellHeight = cellHeight,
-                ),
+            val prev = desiredAttachments[sessionId]!!
+            desiredAttachments[sessionId] = DesiredAttachment(
+                cols = cols,
+                rows = rows,
+                cellWidth = cellWidth ?: prev.cellWidth,
+                cellHeight = cellHeight ?: prev.cellHeight,
             )
-        }.onFailure { err ->
-            if (err is CompanionErrorException && priorTracking != null) {
-                synchronized(subscriptionLock) {
-                    val cs = terminalControlStates[sessionId]
-                    if (cs != null && !cs.receivedControl) {
-                        cs.lastAttachControl = priorTracking.first
-                        cs.receivedControl = priorTracking.second
+            val cs = terminalControlStates.getOrPut(sessionId) { TerminalControlState() }
+            val priorControl = cs.lastAttachControl
+            val priorReceived = cs.receivedControl
+            val youCountBefore = cs.youTransitions
+            cs.lastAttachControl = ControlMode.Take
+            cs.receivedControl = false
+            cs.pendingTakeControlCount++
+            val gen = sessionAttachGenerations[sessionId]
+            val deferred = client.enqueueRequest { id ->
+                ClientMessage.TakeControl(
+                    ViewportRequest(
+                        id = id,
+                        session = sessionId,
+                        cols = cols,
+                        rows = rows,
+                        cellWidth = cellWidth,
+                        cellHeight = cellHeight,
+                    ),
+                )
+            }
+            TakeControlDispatch(gen, cs, priorControl, priorReceived, youCountBefore, deferred)
+        }
+        var settled = false
+        return try {
+            val result = dispatch.deferred.await()
+            settled = true
+            synchronized(subscriptionLock) {
+                val cs = terminalControlStates[sessionId]
+                if (cs === dispatch.controlState &&
+                    boundClient === client &&
+                    sessionAttachGenerations[sessionId] == dispatch.attachGen
+                ) {
+                    cs.pendingTakeControlCount = (cs.pendingTakeControlCount - 1).coerceAtLeast(0)
+                    when {
+                        result.exceptionOrNull() !is CompanionErrorException &&
+                            !cs.heldControl &&
+                            cs.youTransitions == dispatch.youCountBefore -> {
+                            cs.lastAttachControl = ControlMode.Take
+                            cs.receivedControl = false
+                        }
+                        result.exceptionOrNull() is CompanionErrorException &&
+                            cs.pendingTakeControlCount == 0 &&
+                            !cs.receivedControl -> {
+                            cs.lastAttachControl = dispatch.priorControl
+                            cs.receivedControl = dispatch.priorReceived
+                        }
                     }
                 }
             }
-        }.map { }
+            result.map { }
+        } finally {
+            if (!settled) {
+                synchronized(subscriptionLock) {
+                    val cs = terminalControlStates[sessionId]
+                    if (cs === dispatch.controlState &&
+                        boundClient === client &&
+                        sessionAttachGenerations[sessionId] == dispatch.attachGen
+                    ) {
+                        cs.pendingTakeControlCount = (cs.pendingTakeControlCount - 1).coerceAtLeast(0)
+                    }
+                }
+            }
+        }
     }
 
     /**
@@ -1352,12 +1548,14 @@ class HostStore(
      * controller took control while open.
      */
     private fun restoreSubscriptionsIfNeeded(client: HostClient, connectionId: Long, welcome: Welcome) {
-        val (followsSnapshot, attachmentIds) = synchronized(subscriptionLock) {
+        val (followsSnapshot, attachmentSnapshots) = synchronized(subscriptionLock) {
             if (lastRestoredConnectionId == connectionId) return
             lastRestoredConnectionId = connectionId
-            desiredFollows.toList() to desiredAttachments.keys.toList()
+            desiredFollows.toList() to desiredAttachments.keys.map { id ->
+                id to sessionAttachmentTokens.getOrPut(id) { nextAttachmentToken++ }
+            }
         }
-        if (followsSnapshot.isEmpty() && attachmentIds.isEmpty()) return
+        if (followsSnapshot.isEmpty() && attachmentSnapshots.isEmpty()) return
         resubscribeJob?.cancel()
         resubscribeJob = scope.launch {
             for (missionId in followsSnapshot) {
@@ -1375,27 +1573,19 @@ class HostStore(
                         }
                     }
             }
-            for (sessionId in attachmentIds) {
+            for ((sessionId, expectedToken) in attachmentSnapshots) {
                 if (boundClient !== client) return@launch
-                val (desired, reattachControl) = synchronized(subscriptionLock) {
-                    val d = desiredAttachments[sessionId] ?: return@synchronized null
-                    val cs = terminalControlStates[sessionId]
-                    val mode = when {
-                        cs == null -> ControlMode.IfFree
-                        cs.heldControl -> ControlMode.Take
-                        !cs.receivedControl && cs.lastAttachControl == ControlMode.Take -> ControlMode.Take
-                        else -> ControlMode.IfFree
-                    }
-                    d to mode
-                } ?: continue
-                sendAttach(
+                val attachResult = sendAttachOrSkip(
                     client = client,
                     sessionId = sessionId,
-                    desired = desired,
-                    control = reattachControl,
+                    registerDesired = null,
+                    controlOverride = null,
                     history = null,
                     welcomeOverride = welcome,
-                ).onSuccess {
+                    expectedToken = expectedToken,
+                    expectedConnectionId = connectionId,
+                ) ?: continue
+                attachResult.onSuccess {
                     synchronized(controllers) { controllers[sessionId] }?.onAttachmentRestored()
                 }
             }
@@ -1609,6 +1799,9 @@ class HostStore(
             controlState.receivedControl = true
             controlState.heldControl = resized.controller == Controller.You
             controlState.priorController = resized.controller
+            if (resized.controller == Controller.You) {
+                controlState.youTransitions++
+            }
             val desired = desiredAttachments[resized.session]
             resized.controller == Controller.You &&
                 desired != null &&
@@ -1637,6 +1830,7 @@ class HostStore(
             desiredAttachments.remove(closed.session)
             backgroundSuspendedAttachments.remove(closed.session)
             sessionAttachGenerations.remove(closed.session)
+            sessionAttachmentTokens.remove(closed.session)
             terminalControlStates.remove(closed.session)
         }
         _terminals.update { map ->
