@@ -120,8 +120,8 @@ class KeepAliveController(
         _appInForeground.value = inForeground
         lastActivityAtMs = clockMs()
         hosts.setForeground(inForeground)
-        val shouldRecover = if (inForeground) {
-            synchronized(stateLock) {
+        if (inForeground) {
+            val shouldRecover = synchronized(stateLock) {
                 val allowed = !userDisconnected || hosts.connectAttemptGeneration.value > disconnectedAtGeneration
                 if (allowed) {
                     userDisconnected = false
@@ -130,11 +130,14 @@ class KeepAliveController(
                 }
                 allowed
             }
+            hosts.resumeBackgroundSuspendedTerminals()
+            if (shouldRecover) {
+                hosts.requestHandleNetworkTransition(forceReconnect = false)
+            }
+        } else if (preferencesStore.current.keepAliveEnabled) {
+            hosts.suspendTerminalsForBackground()
         } else {
-            false
-        }
-        if (shouldRecover) {
-            hosts.requestHandleNetworkTransition(forceReconnect = false)
+            hosts.beginBackgroundSuspend()
         }
         bumpReconcile()
     }

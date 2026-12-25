@@ -47,9 +47,11 @@ import com.wycstudios.runner.android.services.connection.HostConnectionState
 import com.wycstudios.runner.android.services.connection.HostEvent
 import com.wycstudios.runner.android.services.connection.ReceiptToken
 import com.wycstudios.runner.android.terminal.TerminalController
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -180,6 +182,11 @@ class HostStore(
         val cellHeight: Int?,
     )
 
+    private data class SuspendedAttachment(
+        val desired: DesiredAttachment,
+        val hadController: Boolean,
+    )
+
     private data class TerminalControlState(
         var heldControl: Boolean = false,
         var lastAttachControl: ControlMode = ControlMode.IfFree,
@@ -237,6 +244,7 @@ class HostStore(
     private val subscriptionLock = Any()
     private val desiredFollows = LinkedHashSet<String>()
     private val desiredAttachments = LinkedHashMap<String, DesiredAttachment>()
+    private val backgroundSuspendedAttachments = LinkedHashMap<String, SuspendedAttachment>()
     private val terminalControlStates = LinkedHashMap<String, TerminalControlState>()
     private var lastRestoredConnectionId: Long = 0L
 
@@ -259,12 +267,176 @@ class HostStore(
             setManualReceiptMode(id, false)
             synchronized(subscriptionLock) {
                 desiredAttachments.remove(id)
+                backgroundSuspendedAttachments.remove(id)
                 terminalControlStates.remove(id)
             }
             synchronized(viewportDebounceJobs) { viewportDebounceJobs.remove(id)?.cancel() }
             _terminals.update { map ->
                 val draft = map[id]?.draftText.orEmpty()
                 if (draft.isEmpty()) map - id else map + (id to TerminalSessionState(id, draftText = draft))
+            }
+        }
+    }
+
+    internal fun attachedTerminalIds(): List<String> = synchronized(subscriptionLock) {
+        desiredAttachments.keys.toList()
+    }
+
+    /**
+     * Clears held-control flags before a Keep-alive OFF background socket close so returning to
+     * the foreground reattaches with [ControlMode.IfFree] and waits for host `Resized` instead of
+     * flashing [Controller.You], while retaining [desiredAttachments], `lastSeq`, complete snapshot
+     * state, and unsent drafts for `terminalResume`.
+     */
+    internal fun clearControlForBackgroundSuspend() {
+        synchronized(subscriptionLock) {
+            for (sessionId in desiredAttachments.keys) {
+                terminalControlStates[sessionId] = TerminalControlState()
+            }
+            for ((sessionId, state) in terminalControlStates) {
+                state.heldControl = false
+                state.lastAttachControl = ControlMode.IfFree
+                state.receivedControl = false
+                state.priorController = Controller.None
+            }
+        }
+    }
+
+    /**
+     * Keep-alive ON background hook: keeps the host channel alive for notifications while detaching
+     * all currently attached terminals so desktop can reclaim PTY control immediately. Retains
+     * desired viewports, [TerminalController] instances, and unsent drafts for foreground return.
+     */
+    fun suspendTerminalsForBackground(): Job {
+        val mounted = synchronized(controllers) { controllers.keys.toSet() }
+        val suspendedIds = synchronized(subscriptionLock) {
+            if (desiredAttachments.isEmpty()) return CompletableDeferred(Unit)
+            val entries = desiredAttachments.entries.toList()
+            desiredAttachments.clear()
+            entries.map { (sessionId, desired) ->
+                backgroundSuspendedAttachments[sessionId] = SuspendedAttachment(
+                    desired = desired,
+                    hadController = sessionId in mounted,
+                )
+                terminalControlStates[sessionId] = TerminalControlState()
+                sessionId
+            }
+        }
+
+        synchronized(viewportDebounceJobs) {
+            for (sessionId in suspendedIds) {
+                viewportDebounceJobs.remove(sessionId)?.cancel()
+            }
+        }
+
+        val toAck = ArrayList<Pair<HostClient, ReceiptToken>>()
+        val ackedBytesBySession = LinkedHashMap<String, Long>()
+        synchronized(receiptLock) {
+            val client = boundClient
+            val suspendedSet = suspendedIds.toHashSet()
+            val iterator = pendingReceiptsByToken.entries.iterator()
+            while (iterator.hasNext()) {
+                val (token, entry) = iterator.next()
+                if (token.sessionId in suspendedSet) {
+                    iterator.remove()
+                    if (client != null && entry.client === client) {
+                        toAck.add(client to token)
+                        ackedBytesBySession[token.sessionId] =
+                            (ackedBytesBySession[token.sessionId] ?: 0L) + entry.byteCount
+                    }
+                }
+            }
+        }
+        for ((client, token) in toAck) {
+            client.acknowledgeReceipt(token)
+        }
+
+        synchronized(controllers) {
+            for (sessionId in suspendedIds) {
+                controllers[sessionId]?.engine?.disconnected()
+            }
+        }
+
+        val suspendedSet = suspendedIds.toHashSet()
+        _terminals.update { map ->
+            map.mapValues { (sessionId, cur) ->
+                if (sessionId in suspendedSet) {
+                    cur.copy(
+                        attached = false,
+                        controller = Controller.None,
+                        snapshotInProgress = false,
+                        hasCompleteSnapshot = false,
+                        lastSeq = 0L,
+                        precedingChar = null,
+                        unfinishedLen = 0,
+                        pendingReceipts = emptyList(),
+                        unackedReceipts = 0,
+                        ackedCreditBytes = cur.ackedCreditBytes + (ackedBytesBySession[sessionId] ?: 0L),
+                    )
+                } else {
+                    cur
+                }
+            }
+        }
+
+        val client = boundClient ?: return CompletableDeferred(Unit)
+        return scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            coroutineScope {
+                for (sessionId in suspendedIds) {
+                    launch(start = CoroutineStart.UNDISPATCHED) {
+                        client.request { id -> ClientMessage.Detach(SessionRequest(id, sessionId)) }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Keep-alive ON foreground return hook: reattaches each still-mounted background-suspended
+     * terminal with [ControlMode.IfFree] (never [ControlMode.Take]) so desktop keeps PTY control
+     * when it reclaimed the terminal while Android was backgrounded.
+     */
+    fun resumeBackgroundSuspendedTerminals(): Job {
+        val mounted = synchronized(controllers) { controllers.keys.toSet() }
+        val toResume = synchronized(subscriptionLock) {
+            if (backgroundSuspendedAttachments.isEmpty()) return CompletableDeferred(Unit)
+            val snapshot = backgroundSuspendedAttachments.entries.toList()
+            backgroundSuspendedAttachments.clear()
+            snapshot.mapNotNull { (sessionId, entry) ->
+                if (entry.hadController && sessionId !in mounted) return@mapNotNull null
+                desiredAttachments[sessionId] = entry.desired
+                terminalControlStates[sessionId] = TerminalControlState()
+                sessionId
+            }
+        }
+        if (toResume.isEmpty()) return CompletableDeferred(Unit)
+
+        val client = boundClient ?: return CompletableDeferred(Unit)
+        val welcome = (client.state.value as? HostConnectionState.Connected)?.welcome
+            ?: return CompletableDeferred(Unit)
+        return scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            coroutineScope {
+                for (sessionId in toResume) {
+                    launch(start = CoroutineStart.UNDISPATCHED) {
+                        if (boundClient !== client) return@launch
+                        val desired = synchronized(subscriptionLock) { desiredAttachments[sessionId] }
+                            ?: return@launch
+                        sendAttach(
+                            client = client,
+                            sessionId = sessionId,
+                            desired = desired,
+                            control = ControlMode.IfFree,
+                            history = null,
+                            welcomeOverride = welcome,
+                        ).onSuccess {
+                            synchronized(controllers) { controllers[sessionId] }?.onAttachmentRestored()
+                        }.onFailure { err ->
+                            if (err is CompanionErrorException) {
+                                synchronized(controllers) { controllers[sessionId] }?.onAttachmentFailed(err.message)
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -325,6 +497,7 @@ class HostStore(
             synchronized(subscriptionLock) {
                 desiredFollows.clear()
                 desiredAttachments.clear()
+                backgroundSuspendedAttachments.clear()
                 terminalControlStates.clear()
                 lastRestoredConnectionId = 0L
             }
@@ -738,7 +911,10 @@ class HostStore(
     ): Result<AttachResult> {
         val client = boundClient ?: return Result.failure(IllegalStateException("Host is not connected."))
         val desired = DesiredAttachment(cols, rows, cellWidth, cellHeight)
-        synchronized(subscriptionLock) { desiredAttachments[sessionId] = desired }
+        synchronized(subscriptionLock) {
+            backgroundSuspendedAttachments.remove(sessionId)
+            desiredAttachments[sessionId] = desired
+        }
         return sendAttach(
             client = client,
             sessionId = sessionId,
@@ -787,24 +963,29 @@ class HostStore(
         }.mapCatching { element ->
             val parsed = runCatching { CompanionJson.decodeFromJsonElement<AttachResult>(element) }
                 .getOrDefault(AttachResult(resumed = false))
-            val restoredController = synchronized(subscriptionLock) {
+            val (stillDesired, restoredController) = synchronized(subscriptionLock) {
+                if (sessionId !in desiredAttachments) {
+                    return@synchronized false to null
+                }
                 val controlState = terminalControlStates[sessionId]
-                if (parsed.resumed && controlState != null && !controlState.receivedControl) {
-                    val restored = when {
+                val restored = if (parsed.resumed && controlState != null && !controlState.receivedControl) {
+                    val candidate = when {
                         controlState.priorController != Controller.None -> controlState.priorController
                         controlState.heldControl -> Controller.You
                         else -> null
                     }
-                    if (restored != null) {
+                    if (candidate != null) {
                         controlState.receivedControl = true
-                        controlState.heldControl = restored == Controller.You
-                        controlState.priorController = restored
+                        controlState.heldControl = candidate == Controller.You
+                        controlState.priorController = candidate
                     }
-                    restored
+                    candidate
                 } else {
                     null
                 }
+                true to restored
             }
+            if (!stillDesired) return@mapCatching parsed
             var updatedCols = 0
             var updatedRows = 0
             var updatedController: Controller = Controller.None
@@ -839,6 +1020,7 @@ class HostStore(
     suspend fun detachTerminal(sessionId: String): Result<Unit> {
         synchronized(subscriptionLock) {
             desiredAttachments.remove(sessionId)
+            backgroundSuspendedAttachments.remove(sessionId)
             terminalControlStates.remove(sessionId)
         }
         synchronized(viewportDebounceJobs) { viewportDebounceJobs.remove(sessionId)?.cancel() }
@@ -938,6 +1120,7 @@ class HostStore(
         sessionId: String,
         explicitTarget: DesiredAttachment?,
     ) {
+        if (synchronized(subscriptionLock) { sessionId in backgroundSuspendedAttachments }) return
         val targetForGrace = explicitTarget ?: synchronized(subscriptionLock) { desiredAttachments[sessionId] } ?: return
         // Rotation can report a keyboard-down grid before the IME relayout starts.
         val current = _terminals.value[sessionId]
@@ -983,13 +1166,25 @@ class HostStore(
         cellHeight: Int?,
     ) {
         synchronized(subscriptionLock) {
-            val prev = desiredAttachments[sessionId] ?: return
-            desiredAttachments[sessionId] = DesiredAttachment(
-                cols = cols,
-                rows = rows,
-                cellWidth = cellWidth ?: prev.cellWidth,
-                cellHeight = cellHeight ?: prev.cellHeight,
-            )
+            val prev = desiredAttachments[sessionId]
+            if (prev != null) {
+                desiredAttachments[sessionId] = DesiredAttachment(
+                    cols = cols,
+                    rows = rows,
+                    cellWidth = cellWidth ?: prev.cellWidth,
+                    cellHeight = cellHeight ?: prev.cellHeight,
+                )
+            } else {
+                val suspended = backgroundSuspendedAttachments[sessionId] ?: return
+                backgroundSuspendedAttachments[sessionId] = suspended.copy(
+                    desired = DesiredAttachment(
+                        cols = cols,
+                        rows = rows,
+                        cellWidth = cellWidth ?: suspended.desired.cellWidth,
+                        cellHeight = cellHeight ?: suspended.desired.cellHeight,
+                    ),
+                )
+            }
         }
     }
 
@@ -1283,6 +1478,7 @@ class HostStore(
         synchronized(viewportDebounceJobs) { viewportDebounceJobs.remove(closed.session)?.cancel() }
         synchronized(subscriptionLock) {
             desiredAttachments.remove(closed.session)
+            backgroundSuspendedAttachments.remove(closed.session)
             terminalControlStates.remove(closed.session)
         }
         _terminals.update { map ->

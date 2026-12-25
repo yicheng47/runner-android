@@ -41,6 +41,7 @@ import com.wycstudios.runner.android.models.companion.Status
 import com.wycstudios.runner.android.models.companion.StatusPush
 import com.wycstudios.runner.android.models.companion.Tab
 import com.wycstudios.runner.android.models.companion.TerminalBytes
+import com.wycstudios.runner.android.ForegroundLifecycleTracker
 import com.wycstudios.runner.android.observeActiveHost
 import com.wycstudios.runner.android.services.account.AccountService
 import com.wycstudios.runner.android.services.account.HttpJsonResponse
@@ -72,6 +73,9 @@ import com.wycstudios.runner.android.services.keystore.SecretStore
 import com.wycstudios.runner.android.services.keystore.SecretStoreUnavailableException
 import com.wycstudios.runner.android.terminal.Grid
 import com.wycstudios.runner.android.terminal.TerminalKey
+import com.wycstudios.runner.android.ui.missions.switchMissionAgentSession
+import com.wycstudios.runner.android.ui.navigation.AppRouter
+import com.wycstudios.runner.android.ui.navigation.Destination
 import com.wycstudios.runner.android.testsupport.FakeRunnerHost
 import com.wycstudios.runner.android.testsupport.FakeWebSocketPair
 import com.wycstudios.runner.android.testsupport.InMemorySecretStore
@@ -1045,6 +1049,7 @@ class ConnectionAndStoresTest {
         assertEquals(5, (store.connectionState.value as HostConnectionState.Connected).rttMs)
         assertEquals(3, pings)
 
+        prefs.setKeepAliveEnabled(true)
         repeat(2) {
             keepAlive.onForegroundChanged(false)
             val before = pings
@@ -1914,6 +1919,124 @@ class ConnectionAndStoresTest {
             client.close()
             scope.cancel()
         }
+    }
+
+    @Test
+    fun missionSlotSwitchAndSplitPaneSwitchImmediatelyDetachPreviousTerminalAndPreserveDraft(): Unit = runBlocking {
+        val scope = testScope()
+        val host = FakeRunnerHost()
+        val dialer = object : WebSocketDialer {
+            override suspend fun connect(request: WebSocketDialRequest) =
+                WebSocketDialResult.Connected(host.acceptConnection(scope))
+        }
+        val routes = listOf(RouteTarget.Direct(RouteKind.Lan, DirectEndpoint("192.168.1.42", 41920)))
+        val keys = pairKeysFor(host)
+        val client = HostClient(host.fingerprint, dialer, scope, closeSettleTimeoutMs = 50L)
+        val store = HostStore(host.fingerprint, scope, viewportDebounceMs = 40L)
+        try {
+            store.bindClient(client)
+            client.connect(routes, keys).getOrThrow()
+            waitUntil { store.connectionState.value is HostConnectionState.Connected }
+            val server = host.activeServerSessions.single()
+
+            // 1. Open Mission Agent A, attach with Take control, and write an unsent draft.
+            val agentA = store.openTerminal("agent-a")
+            agentA.viewport(Grid(44, 28, 9, 18))
+            agentA.attach()
+            waitUntil { store.terminals.value["agent-a"]?.attached == true }
+            server.sendMessage(
+                HostMessage.ResizedPush(
+                    Resized("agent-a", seq = 1L, cols = 44, rows = 28, cellWidth = 9, cellHeight = 18, controller = Controller.You),
+                ),
+            )
+            waitUntil { store.terminals.value["agent-a"]?.controller == Controller.You }
+            store.updateDraft("agent-a", "unsent mission agent draft")
+
+            // 2. Switch Agent A -> Agent B: Agent A detaches immediately while draft survives, then Agent B attaches.
+            val selectedAfterB = switchMissionAgentSession("agent-a", "agent-b", store)
+            assertEquals("agent-b", selectedAfterB)
+            waitUntil { host.receivedClientMessages.any { it is ClientMessage.Detach && it.request.session == "agent-a" } }
+            assertEquals(false, store.terminals.value["agent-a"]?.attached)
+            assertEquals(Controller.None, store.terminals.value["agent-a"]?.controller)
+            assertEquals("unsent mission agent draft", store.terminals.value["agent-a"]?.draftText)
+            assertFalse("agent-a" in store.attachedTerminalIds())
+
+            val agentB = store.openTerminal("agent-b")
+            agentB.viewport(Grid(44, 28, 9, 18))
+            agentB.attach()
+            waitUntil { store.terminals.value["agent-b"]?.attached == true }
+            assertEquals(listOf("agent-b"), store.attachedTerminalIds())
+
+            // 3. Switch Agent B -> Feed: Agent B detaches immediately too.
+            val selectedAfterFeed = switchMissionAgentSession("agent-b", null, store)
+            assertNull(selectedAfterFeed)
+            waitUntil { host.receivedClientMessages.any { it is ClientMessage.Detach && it.request.session == "agent-b" } }
+            assertTrue(store.attachedTerminalIds().isEmpty())
+
+            // 4. Split-tab pane switch parity (TerminalScreen.switchTo via AppRouter.replaceTop):
+            val router = AppRouter(hasPairedComputers = true, hasSkippedOnboarding = true)
+            val pane1Dest = Destination.Terminal(host.fingerprint, "pane-1", tabId = "tab-1")
+            router.navigate(pane1Dest)
+            val pane1 = store.openTerminal("pane-1")
+            pane1.viewport(Grid(44, 28, 9, 18))
+            pane1.attach()
+            waitUntil { store.terminals.value["pane-1"]?.attached == true }
+            store.updateDraft("pane-1", "pane-1 draft")
+
+            // Activity recreation keeps same destination -> must NOT release pane-1.
+            assertTrue(pane1Dest.isSameSession(router.state.value.current))
+
+            // Replacing top with pane-2 ends pane-1's session -> releases pane-1 immediately while keeping draft.
+            router.replaceTop(pane1Dest.copy(sessionId = "pane-2"))
+            assertFalse(pane1Dest.isSameSession(router.state.value.current))
+            store.releaseTerminal("pane-1")
+            waitUntil { host.receivedClientMessages.any { it is ClientMessage.Detach && it.request.session == "pane-1" } }
+            assertEquals("pane-1 draft", store.terminals.value["pane-1"]?.draftText)
+        } finally {
+            client.disconnect()
+            client.close()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun foregroundLifecycleTrackerIgnoresConfigChangesAndOnlyFiresOnTrueBackground(): Unit {
+        var foregroundCount = 0
+        var backgroundCount = 0
+        val tracker = ForegroundLifecycleTracker(
+            onEnterForeground = { foregroundCount++ },
+            onEnterBackground = { backgroundCount++ },
+        )
+
+        // Cold launch enters foreground once.
+        tracker.onActivityStarted()
+        assertEquals(1, foregroundCount)
+        assertEquals(0, backgroundCount)
+
+        // Configuration change (rotation / dark-mode / font-scale): old Activity stops with isChangingConfigurations=true,
+        // new Activity starts -> neither background nor duplicate foreground fires!
+        tracker.onActivityStopped(isChangingConfigurations = true)
+        assertEquals(1, foregroundCount)
+        assertEquals(0, backgroundCount)
+        tracker.onActivityStarted()
+        assertEquals(1, foregroundCount)
+        assertEquals(0, backgroundCount)
+
+        // Secondary Activity starts/stops on top while MainActivity stays or transitions -> no premature background.
+        tracker.onActivityStarted()
+        tracker.onActivityStopped(isChangingConfigurations = false)
+        assertEquals(1, foregroundCount)
+        assertEquals(0, backgroundCount)
+
+        // True background (last started Activity stops without config change) -> fires background once.
+        tracker.onActivityStopped(isChangingConfigurations = false)
+        assertEquals(1, foregroundCount)
+        assertEquals(1, backgroundCount)
+
+        // Return from true background -> enters foreground again.
+        tracker.onActivityStarted()
+        assertEquals(2, foregroundCount)
+        assertEquals(1, backgroundCount)
     }
 
     private suspend fun waitUntil(timeoutMs: Long = 2_000L, predicate: () -> Boolean) {

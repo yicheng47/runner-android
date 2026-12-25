@@ -14,6 +14,7 @@ import com.wycstudios.runner.android.models.companion.Closing
 import com.wycstudios.runner.android.models.companion.ClosingReason
 import com.wycstudios.runner.android.models.companion.CompanionJson
 import com.wycstudios.runner.android.models.companion.ControlMode
+import com.wycstudios.runner.android.models.companion.Controller
 import com.wycstudios.runner.android.models.companion.FeedAppended
 import com.wycstudios.runner.android.models.companion.FeedContent
 import com.wycstudios.runner.android.models.companion.FeedEntry
@@ -22,6 +23,7 @@ import com.wycstudios.runner.android.models.companion.HostMessage
 import com.wycstudios.runner.android.models.companion.NeedsYouReason
 import com.wycstudios.runner.android.models.companion.Output
 import com.wycstudios.runner.android.models.companion.Overview
+import com.wycstudios.runner.android.models.companion.Resized
 import com.wycstudios.runner.android.models.companion.ResultMessage
 import com.wycstudios.runner.android.models.companion.Session
 import com.wycstudios.runner.android.models.companion.SessionKind
@@ -46,6 +48,7 @@ import com.wycstudios.runner.android.services.connection.WebSocketConnection
 import com.wycstudios.runner.android.services.connection.WebSocketDialRequest
 import com.wycstudios.runner.android.services.connection.WebSocketDialResult
 import com.wycstudios.runner.android.services.connection.WebSocketDialer
+import com.wycstudios.runner.android.services.keepalive.KeepAliveController
 import com.wycstudios.runner.android.services.keystore.AccountCredential
 import com.wycstudios.runner.android.services.keystore.LocalComputerStore
 import com.wycstudios.runner.android.services.keystore.PairedHostKeys
@@ -1246,6 +1249,105 @@ class ReviewRegressionTest {
         } finally {
             eagerScope.cancel()
             bgScope.cancel()
+        }
+    }
+
+    @Test
+    fun rapidBackgroundToForegroundRaceCancelsStaleSuspendAndExplicitDisconnectFlushesDetach(): Unit = runBlocking {
+        val scope = testScope()
+        try {
+            val host = FakeRunnerHost()
+            val keys = pairKeysFor(host)
+            val secrets = InMemorySecretStore().apply { putHostKeys(keys) }
+            val dir = tempFolder.newFolder("bg-race-detach-flush")
+            val localStore = LocalComputerStore(dir).apply {
+                upsertPaired(host.fingerprint, "Studio", "2026-12-20T00:00:00Z", lan = DirectEndpoint("192.168.1.42", 41920))
+            }
+            val prefs = PreferencesStore(dir)
+            val account = AccountStore(secrets, AccountService(unusedHttp))
+
+            val dialStarted = CompletableDeferred<Unit>()
+            val dialRelease = CompletableDeferred<Unit>()
+            val dialAttempt = AtomicInteger(0)
+            val dialer = object : WebSocketDialer {
+                override suspend fun connect(request: WebSocketDialRequest): WebSocketDialResult {
+                    val n = dialAttempt.incrementAndGet()
+                    if (n == 2) {
+                        dialStarted.complete(Unit)
+                        dialRelease.await()
+                    }
+                    return WebSocketDialResult.Connected(host.acceptConnection(scope))
+                }
+            }
+            var keepAliveRef: KeepAliveController? = null
+            val hosts = Hosts(
+                secretStore = secrets,
+                localStore = localStore,
+                accountStore = account,
+                preferencesStore = prefs,
+                dialer = dialer,
+                scope = scope,
+                closeSettleTimeoutMs = 50L,
+                detachFlushTimeoutMs = 200L,
+                canAutoReconnect = { keepAliveRef?.allowForegroundAutoReconnect ?: true },
+            )
+            val keepAlive = KeepAliveController(null, scope, hosts, prefs).also { keepAliveRef = it }
+
+            // 1. Rapid background -> foreground while previous connection is live must end Connected cleanly.
+            keepAlive.onForegroundChanged(true)
+            hosts.openHost(host.fingerprint).getOrThrow()
+            val store = hosts.hostStoreFor(host.fingerprint)
+            store.attachTerminal("s1", 44, 28, control = ControlMode.Take).getOrThrow()
+            host.activeServerSessions.single().sendMessage(
+                HostMessage.ResizedPush(Resized("s1", seq = 1L, cols = 44, rows = 28, cellWidth = 9, cellHeight = 18, controller = Controller.You)),
+            )
+            waitUntil { store.terminals.value["s1"]?.controller == Controller.You }
+
+            // Trigger background suspend then immediately return to foreground!
+            keepAlive.onForegroundChanged(false)
+            keepAlive.onForegroundChanged(true)
+            dialRelease.complete(Unit)
+            waitUntil(timeoutMs = 3_000L) {
+                hosts.activeConnectionState.value.second is HostConnectionState.Connected
+            }
+            delay(100)
+            assertTrue(
+                "Stale background suspend must never close a freshly foregrounded connection",
+                hosts.activeConnectionState.value.second is HostConnectionState.Connected,
+            )
+
+            // 2. Explicit disconnectActiveHost flushes Detach frames before closing socket!
+            store.attachTerminal("s2", 44, 28, control = ControlMode.Take).getOrThrow()
+            host.receivedClientMessages.clear()
+            hosts.disconnectActiveHost()
+            assertEquals(HostConnectionState.Disconnected, hosts.activeConnectionState.value.second)
+            val detachedSessions = host.receivedClientMessages
+                .filterIsInstance<ClientMessage.Detach>()
+                .map { it.request.session }
+                .toSet()
+            assertTrue("Explicit disconnect must flush Detach for attached terminals", "s2" in detachedSessions)
+
+            // 3. Explicit disconnect against an unresponsive host (never replies to Detach) still completes within detachFlushTimeoutMs!
+            host.onClientMessage = { msg, reply ->
+                if (msg is ClientMessage.Detach) {
+                    // Intentionally ignore Detach reply to test bounded flush timeout.
+                } else {
+                    msg.requestId()?.let { id -> reply(HostMessage.Result(ResultMessage(id, JsonNull))) }
+                }
+            }
+            hosts.openHost(host.fingerprint).getOrThrow()
+            store.attachTerminal("s3", 44, 28, control = ControlMode.Take).getOrThrow()
+            host.receivedClientMessages.clear()
+            val t0 = System.currentTimeMillis()
+            hosts.disconnectActiveHost()
+            val elapsedMs = System.currentTimeMillis() - t0
+            assertTrue("Unresponsive Detach flush must stay bounded (elapsed=${elapsedMs}ms)", elapsedMs < 1_500L)
+            assertTrue(
+                "Detach frame must still have been transmitted before timeout close",
+                host.receivedClientMessages.any { it is ClientMessage.Detach && it.request.session == "s3" },
+            )
+        } finally {
+            scope.cancel()
         }
     }
 

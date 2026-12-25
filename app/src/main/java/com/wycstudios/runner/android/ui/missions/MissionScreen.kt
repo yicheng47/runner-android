@@ -85,6 +85,17 @@ private class MissionMetadataCache {
     var mission: Mission? = null
 }
 
+internal fun switchMissionAgentSession(
+    currentAgentSessionId: String?,
+    nextAgentSessionId: String?,
+    hostStore: HostStore,
+): String? {
+    if (currentAgentSessionId != null && currentAgentSessionId != nextAgentSessionId) {
+        hostStore.releaseTerminal(currentAgentSessionId)
+    }
+    return nextAgentSessionId
+}
+
 @Composable
 internal fun MissionScreen(
     hostName: String,
@@ -126,35 +137,34 @@ internal fun MissionScreen(
     var switcherOpen by remember(missionId) { mutableStateOf(false) }
     var overflowOpen by remember(missionId) { mutableStateOf(false) }
 
-    // Retain selected sub-view, feed scroll flag, and visited agent terminals across switches and recreation.
+    // Retain selected sub-view and feed scroll flag across recreation; release hidden agent terminals immediately on switch.
     var selectedAgentSessionId by rememberSaveable(missionId) {
         mutableStateOf(destination.initialAgentSessionId)
     }
     var lastAppliedRequestId by rememberSaveable(missionId) {
         mutableLongStateOf(destination.requestId)
     }
-    var visitedAgentIds by rememberSaveable(missionId) {
-        mutableStateOf(
-            listOfNotNull(destination.initialAgentSessionId),
-        )
-    }
     var didInitialFeedScroll by rememberSaveable(missionId) { mutableStateOf(false) }
     val feedListState = rememberLazyListState()
+
+    fun switchSelectedAgent(nextAgentId: String?) {
+        selectedAgentSessionId = switchMissionAgentSession(
+            currentAgentSessionId = selectedAgentSessionId,
+            nextAgentSessionId = nextAgentId,
+            hostStore = hostStore,
+        )
+    }
 
     LaunchedEffect(destination.requestId, destination.initialAgentSessionId) {
         if (destination.requestId != 0L && destination.requestId != lastAppliedRequestId) {
             lastAppliedRequestId = destination.requestId
-            selectedAgentSessionId = destination.initialAgentSessionId
-            val targetSid = destination.initialAgentSessionId
-            if (targetSid != null && targetSid !in visitedAgentIds) {
-                visitedAgentIds = visitedAgentIds + targetSid
-            }
+            switchSelectedAgent(destination.initialAgentSessionId)
         }
     }
 
-    // Track visited agent sessions for cleanup only when genuinely exiting this mission.
-    val latestVisited = remember { mutableStateOf(visitedAgentIds) }
-    latestVisited.value = visitedAgentIds
+    // Release the active agent terminal only when genuinely leaving this mission (not on Activity recreation).
+    val latestSelectedAgent = remember { mutableStateOf(selectedAgentSessionId) }
+    latestSelectedAgent.value = selectedAgentSessionId
 
     LaunchedEffect(selectedAgentSessionId) {
         onActiveAgentChanged(selectedAgentSessionId)
@@ -164,8 +174,7 @@ internal fun MissionScreen(
         onDispose {
             onActiveAgentChanged(null)
             if (!destination.isSameMission(router.state.value.current)) {
-                val toRelease = latestVisited.value
-                toRelease.forEach { hostStore.releaseTerminal(it) }
+                latestSelectedAgent.value?.let { hostStore.releaseTerminal(it) }
                 appScope.launch { hostStore.unfollowMission(missionId) }
             }
         }
@@ -227,13 +236,8 @@ internal fun MissionScreen(
     fun selectView(mode: MissionViewMode) {
         switcherOpen = false
         when (mode) {
-            MissionViewMode.Feed -> selectedAgentSessionId = null
-            is MissionViewMode.Agent -> {
-                if (mode.sessionId !in visitedAgentIds) {
-                    visitedAgentIds = visitedAgentIds + mode.sessionId
-                }
-                selectedAgentSessionId = mode.sessionId
-            }
+            MissionViewMode.Feed -> switchSelectedAgent(null)
+            is MissionViewMode.Agent -> switchSelectedAgent(mode.sessionId)
         }
     }
 

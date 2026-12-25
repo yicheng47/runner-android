@@ -12,6 +12,8 @@ import com.wycstudios.runner.android.models.companion.ClientMessage
 import com.wycstudios.runner.android.models.companion.Closing
 import com.wycstudios.runner.android.models.companion.ClosingReason
 import com.wycstudios.runner.android.models.companion.CompanionJson
+import com.wycstudios.runner.android.models.companion.ControlMode
+import com.wycstudios.runner.android.models.companion.Controller
 import com.wycstudios.runner.android.models.companion.FeedAppended
 import com.wycstudios.runner.android.models.companion.FeedContent
 import com.wycstudios.runner.android.models.companion.FeedEntry
@@ -21,15 +23,20 @@ import com.wycstudios.runner.android.models.companion.Mission
 import com.wycstudios.runner.android.models.companion.MissionPhase
 import com.wycstudios.runner.android.models.companion.MissionState
 import com.wycstudios.runner.android.models.companion.NeedsYouReason
+import com.wycstudios.runner.android.models.companion.Output
 import com.wycstudios.runner.android.models.companion.Overview
 import com.wycstudios.runner.android.models.companion.Pane
 import com.wycstudios.runner.android.models.companion.Pong
+import com.wycstudios.runner.android.models.companion.Resized
 import com.wycstudios.runner.android.models.companion.ResultMessage
 import com.wycstudios.runner.android.models.companion.Session
 import com.wycstudios.runner.android.models.companion.SessionKind
 import com.wycstudios.runner.android.models.companion.SessionStatus
+import com.wycstudios.runner.android.models.companion.Snapshot
 import com.wycstudios.runner.android.models.companion.Status
+import com.wycstudios.runner.android.models.companion.StatusPush
 import com.wycstudios.runner.android.models.companion.Tab
+import com.wycstudios.runner.android.models.companion.TerminalBytes
 import com.wycstudios.runner.android.models.companion.Welcome
 import com.wycstudios.runner.android.services.account.AccountService
 import com.wycstudios.runner.android.services.account.HttpJsonResponse
@@ -51,6 +58,7 @@ import com.wycstudios.runner.android.stores.AppPreferences
 import com.wycstudios.runner.android.stores.Hosts
 import com.wycstudios.runner.android.stores.LOCAL_NETWORK_PERMISSION_ERROR
 import com.wycstudios.runner.android.stores.PreferencesStore
+import com.wycstudios.runner.android.terminal.Grid
 import com.wycstudios.runner.android.testsupport.FakeRunnerHost
 import com.wycstudios.runner.android.testsupport.InMemorySecretStore
 import com.wycstudios.runner.android.ui.navigation.Destination
@@ -566,31 +574,33 @@ class KeepAliveAndNotificationsTest {
                 preferencesStore = prefs,
             ).also { keepAliveRef = it }
 
-            // 1. Connect over Relay (LAN down), background with Keep-Alive OFF, drop socket -> no background dial.
+            // 1. Connect over Relay (LAN down), background with Keep-Alive OFF -> clean close with no background dial.
+            keepAlive.onForegroundChanged(true)
             hosts.openHost(lanHost.fingerprint).getOrThrow()
             waitUntil { (hosts.activeConnectionState.value.second as? HostConnectionState.Connected)?.route == RouteKind.Relay }
+            val dialsBeforeBg = dialCount.get()
             keepAlive.onForegroundChanged(false)
-            val dialsBeforeBgDrop = dialCount.get()
-            relayHost.activeServerSessions.forEach { it.closeWithCode(1006, "bg drop") }
             waitUntil { hosts.activeConnectionState.value.second !is HostConnectionState.Connected }
             delay(150)
-            assertEquals("Must not reconnect while backgrounded", dialsBeforeBgDrop, dialCount.get())
+            assertEquals("Must not reconnect while backgrounded", dialsBeforeBg, dialCount.get())
 
             // 2. Return to foreground -> automatically reconnects across all screens without tapping Retry.
             keepAlive.onForegroundChanged(true)
             waitUntil { hosts.activeConnectionState.value.second is HostConnectionState.Connected }
             assertEquals(RouteKind.Relay, (hosts.activeConnectionState.value.second as HostConnectionState.Connected).route)
 
-            // 3. Healthy socket on foreground return -> pings, upgrades higher-priority LAN route, and refreshes overview!
+            // 3. With Keep-Alive ON, socket stays live in background; foreground return pings, upgrades LAN, and refreshes overview!
+            prefs.setKeepAliveEnabled(true)
             lanUp.set(true)
             keepAlive.onForegroundChanged(false)
+            waitUntil { hosts.activeConnectionState.value.second is HostConnectionState.Connected }
             keepAlive.onForegroundChanged(true)
             waitUntil {
                 (hosts.activeConnectionState.value.second as? HostConnectionState.Connected)?.route == RouteKind.Lan &&
                     hosts.hostStoreFor(lanHost.fingerprint).overview.value?.sessions?.containsKey("s-fg") == true
             }
 
-            // 4. Dead/half-open socket (no pong reply) on foreground return -> ping times out and reconnects!
+            // 4. Dead/half-open Keep-Alive socket (no pong reply) on foreground return -> ping times out and reconnects!
             answerPong.set(false)
             val dialsBeforeDeadPing = dialCount.get()
             keepAlive.onForegroundChanged(false)
@@ -1072,6 +1082,228 @@ class KeepAliveAndNotificationsTest {
             manualDialRelease.complete(Unit)
             waitUntil { hosts.activeConnectionState.value.second is HostConnectionState.Connected }
 
+            hosts.disconnectActiveHost()
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun keepAliveOffBackgroundCleanClosePreservesTerminalResumeAndReattachesIfFreeWithoutControllerFlash(): Unit = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            var replyResumed = false
+            val host = FakeRunnerHost(
+                onClientMessage = { msg, reply ->
+                    when (msg) {
+                        is ClientMessage.Attach -> reply(
+                            HostMessage.Result(
+                                ResultMessage(
+                                    msg.request.id,
+                                    CompanionJson.parseToJsonElement("""{"resumed":$replyResumed}"""),
+                                ),
+                            ),
+                        )
+                        is ClientMessage.Ping -> reply(HostMessage.PongMessage(Pong(msg.request.id)))
+                        else -> msg.requestId()?.let { id -> reply(HostMessage.Result(ResultMessage(id, JsonNull))) }
+                    }
+                },
+            )
+            val keys = pairKeysFor(host)
+            val secrets = InMemorySecretStore().apply { putHostKeys(keys) }
+            val dir = tempFolder.newFolder("ka-off-bg")
+            val localStore = LocalComputerStore(dir).apply {
+                upsertPaired(host.fingerprint, "Mac Studio", "2026-12-20T00:00:00Z", lan = DirectEndpoint("192.168.1.42", 41920))
+            }
+            val prefs = PreferencesStore(dir) // keepAliveEnabled = false (default)
+            val account = AccountStore(secrets, AccountService(unusedHttp))
+            val dialer = object : WebSocketDialer {
+                override suspend fun connect(request: WebSocketDialRequest) =
+                    WebSocketDialResult.Connected(host.acceptConnection(scope))
+            }
+            var keepAliveRef: KeepAliveController? = null
+            val hosts = Hosts(
+                secretStore = secrets,
+                localStore = localStore,
+                accountStore = account,
+                preferencesStore = prefs,
+                dialer = dialer,
+                scope = scope,
+                closeSettleTimeoutMs = 50L,
+                canAutoReconnect = { keepAliveRef?.allowForegroundAutoReconnect ?: true },
+            )
+            val keepAlive = KeepAliveController(null, scope, hosts, prefs).also { keepAliveRef = it }
+
+            keepAlive.onForegroundChanged(true)
+            hosts.openHost(host.fingerprint).getOrThrow()
+            val store = hosts.hostStoreFor(host.fingerprint)
+            waitUntil { store.connectionState.value is HostConnectionState.Connected }
+            val ctrl = store.openTerminal("s1")
+            ctrl.viewport(Grid(44, 28, 9, 18))
+            ctrl.attach()
+            waitUntil { store.terminals.value["s1"]?.attached == true }
+
+            val server1 = host.activeServerSessions.single()
+            server1.sendMessage(
+                HostMessage.SnapshotPush(Snapshot("s1", seq = 12L, cols = 44, rows = 28, data = TerminalBytes("hi".toByteArray()), more = false)),
+            )
+            server1.sendMessage(
+                HostMessage.ResizedPush(Resized("s1", seq = 12L, cols = 44, rows = 28, cellWidth = 9, cellHeight = 18, controller = Controller.You)),
+            )
+            waitUntil { store.terminals.value["s1"]?.controller == Controller.You && store.terminals.value["s1"]?.hasCompleteSnapshot == true }
+            assertTrue(ctrl.interactive)
+            store.updateDraft("s1", "keep-alive-off draft")
+
+            // True background with Keep-alive OFF -> closes socket cleanly WITHOUT sending Detach!
+            host.receivedClientMessages.clear()
+            keepAlive.onForegroundChanged(false)
+            waitUntil { hosts.activeConnectionState.value.second is HostConnectionState.Disconnected }
+            waitUntil { host.activeServerSessions.isEmpty() }
+            assertTrue(
+                "Keep-alive OFF background close must NOT send Detach so desktop keeps terminalResume",
+                host.receivedClientMessages.none { it is ClientMessage.Detach },
+            )
+            val bgState = store.terminals.value["s1"]!!
+            assertFalse(bgState.attached)
+            assertEquals(Controller.None, bgState.controller)
+            assertEquals(12L, bgState.lastSeq)
+            assertTrue(bgState.hasCompleteSnapshot)
+            assertEquals("keep-alive-off draft", bgState.draftText)
+            assertEquals(listOf("s1"), store.attachedTerminalIds())
+
+            // Return to foreground within 60 s -> reconnects and reattaches with IfFree + resume=12!
+            // Host replies resumed=true BEFORE Resized -> MUST NOT flash Controller.You / interactive!
+            replyResumed = true
+            host.receivedClientMessages.clear()
+            keepAlive.onForegroundChanged(true)
+            waitUntil { host.receivedClientMessages.any { it is ClientMessage.Attach && it.request.session == "s1" } }
+            waitUntil { store.terminals.value["s1"]?.attached == true }
+
+            val reattach = host.receivedClientMessages.filterIsInstance<ClientMessage.Attach>().single()
+            assertEquals(ControlMode.IfFree, reattach.request.control)
+            assertEquals(12L, reattach.request.resume)
+            assertEquals(Controller.None, store.terminals.value["s1"]?.controller)
+            assertFalse("Must not flash interactive before host Resized arrives", ctrl.interactive)
+
+            // Host reports Desktop reclaimed control while Android was backgrounded -> read-only, draft preserved.
+            val server2 = host.activeServerSessions.single()
+            server2.sendMessage(
+                HostMessage.ResizedPush(Resized("s1", seq = 13L, cols = 120, rows = 40, cellWidth = 9, cellHeight = 18, controller = Controller.Desktop)),
+            )
+            waitUntil { store.terminals.value["s1"]?.controller == Controller.Desktop }
+            assertFalse(ctrl.interactive)
+            assertEquals("keep-alive-off draft", store.terminals.value["s1"]?.draftText)
+
+            store.releaseTerminal("s1")
+            hosts.disconnectActiveHost()
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun keepAliveOnBackgroundDetachesTerminalsKeepsSocketForAlertsAndReattachesIfFreeOnReturn(): Unit = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val host = FakeRunnerHost()
+            val keys = pairKeysFor(host)
+            val secrets = InMemorySecretStore().apply { putHostKeys(keys) }
+            val dir = tempFolder.newFolder("ka-on-bg")
+            val localStore = LocalComputerStore(dir).apply {
+                upsertPaired(host.fingerprint, "Mac Studio", "2026-12-20T00:00:00Z", lan = DirectEndpoint("192.168.1.42", 41920))
+            }
+            val prefs = PreferencesStore(dir).apply { setKeepAliveEnabled(true) }
+            val account = AccountStore(secrets, AccountService(unusedHttp))
+            val dialer = object : WebSocketDialer {
+                override suspend fun connect(request: WebSocketDialRequest) =
+                    WebSocketDialResult.Connected(host.acceptConnection(scope))
+            }
+            var keepAliveRef: KeepAliveController? = null
+            val hosts = Hosts(
+                secretStore = secrets,
+                localStore = localStore,
+                accountStore = account,
+                preferencesStore = prefs,
+                dialer = dialer,
+                scope = scope,
+                closeSettleTimeoutMs = 50L,
+                canAutoReconnect = { keepAliveRef?.allowForegroundAutoReconnect ?: true },
+            )
+            val keepAlive = KeepAliveController(null, scope, hosts, prefs).also { keepAliveRef = it }
+
+            keepAlive.onForegroundChanged(true)
+            hosts.openHost(host.fingerprint).getOrThrow()
+            val store = hosts.hostStoreFor(host.fingerprint)
+            waitUntil { store.connectionState.value is HostConnectionState.Connected }
+            val ctrl = store.openTerminal("s1")
+            ctrl.viewport(Grid(44, 28, 9, 18))
+            ctrl.attach()
+            waitUntil { store.terminals.value["s1"]?.attached == true }
+
+            val server = host.activeServerSessions.single()
+            server.sendMessage(
+                HostMessage.OverviewPush(
+                    Overview(
+                        emptyList(),
+                        emptyList(),
+                        emptyList(),
+                        mapOf("s1" to Session(SessionKind.Chat, "Chat", status = SessionStatus(status = Status.Working, unread = false))),
+                    ),
+                ),
+            )
+            server.sendMessage(
+                HostMessage.ResizedPush(Resized("s1", seq = 1L, cols = 44, rows = 28, cellWidth = 9, cellHeight = 18, controller = Controller.You)),
+            )
+            waitUntil { store.terminals.value["s1"]?.controller == Controller.You }
+            store.updateDraft("s1", "keep-alive-on draft")
+
+            // True background with Keep-alive ON: socket stays Connected, Detach is sent immediately, draft kept!
+            host.receivedClientMessages.clear()
+            keepAlive.onForegroundChanged(false)
+            waitUntil { host.receivedClientMessages.any { it is ClientMessage.Detach && it.request.session == "s1" } }
+            assertTrue("Keep-alive ON must keep socket Connected", hosts.activeConnectionState.value.second is HostConnectionState.Connected)
+            assertFalse(store.terminals.value["s1"]!!.attached)
+            assertEquals(Controller.None, store.terminals.value["s1"]!!.controller)
+            assertEquals("keep-alive-on draft", store.terminals.value["s1"]!!.draftText)
+            assertFalse(ctrl.interactive)
+
+            // Notifications/status pushes continue arriving while backgrounded!
+            server.sendMessage(
+                HostMessage.Status(StatusPush("s1", SessionStatus(status = Status.NeedsYou, reason = NeedsYouReason.Approval, unread = true))),
+            )
+            waitUntil { store.overview.value?.sessions?.get("s1")?.status?.status == Status.NeedsYou }
+
+            // Even if network reconnects while still backgrounded, suspended terminal MUST NOT reattach!
+            host.receivedClientMessages.clear()
+            hosts.handleNetworkTransition(forceReconnect = true)
+            delay(80)
+            assertTrue(
+                "Suspended terminal must not reattach while backgrounded",
+                host.receivedClientMessages.none { it is ClientMessage.Attach },
+            )
+
+            // Foreground return reattaches still-mounted terminal with ControlMode.IfFree!
+            host.receivedClientMessages.clear()
+            keepAlive.onForegroundChanged(true)
+            waitUntil { host.receivedClientMessages.any { it is ClientMessage.Attach && it.request.session == "s1" } }
+            val reattach = host.receivedClientMessages.filterIsInstance<ClientMessage.Attach>().single()
+            assertEquals(ControlMode.IfFree, reattach.request.control)
+            assertEquals("keep-alive-on draft", store.terminals.value["s1"]!!.draftText)
+
+            // If desktop took control -> stays read-only; if free -> regains control on Resized(You).
+            host.activeServerSessions.last().sendMessage(
+                HostMessage.ResizedPush(Resized("s1", seq = 5L, cols = 44, rows = 28, cellWidth = 9, cellHeight = 18, controller = Controller.You)),
+            )
+            waitUntil { ctrl.interactive }
+
+            // Mid-foreground route drop MUST still preserve ControlMode.Take!
+            host.receivedClientMessages.clear()
+            hosts.handleNetworkTransition(forceReconnect = true)
+            waitUntil { host.receivedClientMessages.any { it is ClientMessage.Attach && it.request.session == "s1" } }
+            val fgReattach = host.receivedClientMessages.filterIsInstance<ClientMessage.Attach>().single()
+            assertEquals(ControlMode.Take, fgReattach.request.control)
+
+            store.releaseTerminal("s1")
             hosts.disconnectActiveHost()
         } finally {
             scope.cancel()

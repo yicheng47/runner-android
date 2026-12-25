@@ -67,6 +67,12 @@ internal class TerminalController(
         error.value = null
     }
 
+    internal fun onAttachmentFailed(message: String?) {
+        if (disposed) return
+        requested = false
+        error.value = message
+    }
+
     fun closed() {
         requested = false
     }
