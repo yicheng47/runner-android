@@ -1,5 +1,7 @@
 package com.wycstudios.runner.android.services.keepalive
 
+import android.content.Context
+import com.wycstudios.runner.android.R
 import com.wycstudios.runner.android.models.companion.FeedAppended
 import com.wycstudios.runner.android.models.companion.FeedContent
 import com.wycstudios.runner.android.models.companion.Mission
@@ -10,6 +12,42 @@ import com.wycstudios.runner.android.models.companion.Overview
 import com.wycstudios.runner.android.models.companion.Status
 import com.wycstudios.runner.android.stores.AppPreferences
 import com.wycstudios.runner.android.ui.missions.MissionProjector
+
+data class NotificationStrings(
+    val categoryNeedsApproval: String = "Needs approval",
+    val categoryMissionAsk: String = "Mission ask",
+    val categoryMissionFinished: String = "Mission finished",
+    val categoryMissionReply: String = "Mission reply",
+    val openTerminalAction: String = "Open terminal",
+    val openMissionAction: String = "Open mission",
+    val fallbackAgent: String = "Agent",
+    val fallbackMission: String = "Mission",
+    val fallbackSession: String = "Session",
+    val bodyWaitingApproval: (String) -> String = { "$it is waiting for approval." },
+    val bodyWaitingAnswer: (String) -> String = { "$it is waiting for your answer." },
+    val bodyNeedsInput: (String) -> String = { "$it needs your input." },
+    val bodyMissionStopped: String = "Mission stopped.",
+    val bodyMissionIdle: String = "All crew agents reached idle.",
+) {
+    companion object {
+        fun fromContext(context: Context): NotificationStrings = NotificationStrings(
+            categoryNeedsApproval = context.getString(R.string.notif_category_needs_approval),
+            categoryMissionAsk = context.getString(R.string.notif_category_mission_ask),
+            categoryMissionFinished = context.getString(R.string.notif_category_mission_finished),
+            categoryMissionReply = context.getString(R.string.notif_category_mission_reply),
+            openTerminalAction = context.getString(R.string.notif_action_open_terminal),
+            openMissionAction = context.getString(R.string.notif_action_open_mission),
+            fallbackAgent = context.getString(R.string.notif_fallback_agent),
+            fallbackMission = context.getString(R.string.notif_fallback_mission),
+            fallbackSession = context.getString(R.string.notif_fallback_session),
+            bodyWaitingApproval = { agent -> context.getString(R.string.notif_body_waiting_approval, agent) },
+            bodyWaitingAnswer = { agent -> context.getString(R.string.notif_body_waiting_answer, agent) },
+            bodyNeedsInput = { agent -> context.getString(R.string.notif_body_needs_input, agent) },
+            bodyMissionStopped = context.getString(R.string.notif_body_mission_stopped),
+            bodyMissionIdle = context.getString(R.string.notif_body_mission_idle),
+        )
+    }
+}
 
 data class ForegroundView(
     val appInForeground: Boolean = false,
@@ -89,6 +127,7 @@ class LocalNotificationEngine {
         overview: Overview,
         prefs: AppPreferences,
         foreground: ForegroundView,
+        strings: NotificationStrings = NotificationStrings(),
     ): List<LocalNotificationEvent> = synchronized(lock) {
         val state = baselines.getOrPut(hostFingerprint) { HostBaseline() }
         val displayHost = hostName.ifBlank { hostFingerprint.take(9) }
@@ -151,10 +190,11 @@ class LocalNotificationEngine {
             val tabInfo = tabBySession[sid]
             val dedupKey = "needs_you:$hostFingerprint:$sid:$sig"
             val notifId = notificationIdFor(dedupKey)
+            val agentDisplay = MissionProjector.formatRuntimeDisplay(session.runtime) ?: strings.fallbackAgent
             val reasonBody = when (session.status.reason?.effective()) {
-                NeedsYouReason.Approval -> "${MissionProjector.formatRuntimeDisplay(session.runtime) ?: "Agent"} is waiting for approval."
-                NeedsYouReason.Answer -> "${MissionProjector.formatRuntimeDisplay(session.runtime) ?: "Agent"} is waiting for your answer."
-                else -> "${MissionProjector.formatRuntimeDisplay(session.runtime) ?: "Agent"} needs your input."
+                NeedsYouReason.Approval -> strings.bodyWaitingApproval(agentDisplay)
+                NeedsYouReason.Answer -> strings.bodyWaitingAnswer(agentDisplay)
+                else -> strings.bodyNeedsInput(agentDisplay)
             }
 
             val event = if (missionMember != null) {
@@ -163,10 +203,10 @@ class LocalNotificationEngine {
                     dedupKey = dedupKey,
                     notificationId = notifId,
                     channelId = NotificationChannels.CHANNEL_NEEDS_YOU,
-                    categoryLabel = "Needs approval",
-                    title = "${mission.title.ifBlank { "Mission" }} · @$handle",
+                    categoryLabel = strings.categoryNeedsApproval,
+                    title = "${mission.title.ifBlank { strings.fallbackMission }} · @$handle",
                     body = reasonBody,
-                    primaryActionLabel = "Open terminal",
+                    primaryActionLabel = strings.openTerminalAction,
                     hostFingerprint = hostFingerprint,
                     deepLink = NotificationDeepLink.Mission(
                         hostFingerprint = hostFingerprint,
@@ -175,15 +215,15 @@ class LocalNotificationEngine {
                     ),
                 )
             } else {
-                val label = tabInfo?.second?.ifBlank { null } ?: session.title.ifBlank { "Session" }
+                val label = tabInfo?.second?.ifBlank { null } ?: session.title.ifBlank { strings.fallbackSession }
                 LocalNotificationEvent(
                     dedupKey = dedupKey,
                     notificationId = notifId,
                     channelId = NotificationChannels.CHANNEL_NEEDS_YOU,
-                    categoryLabel = "Needs approval",
+                    categoryLabel = strings.categoryNeedsApproval,
                     title = "$label · $displayHost",
                     body = reasonBody,
-                    primaryActionLabel = "Open terminal",
+                    primaryActionLabel = strings.openTerminalAction,
                     hostFingerprint = hostFingerprint,
                     deepLink = NotificationDeepLink.Terminal(
                         hostFingerprint = hostFingerprint,
@@ -212,10 +252,10 @@ class LocalNotificationEngine {
                         dedupKey = dedupKey,
                         notificationId = notifId,
                         channelId = NotificationChannels.CHANNEL_NEEDS_YOU,
-                        categoryLabel = "Mission ask",
-                        title = "${mission.title.ifBlank { "Mission" }} · @${ask.from.removePrefix("@")}",
+                        categoryLabel = strings.categoryMissionAsk,
+                        title = "${mission.title.ifBlank { strings.fallbackMission }} · @${ask.from.removePrefix("@")}",
                         body = ask.prompt.trim().take(240),
-                        primaryActionLabel = "Open mission",
+                        primaryActionLabel = strings.openMissionAction,
                         hostFingerprint = hostFingerprint,
                         deepLink = NotificationDeepLink.Mission(
                             hostFingerprint = hostFingerprint,
@@ -242,14 +282,14 @@ class LocalNotificationEngine {
                             dedupKey = dedupKey,
                             notificationId = notifId,
                             channelId = NotificationChannels.CHANNEL_MISSION_DONE,
-                            categoryLabel = "Mission finished",
-                            title = "${mission.title.ifBlank { "Mission" }} · $displayHost",
+                            categoryLabel = strings.categoryMissionFinished,
+                            title = "${mission.title.ifBlank { strings.fallbackMission }} · $displayHost",
                             body = if (mission.state.effective() == MissionState.Stopped) {
-                                "Mission stopped."
+                                strings.bodyMissionStopped
                             } else {
-                                "All crew agents reached idle."
+                                strings.bodyMissionIdle
                             },
-                            primaryActionLabel = "Open mission",
+                            primaryActionLabel = strings.openMissionAction,
                             hostFingerprint = hostFingerprint,
                             deepLink = NotificationDeepLink.Mission(
                                 hostFingerprint = hostFingerprint,
@@ -272,16 +312,18 @@ class LocalNotificationEngine {
         appended: FeedAppended,
         prefs: AppPreferences,
         foreground: ForegroundView,
+        strings: NotificationStrings = NotificationStrings(),
     ): List<LocalNotificationEvent> = synchronized(lock) {
         val state = baselines.getOrPut(hostFingerprint) { HostBaseline() }
         val hostMuted = hostFingerprint in mutedHosts
-        val missionTitle = mission?.title?.ifBlank { null } ?: "Mission"
+        val missionTitle = mission?.title?.ifBlank { null } ?: strings.fallbackMission
         val viewingFeed = foreground.isViewingMissionFeed(hostFingerprint, appended.mission)
         val events = ArrayList<LocalNotificationEvent>()
 
         for (entry in appended.entries) {
             when (val content = entry.content) {
                 is FeedContent.Ask -> {
+                    if (content.outcome != null) continue
                     val askKey = "${appended.mission}:${content.question}"
                     if (!state.seenAskQuestions.add(askKey)) continue
                     if (!prefs.notifyMissionAsk || hostMuted || viewingFeed) continue
@@ -293,10 +335,10 @@ class LocalNotificationEngine {
                             dedupKey = dedupKey,
                             notificationId = notifId,
                             channelId = NotificationChannels.CHANNEL_NEEDS_YOU,
-                            categoryLabel = "Mission ask",
+                            categoryLabel = strings.categoryMissionAsk,
                             title = "$missionTitle · @${entry.from.removePrefix("@")}",
                             body = content.prompt.trim().take(240),
-                            primaryActionLabel = "Open mission",
+                            primaryActionLabel = strings.openMissionAction,
                             hostFingerprint = hostFingerprint,
                             deepLink = NotificationDeepLink.Mission(
                                 hostFingerprint = hostFingerprint,
@@ -322,10 +364,10 @@ class LocalNotificationEngine {
                             dedupKey = dedupKey,
                             notificationId = notifId,
                             channelId = NotificationChannels.CHANNEL_NEEDS_YOU,
-                            categoryLabel = "Mission reply",
+                            categoryLabel = strings.categoryMissionReply,
                             title = "$missionTitle · @${entry.from.removePrefix("@")}",
                             body = content.text.trim().take(240),
-                            primaryActionLabel = "Open mission",
+                            primaryActionLabel = strings.openMissionAction,
                             hostFingerprint = hostFingerprint,
                             deepLink = NotificationDeepLink.Mission(
                                 hostFingerprint = hostFingerprint,

@@ -32,14 +32,19 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.wycstudios.runner.android.BuildConfig
+import com.wycstudios.runner.android.R
 import com.wycstudios.runner.android.models.DEFAULT_ORIGIN
+import com.wycstudios.runner.android.models.OriginValidationException
 import com.wycstudios.runner.android.models.SecretRedactor
 import com.wycstudios.runner.android.services.account.ClientEnrollmentInfo
+import com.wycstudios.runner.android.stores.AccountSignedOutReason
 import com.wycstudios.runner.android.stores.AccountState
 import com.wycstudios.runner.android.stores.AccountStore
 import com.wycstudios.runner.android.ui.components.BannerTone
@@ -50,6 +55,8 @@ import com.wycstudios.runner.android.ui.components.RunnerSecondaryButton
 import com.wycstudios.runner.android.ui.components.RunnerSectionLabel
 import com.wycstudios.runner.android.ui.components.RunnerStatusBanner
 import com.wycstudios.runner.android.ui.components.RunnerTopBar
+import com.wycstudios.runner.android.ui.i18n.LocalValidationMessages
+import com.wycstudios.runner.android.ui.i18n.LocalValidationStrings
 import com.wycstudios.runner.android.ui.theme.RunnerThemeTokens
 import kotlinx.coroutines.launch
 
@@ -62,11 +69,14 @@ fun HubSignInScreen(
 ) {
     val colors = RunnerThemeTokens.colors
     val context = LocalContext.current
+    val resources = LocalResources.current
+    val validationStrings = remember(resources) { LocalValidationStrings.fromResources(resources) }
     val scope = rememberCoroutineScope()
     val accountState by accountStore.state.collectAsState()
     var originInput by remember { mutableStateOf(DEFAULT_ORIGIN) }
     var starting by remember { mutableStateOf(false) }
     var localError by remember { mutableStateOf<String?>(null) }
+    var localErrorReason by remember { mutableStateOf<AccountSignedOutReason?>(null) }
     var pollError by remember { mutableStateOf<String?>(null) }
     var pollAttempt by remember { mutableIntStateOf(0) }
     var copiedNotice by remember { mutableStateOf(false) }
@@ -83,7 +93,7 @@ fun HubSignInScreen(
             pollError = null
             val pollRes = accountStore.pollUntilFinished()
             pollRes.onFailure { err ->
-                pollError = SecretRedactor.redact(err.message ?: "Sign-in polling failed.")
+                pollError = SecretRedactor.redact(err.message ?: resources.getString(R.string.hub_sign_in_poll_failed_fallback))
             }
         }
     }
@@ -99,7 +109,7 @@ fun HubSignInScreen(
 
     Column(modifier = Modifier.fillMaxSize()) {
         RunnerTopBar(
-            title = "Sign in to Runner Hub",
+            title = stringResource(R.string.hub_sign_in_title),
             onBack = {
                 if (accountState is AccountState.Enrolling) {
                     accountStore.cancelEnrollment()
@@ -126,13 +136,13 @@ fun HubSignInScreen(
                             verticalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
                             Text(
-                                text = "Approve this phone in your browser",
+                                text = stringResource(R.string.hub_sign_in_approve_title),
                                 style = MaterialTheme.typography.titleMedium,
                                 color = colors.fg,
                                 textAlign = TextAlign.Center,
                             )
                             Text(
-                                text = "Confirm this one-time code matches the browser approval page:",
+                                text = stringResource(R.string.hub_sign_in_approve_body),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colors.fg2,
                                 textAlign = TextAlign.Center,
@@ -154,21 +164,29 @@ fun HubSignInScreen(
                                 )
                             }
                             RunnerPrimaryButton(
-                                text = "Open Runner Hub",
+                                text = stringResource(R.string.hub_sign_in_open_hub),
                                 icon = RunnerIcons.ExternalLink,
                                 onClick = { openBrowser(state) },
                             )
                             RunnerSecondaryButton(
-                                text = if (copiedNotice) "Code copied" else "Copy code",
+                                text = if (copiedNotice) {
+                                    stringResource(R.string.hub_sign_in_code_copied)
+                                } else {
+                                    stringResource(R.string.hub_sign_in_copy_code)
+                                },
                                 icon = RunnerIcons.Copy,
                                 onClick = {
-                                    ExternalLinks.copyToClipboard(context, "Runner Hub code", state.userCode)
+                                    ExternalLinks.copyToClipboard(
+                                        context,
+                                        resources.getString(R.string.common_clipboard_hub_code_label),
+                                        state.userCode,
+                                    )
                                     copiedNotice = true
                                 },
                             )
                             if (pollError == null) {
                                 Text(
-                                    text = "Waiting for approval…",
+                                    text = stringResource(R.string.hub_sign_in_waiting),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = colors.fg3,
                                 )
@@ -178,29 +196,29 @@ fun HubSignInScreen(
 
                     if (pollError != null) {
                         RunnerStatusBanner(
-                            title = "Could not check approval status",
+                            title = stringResource(R.string.hub_sign_in_poll_failed_title),
                             body = pollError!!,
                             tone = BannerTone.Warning,
                             icon = RunnerIcons.WifiOff,
-                            primaryActionLabel = "Retry",
+                            primaryActionLabel = stringResource(R.string.common_retry),
                             onPrimaryAction = { pollAttempt++ },
                         )
                     }
 
                     RunnerSecondaryButton(
-                        text = "Cancel sign-in",
+                        text = stringResource(R.string.hub_sign_in_cancel),
                         onClick = { accountStore.cancelEnrollment() },
                     )
                 }
 
                 is AccountState.SignedOut -> {
                     Text(
-                        text = "Sign in to list computers on your Runner Hub account and enable encrypted Runner Relay fallback alongside direct LAN and Tailscale routes.",
+                        text = stringResource(R.string.hub_sign_in_intro),
                         style = MaterialTheme.typography.bodyMedium,
                         color = colors.fg2,
                     )
 
-                    RunnerSectionLabel(text = "Service origin")
+                    RunnerSectionLabel(text = stringResource(R.string.hub_sign_in_service_origin))
                     RunnerCard {
                         Column(
                             modifier = Modifier
@@ -213,6 +231,7 @@ fun HubSignInScreen(
                                 onValueChange = {
                                     originInput = it
                                     localError = null
+                                    localErrorReason = null
                                 },
                                 singleLine = true,
                                 textStyle = MaterialTheme.typography.bodySmall.copy(
@@ -229,12 +248,17 @@ fun HubSignInScreen(
                                 modifier = Modifier.fillMaxWidth(),
                             )
                             RunnerPrimaryButton(
-                                text = if (starting) "Starting sign-in…" else "Continue in browser",
+                                text = if (starting) {
+                                    stringResource(R.string.hub_sign_in_starting)
+                                } else {
+                                    stringResource(R.string.hub_sign_in_continue)
+                                },
                                 icon = RunnerIcons.ExternalLink,
                                 enabled = !starting && originInput.isNotBlank(),
                                 onClick = {
                                     starting = true
                                     localError = null
+                                    localErrorReason = null
                                     pollError = null
                                     scope.launch {
                                         val info = ClientEnrollmentInfo(
@@ -247,8 +271,11 @@ fun HubSignInScreen(
                                         res.fold(
                                             onSuccess = ::openBrowser,
                                             onFailure = { err ->
+                                                localErrorReason = (err as? OriginValidationException)?.let {
+                                                    AccountSignedOutReason.InvalidOrigin(it.error)
+                                                }
                                                 localError = SecretRedactor.redact(
-                                                    err.message ?: "Unable to start sign-in.",
+                                                    err.message ?: resources.getString(R.string.hub_sign_in_unable_to_start),
                                                 )
                                             },
                                         )
@@ -258,10 +285,14 @@ fun HubSignInScreen(
                         }
                     }
 
-                    val errText = localError ?: state.lastError
+                    val errText = LocalValidationMessages.formatAccountSignedOutError(
+                        reason = localErrorReason ?: state.lastErrorReason,
+                        rawMessage = localError ?: state.lastError,
+                        strings = validationStrings,
+                    )
                     if (errText != null) {
                         RunnerStatusBanner(
-                            title = "Sign-in error",
+                            title = stringResource(R.string.hub_sign_in_error_title),
                             body = errText,
                             tone = BannerTone.Warning,
                             icon = RunnerIcons.AlertTriangle,
@@ -275,7 +306,10 @@ fun HubSignInScreen(
                         horizontalArrangement = Arrangement.Center,
                     ) {
                         Text(
-                            text = "Signed in as ${state.account.displayName.ifBlank { state.account.username }}",
+                            text = stringResource(
+                                R.string.hub_sign_in_signed_in_as,
+                                state.account.displayName.ifBlank { state.account.username },
+                            ),
                             style = MaterialTheme.typography.titleMedium,
                             color = colors.accent,
                         )

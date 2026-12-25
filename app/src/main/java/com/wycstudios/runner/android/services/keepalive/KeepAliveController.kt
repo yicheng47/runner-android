@@ -2,8 +2,11 @@ package com.wycstudios.runner.android.services.keepalive
 
 import android.content.Context
 import com.wycstudios.runner.android.services.connection.HostConnectionState
+import com.wycstudios.runner.android.stores.AppLanguage
 import com.wycstudios.runner.android.stores.Hosts
 import com.wycstudios.runner.android.stores.PreferencesStore
+import com.wycstudios.runner.android.ui.i18n.AppLocale
+import com.wycstudios.runner.android.ui.i18n.SupportedLanguage
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -52,11 +55,13 @@ class KeepAliveController(
     @Volatile
     private var serviceRunning: Boolean = false
 
-    private var lastNotificationContent: Pair<String, String>? = null
+    private var lastNotificationContent: Triple<SupportedLanguage?, String, String>? = null
+    private var lastChannelLanguage: SupportedLanguage? = null
     private var idleTimerJob: Job? = null
 
     val allowNetworkAutoReconnect: Boolean
-        get() = allowForegroundAutoReconnect && !sleptByIdle
+        get() = allowForegroundAutoReconnect && !sleptByIdle &&
+            (_appInForeground.value || preferencesStore.current.keepAliveEnabled)
 
     val allowForegroundAutoReconnect: Boolean
         get() = synchronized(stateLock) {
@@ -64,7 +69,12 @@ class KeepAliveController(
         }
 
     fun start() {
-        context?.let { NotificationChannels.ensureCreated(it) }
+        context?.let { appContext ->
+            val lang = preferencesStore.current.appLanguage
+            val localizedCtx = AppLocale.localizedContext(appContext, lang)
+            NotificationChannels.ensureCreated(localizedCtx)
+            lastChannelLanguage = AppLocale.resolveLanguage(appContext, lang)
+        }
         scope.launch {
             combine(
                 preferencesStore.preferences,
@@ -109,9 +119,9 @@ class KeepAliveController(
                     serviceCurrentlyRunning = serviceRunning,
                     lastActivityAtMs = lastActivityAtMs,
                     nowMs = clockMs(),
-                )
-            }.collect { snapshot ->
-                applyDecision(snapshot)
+                ) to prefs.appLanguage
+            }.collect { (snapshot, appLanguage) ->
+                applyDecision(snapshot, appLanguage)
             }
         }
     }
@@ -120,8 +130,8 @@ class KeepAliveController(
         _appInForeground.value = inForeground
         lastActivityAtMs = clockMs()
         hosts.setForeground(inForeground)
-        val shouldRecover = if (inForeground) {
-            synchronized(stateLock) {
+        if (inForeground) {
+            val shouldRecover = synchronized(stateLock) {
                 val allowed = !userDisconnected || hosts.connectAttemptGeneration.value > disconnectedAtGeneration
                 if (allowed) {
                     userDisconnected = false
@@ -130,11 +140,14 @@ class KeepAliveController(
                 }
                 allowed
             }
+            hosts.resumeBackgroundSuspendedTerminals()
+            if (shouldRecover) {
+                hosts.requestHandleNetworkTransition(forceReconnect = false)
+            }
+        } else if (preferencesStore.current.keepAliveEnabled) {
+            hosts.suspendTerminalsForBackground()
         } else {
-            false
-        }
-        if (shouldRecover) {
-            hosts.requestHandleNetworkTransition(forceReconnect = false)
+            hosts.beginBackgroundSuspend()
         }
         bumpReconcile()
     }
@@ -190,6 +203,18 @@ class KeepAliveController(
         bumpReconcile()
     }
 
+    fun onLocaleChanged() {
+        lastChannelLanguage = null
+        lastNotificationContent = null
+        context?.let { appContext ->
+            val lang = preferencesStore.current.appLanguage
+            val localizedCtx = AppLocale.localizedContext(appContext, lang)
+            NotificationChannels.ensureCreated(localizedCtx)
+            lastChannelLanguage = AppLocale.resolveLanguage(appContext, lang)
+        }
+        bumpReconcile()
+    }
+
     internal fun onServiceRunningChanged(running: Boolean) {
         serviceRunning = running
         if (!running) {
@@ -197,8 +222,16 @@ class KeepAliveController(
         }
     }
 
-    private fun applyDecision(snapshot: KeepAliveSnapshot) {
-        val decision = KeepAlivePolicy.evaluate(snapshot)
+    private fun applyDecision(snapshot: KeepAliveSnapshot, appLanguage: AppLanguage) {
+        val appContext = context
+        val resolvedLang = appContext?.let { AppLocale.resolveLanguage(it, appLanguage) }
+        val localizedCtx = appContext?.let { AppLocale.localizedContext(it, appLanguage) }
+        if (localizedCtx != null && resolvedLang != lastChannelLanguage) {
+            NotificationChannels.ensureCreated(localizedCtx)
+            lastChannelLanguage = resolvedLang
+        }
+        val strings = localizedCtx?.let { KeepAliveStrings.fromContext(it) } ?: KeepAliveStrings()
+        val decision = KeepAlivePolicy.evaluate(snapshot, strings)
         _status.value = decision.status
 
         if (decision.shouldTriggerIdleSleep) {
@@ -211,12 +244,11 @@ class KeepAliveController(
         }
 
         if (decision.shouldRunService) {
-            val content = decision.notificationTitle to decision.notificationBody
-            val appContext = context
+            val content = Triple(resolvedLang, decision.notificationTitle, decision.notificationBody)
             if (!serviceRunning) {
-                if (snapshot.appInForeground && appContext != null) {
+                if (snapshot.appInForeground && localizedCtx != null) {
                     val started = ConnectionForegroundService.startForeground(
-                        context = appContext,
+                        context = localizedCtx,
                         title = decision.notificationTitle,
                         body = decision.notificationBody,
                     )
@@ -225,11 +257,11 @@ class KeepAliveController(
                         lastNotificationContent = content
                     }
                 }
-            } else if (lastNotificationContent != content && appContext != null) {
+            } else if (lastNotificationContent != content && localizedCtx != null) {
                 // Update the already-running FGS notification in place without re-calling
                 // startForegroundService() from the background on every 30s ping RTT update.
                 if (ConnectionForegroundService.updateNotificationInPlace(
-                        context = appContext,
+                        context = localizedCtx,
                         title = decision.notificationTitle,
                         body = decision.notificationBody,
                     )

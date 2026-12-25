@@ -42,6 +42,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -52,11 +54,14 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.wycstudios.runner.android.R
 import com.wycstudios.runner.android.models.SecretRedactor
 import com.wycstudios.runner.android.services.update.ReleaseChannel
+import com.wycstudios.runner.android.services.update.ReleaseUpdate
 import com.wycstudios.runner.android.stores.AccountState
 import com.wycstudios.runner.android.stores.AccountStore
 import com.wycstudios.runner.android.stores.Hosts
+import com.wycstudios.runner.android.stores.UpdateFailureKind
 import com.wycstudios.runner.android.stores.UpdateStage
 import com.wycstudios.runner.android.stores.UpdateStore
 import com.wycstudios.runner.android.stores.UpdateUiState
@@ -68,6 +73,8 @@ import com.wycstudios.runner.android.ui.components.RunnerIcons
 import com.wycstudios.runner.android.ui.components.RunnerPrimaryButton
 import com.wycstudios.runner.android.ui.components.RunnerSecondaryButton
 import com.wycstudios.runner.android.ui.components.RunnerTopBar
+import com.wycstudios.runner.android.ui.i18n.AppLocale
+import com.wycstudios.runner.android.ui.i18n.LocalAppLocale
 import com.wycstudios.runner.android.ui.onboarding.ExternalLinks
 import com.wycstudios.runner.android.ui.theme.RunnerThemeTokens
 import kotlinx.coroutines.delay
@@ -81,6 +88,7 @@ fun SettingsAccountScreen(
     onSignIn: () -> Unit,
 ) {
     val colors = RunnerThemeTokens.colors
+    val resources = LocalResources.current
     val scope = rememberCoroutineScope()
     val accountState by accountStore.state.collectAsState()
     var syncing by remember { mutableStateOf(false) }
@@ -88,7 +96,7 @@ fun SettingsAccountScreen(
     var statusMessage by remember { mutableStateOf<String?>(null) }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        RunnerTopBar(title = "Account", onBack = onBack)
+        RunnerTopBar(title = stringResource(R.string.settings_account_title), onBack = onBack)
 
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
@@ -99,18 +107,27 @@ fun SettingsAccountScreen(
                 is AccountState.SignedIn -> {
                     item {
                         RunnerCard {
-                            InfoRow("Display name", state.account.displayName.ifBlank { state.account.username.ifBlank { "Runner User" } })
+                            InfoRow(
+                                stringResource(R.string.account_display_name),
+                                state.account.displayName.ifBlank {
+                                    state.account.username.ifBlank { stringResource(R.string.account_default_user) }
+                                },
+                            )
                             RunnerDivider()
-                            InfoRow("Username", state.account.username.ifBlank { "—" })
+                            InfoRow(stringResource(R.string.account_username), state.account.username.ifBlank { "—" })
                             RunnerDivider()
-                            InfoRow("Origin", state.origin)
+                            InfoRow(stringResource(R.string.account_origin), state.origin)
                             RunnerDivider()
-                            InfoRow("Account computers", state.hosts.size.toString())
+                            InfoRow(stringResource(R.string.account_computers_count), state.hosts.size.toString())
                         }
                     }
                     item {
                         RunnerSecondaryButton(
-                            text = if (syncing || state.syncing) "Syncing computers…" else "Sync computers",
+                            text = if (syncing || state.syncing) {
+                                stringResource(R.string.account_syncing)
+                            } else {
+                                stringResource(R.string.account_sync)
+                            },
                             icon = RunnerIcons.Refresh,
                             enabled = !syncing && !state.syncing,
                             onClick = {
@@ -120,8 +137,16 @@ fun SettingsAccountScreen(
                                     val res = hosts.syncAccountHosts()
                                     syncing = false
                                     statusMessage = res.fold(
-                                        onSuccess = { "Synced ${it.size} account computers." },
-                                        onFailure = { SecretRedactor.redact(it.message ?: "Sync failed.") },
+                                        onSuccess = {
+                                            resources.getQuantityString(
+                                                R.plurals.account_synced_computers,
+                                                it.size,
+                                                it.size,
+                                            )
+                                        },
+                                        onFailure = {
+                                            SecretRedactor.redact(it.message ?: resources.getString(R.string.account_sync_failed))
+                                        },
                                     )
                                 }
                             },
@@ -139,7 +164,7 @@ fun SettingsAccountScreen(
                             ) {
                                 Icon(RunnerIcons.MinusCircle, null, tint = colors.danger, modifier = Modifier.size(18.dp))
                                 Text(
-                                    text = "Sign out of Runner Hub",
+                                    text = stringResource(R.string.account_sign_out_row),
                                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                                     color = colors.danger,
                                 )
@@ -148,7 +173,7 @@ fun SettingsAccountScreen(
                     }
                     item {
                         Text(
-                            text = "Signing out stops Runner Relay fallback while keeping all paired direct LAN and Tailscale computers intact.",
+                            text = stringResource(R.string.account_sign_out_note),
                             style = MaterialTheme.typography.bodySmall,
                             color = colors.fg3,
                             modifier = Modifier.padding(horizontal = 4.dp),
@@ -166,17 +191,17 @@ fun SettingsAccountScreen(
                                 verticalArrangement = Arrangement.spacedBy(12.dp),
                             ) {
                                 Text(
-                                    text = "Account-free mode",
+                                    text = stringResource(R.string.account_free_title),
                                     style = MaterialTheme.typography.titleMedium,
                                     color = colors.fg,
                                 )
                                 Text(
-                                    text = "Direct LAN and Tailscale pairing work without an account. Sign in to Runner Hub only if you want Runner Relay fallback and 6-digit PIN pairing.",
+                                    text = stringResource(R.string.account_free_body),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = colors.fg2,
                                 )
                                 RunnerPrimaryButton(
-                                    text = "Sign in to Runner Hub",
+                                    text = stringResource(R.string.hub_sign_in_title),
                                     icon = RunnerIcons.ExternalLink,
                                     onClick = onSignIn,
                                 )
@@ -200,9 +225,9 @@ fun SettingsAccountScreen(
             containerColor = colors.panel,
             titleContentColor = colors.fg,
             textContentColor = colors.fg2,
-            title = { Text("Sign out of Runner Hub?") },
+            title = { Text(stringResource(R.string.account_sign_out_dialog_title)) },
             text = {
-                Text("Relay routes will be disabled until you sign in again. Paired direct LAN and Tailscale computers are preserved.")
+                Text(stringResource(R.string.account_sign_out_dialog_body))
             },
             confirmButton = {
                 TextButton(
@@ -214,12 +239,12 @@ fun SettingsAccountScreen(
                         }
                     },
                 ) {
-                    Text("Sign out", color = colors.danger)
+                    Text(stringResource(R.string.account_sign_out_confirm), color = colors.danger)
                 }
             },
             dismissButton = {
                 TextButton(onClick = { confirmSignOut = false }) {
-                    Text("Cancel", color = colors.fg2)
+                    Text(stringResource(R.string.common_cancel), color = colors.fg2)
                 }
             },
         )
@@ -248,8 +273,20 @@ fun SettingsAboutScreen(
         }
     }
 
+    val channelLabel = when (updateState.channel) {
+        ReleaseChannel.Production -> stringResource(R.string.about_channel_stable)
+        ReleaseChannel.Nightly -> stringResource(R.string.about_channel_nightly)
+    }
+    val localizedBuildValue = when (updateState.channel) {
+        ReleaseChannel.Production -> null
+        ReleaseChannel.Nightly -> {
+            val stamp = updateState.installedBuildStamp ?: stringResource(R.string.about_build_unstamped)
+            "$stamp (${updateState.installedVersionCode})"
+        }
+    }
+
     Column(modifier = Modifier.fillMaxSize()) {
-        RunnerTopBar(title = "About", onBack = onBack)
+        RunnerTopBar(title = stringResource(R.string.settings_about_title), onBack = onBack)
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(horizontal = 18.dp, vertical = 14.dp),
@@ -281,47 +318,45 @@ fun SettingsAboutScreen(
             item(key = "details_card") {
                 RunnerCard {
                     if (updateState.enabled) {
-                        InfoRow("Installed version", updateState.detailsInstalledVersion)
-                        val buildValue = updateState.detailsBuildValue
-                        if (buildValue != null) {
+                        InfoRow(stringResource(R.string.about_installed_version), updateState.detailsInstalledVersion)
+                        if (localizedBuildValue != null) {
                             RunnerDivider()
-                            InfoRow("Build", buildValue)
+                            InfoRow(stringResource(R.string.about_build), localizedBuildValue)
                         }
                         RunnerDivider()
-                        InfoRow("Channel", updateState.detailsChannelValue)
+                        InfoRow(stringResource(R.string.about_channel), channelLabel)
                         RunnerDivider()
-                        InfoRow("Distribution", "GitHub Releases")
+                        InfoRow(stringResource(R.string.about_distribution), "GitHub Releases")
                     } else {
-                        InfoRow("Application", "Runner Android")
+                        InfoRow(stringResource(R.string.about_application), stringResource(R.string.brand_runner_android))
                         RunnerDivider()
-                        InfoRow("Version", updateState.detailsInstalledVersion)
-                        val buildValue = updateState.detailsBuildValue
-                        if (buildValue != null) {
+                        InfoRow(stringResource(R.string.about_version), updateState.detailsInstalledVersion)
+                        if (localizedBuildValue != null) {
                             RunnerDivider()
-                            InfoRow("Build", buildValue)
+                            InfoRow(stringResource(R.string.about_build), localizedBuildValue)
                         }
                         RunnerDivider()
-                        InfoRow("Channel", updateState.detailsChannelValue)
+                        InfoRow(stringResource(R.string.about_channel), channelLabel)
                     }
                     RunnerDivider()
-                    InfoRow("Companion protocol", "v1 (Noise + CPace)")
+                    InfoRow(stringResource(R.string.about_protocol), "v1 (Noise + CPace)")
                     RunnerDivider()
-                    InfoRow("License", "AGPLv3")
+                    InfoRow(stringResource(R.string.about_license), "AGPLv3")
                 }
             }
             item(key = "links_card") {
                 RunnerCard {
                     if (updateState.enabled) {
-                        LinkRow("All GitHub Releases") {
+                        LinkRow(stringResource(R.string.about_all_releases)) {
                             ExternalLinks.openInCustomTab(context, ExternalLinks.RUNNER_ANDROID_RELEASES_URL)
                         }
                         RunnerDivider()
                     }
-                    LinkRow("Runner Android on GitHub") {
+                    LinkRow(stringResource(R.string.about_android_github)) {
                         ExternalLinks.openInCustomTab(context, ExternalLinks.RUNNER_ANDROID_URL)
                     }
                     RunnerDivider()
-                    LinkRow("Runner Desktop on GitHub") {
+                    LinkRow(stringResource(R.string.about_desktop_github)) {
                         ExternalLinks.openInCustomTab(context, ExternalLinks.RUNNER_DESKTOP_URL)
                     }
                 }
@@ -329,6 +364,24 @@ fun SettingsAboutScreen(
             item(key = "bottom_pad") { Spacer(modifier = Modifier.height(12.dp)) }
         }
     }
+}
+
+@Composable
+private fun localizedDownloadCta(release: ReleaseUpdate): String = when (release.channel) {
+    ReleaseChannel.Production -> stringResource(R.string.update_download_stable, requireNotNull(release.version).tagName)
+    ReleaseChannel.Nightly -> stringResource(R.string.update_download_nightly, requireNotNull(release.nightlyVersion).displayLabel)
+}
+
+@Composable
+private fun localizedInstallCta(release: ReleaseUpdate): String = when (release.channel) {
+    ReleaseChannel.Production -> stringResource(R.string.update_install_stable, requireNotNull(release.version).tagName)
+    ReleaseChannel.Nightly -> stringResource(R.string.update_install_nightly, requireNotNull(release.nightlyVersion).displayLabel)
+}
+
+@Composable
+private fun localizedSkipCta(release: ReleaseUpdate): String = when (release.channel) {
+    ReleaseChannel.Production -> stringResource(R.string.update_skip, requireNotNull(release.version).tagName)
+    ReleaseChannel.Nightly -> stringResource(R.string.update_skip, requireNotNull(release.nightlyVersion).shortSha)
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -441,7 +494,7 @@ private fun AboutUpdateHeroCard(
             when (stage) {
                 is UpdateStage.UpToDate -> {
                     UpdateActionButton(
-                        text = "Check for updates",
+                        text = stringResource(R.string.update_check_button),
                         leadingIcon = RunnerIcons.Refresh,
                         leadingIconTint = colors.fg,
                         height = 44.dp,
@@ -452,7 +505,7 @@ private fun AboutUpdateHeroCard(
 
                 is UpdateStage.Checking -> {
                     UpdateActionButton(
-                        text = "Checking…",
+                        text = stringResource(R.string.update_checking_button),
                         enabled = false,
                         height = 44.dp,
                         cornerRadius = 12.dp,
@@ -465,7 +518,7 @@ private fun AboutUpdateHeroCard(
 
                 is UpdateStage.Available -> {
                     UpdateAccentPrimaryButton(
-                        text = stage.release.downloadCtaLabel,
+                        text = localizedDownloadCta(stage.release),
                         icon = RunnerIcons.Download,
                         onClick = onDownloadUpdate,
                     )
@@ -474,14 +527,14 @@ private fun AboutUpdateHeroCard(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         UpdateActionButton(
-                            text = stage.release.skipCtaLabel,
+                            text = localizedSkipCta(stage.release),
                             leadingIcon = RunnerIcons.BellOff,
                             leadingIconTint = colors.fg2,
                             modifier = Modifier.weight(1f),
                             onClick = onSkipVersion,
                         )
                         UpdateActionButton(
-                            text = "Release notes",
+                            text = stringResource(R.string.update_release_notes),
                             trailingIcon = RunnerIcons.ExternalLink,
                             trailingIconTint = colors.fg2,
                             modifier = Modifier.weight(1f),
@@ -498,7 +551,11 @@ private fun AboutUpdateHeroCard(
                         null
                     }
                     val leftReadout = if (total != null) {
-                        "${UpdateStore.formatByteSize(stage.downloadedBytes)} of ${UpdateStore.formatByteSize(total)}"
+                        stringResource(
+                            R.string.update_bytes_of,
+                            UpdateStore.formatByteSize(stage.downloadedBytes),
+                            UpdateStore.formatByteSize(total),
+                        )
                     } else {
                         UpdateStore.formatByteSize(stage.downloadedBytes)
                     }
@@ -510,7 +567,7 @@ private fun AboutUpdateHeroCard(
                         rightLabel = rightReadout,
                     )
                     UpdateActionButton(
-                        text = "Cancel download",
+                        text = stringResource(R.string.update_cancel_download),
                         leadingIcon = RunnerIcons.Close,
                         leadingIconTint = colors.fg2,
                         onClick = onCancelDownload,
@@ -520,11 +577,11 @@ private fun AboutUpdateHeroCard(
                 is UpdateStage.Verifying -> {
                     UpdateProgressBlock(
                         fraction = 1f,
-                        leftLabel = "Checking SHA256SUMS.txt",
+                        leftLabel = stringResource(R.string.update_verifying_checksums),
                         rightLabel = "100%",
                     )
                     UpdateActionButton(
-                        text = "Verifying…",
+                        text = stringResource(R.string.update_verifying_button),
                         enabled = false,
                         borderColor = colors.line,
                         textColor = colors.fg3,
@@ -534,7 +591,7 @@ private fun AboutUpdateHeroCard(
 
                 is UpdateStage.ReadyToInstall -> {
                     UpdateAccentPrimaryButton(
-                        text = stage.release.installCtaLabel,
+                        text = localizedInstallCta(stage.release),
                         icon = RunnerIcons.PackageCheck,
                         onClick = onInstallUpdate,
                     )
@@ -543,14 +600,14 @@ private fun AboutUpdateHeroCard(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         UpdateActionButton(
-                            text = "Discard",
+                            text = stringResource(R.string.common_discard),
                             leadingIcon = RunnerIcons.Trash2,
                             leadingIconTint = colors.fg2,
                             modifier = Modifier.weight(1f),
                             onClick = onDiscardUpdate,
                         )
                         UpdateActionButton(
-                            text = "Release notes",
+                            text = stringResource(R.string.update_release_notes),
                             trailingIcon = RunnerIcons.ExternalLink,
                             trailingIconTint = colors.fg2,
                             modifier = Modifier.weight(1f),
@@ -561,7 +618,7 @@ private fun AboutUpdateHeroCard(
 
                 is UpdateStage.Skipped -> {
                     UpdateAccentPrimaryButton(
-                        text = stage.release.downloadCtaLabel,
+                        text = localizedDownloadCta(stage.release),
                         icon = RunnerIcons.Download,
                         onClick = onDownloadUpdate,
                     )
@@ -582,7 +639,7 @@ private fun AboutUpdateHeroCard(
                                 modifier = Modifier.size(13.dp),
                             )
                             Text(
-                                text = "Skipped · Dot hidden",
+                                text = stringResource(R.string.update_skipped_caption),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colors.fg2,
                                 maxLines = 1,
@@ -590,7 +647,7 @@ private fun AboutUpdateHeroCard(
                             )
                         }
                         UpdateActionButton(
-                            text = "Release notes",
+                            text = stringResource(R.string.update_release_notes),
                             trailingIcon = RunnerIcons.ExternalLink,
                             trailingIconTint = colors.fg2,
                             fillWidth = false,
@@ -607,7 +664,7 @@ private fun AboutUpdateHeroCard(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         UpdateActionButton(
-                            text = "Try again",
+                            text = stringResource(R.string.common_try_again),
                             leadingIcon = RunnerIcons.Refresh,
                             leadingIconTint = colors.fg,
                             fontWeight = FontWeight.SemiBold,
@@ -615,7 +672,7 @@ private fun AboutUpdateHeroCard(
                             onClick = onRetry,
                         )
                         UpdateActionButton(
-                            text = "Releases",
+                            text = stringResource(R.string.update_releases_short),
                             trailingIcon = RunnerIcons.ExternalLink,
                             trailingIconTint = colors.fg2,
                             backgroundColor = colors.bg,
@@ -638,6 +695,7 @@ private fun UpdateHeroStatusRow(
     nowEpochMs: Long,
 ) {
     val colors = RunnerThemeTokens.colors
+    val appLocale = LocalAppLocale.current
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
@@ -646,9 +704,12 @@ private fun UpdateHeroStatusRow(
         when (stage) {
             is UpdateStage.UpToDate -> {
                 val statusText = if (lastCheckedEpochMs > 0L) {
-                    "You're up to date · Checked ${UpdateStore.formatRelativeCheckTime(lastCheckedEpochMs, nowEpochMs)}"
+                    stringResource(
+                        R.string.update_status_up_to_date_checked,
+                        AppLocale.formatRelativeAge(lastCheckedEpochMs, nowEpochMs, appLocale),
+                    )
                 } else {
-                    "You're up to date"
+                    stringResource(R.string.update_status_up_to_date)
                 }
                 Text(
                     text = statusText,
@@ -661,7 +722,7 @@ private fun UpdateHeroStatusRow(
 
             is UpdateStage.Checking -> {
                 Text(
-                    text = "Checking GitHub Releases…",
+                    text = stringResource(R.string.update_status_checking),
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.fg2,
                     maxLines = 2,
@@ -681,7 +742,7 @@ private fun UpdateHeroStatusRow(
                         .background(colors.accent),
                 )
                 Text(
-                    text = "Runner ${release.displayVersion} is available$sizeSuffix",
+                    text = stringResource(R.string.update_status_available, release.displayVersion, sizeSuffix),
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.fg,
                     maxLines = 2,
@@ -691,7 +752,7 @@ private fun UpdateHeroStatusRow(
 
             is UpdateStage.Downloading -> {
                 Text(
-                    text = "Downloading Runner ${stage.release.displayVersion}…",
+                    text = stringResource(R.string.update_status_downloading, stage.release.displayVersion),
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.fg,
                     maxLines = 2,
@@ -702,7 +763,7 @@ private fun UpdateHeroStatusRow(
             is UpdateStage.Verifying -> {
                 AccentSpinner(size = 13.dp, strokeWidth = 1.6.dp)
                 Text(
-                    text = "Verifying SHA-256 checksum…",
+                    text = stringResource(R.string.update_status_verifying),
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.fg,
                     maxLines = 2,
@@ -718,7 +779,7 @@ private fun UpdateHeroStatusRow(
                     modifier = Modifier.size(14.dp),
                 )
                 Text(
-                    text = "Runner ${stage.release.displayVersion} verified · Ready to install",
+                    text = stringResource(R.string.update_status_ready, stage.release.displayVersion),
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.fg,
                     maxLines = 2,
@@ -727,8 +788,23 @@ private fun UpdateHeroStatusRow(
             }
 
             is UpdateStage.Failed -> {
+                val localizedFailure = when (stage.failureKind) {
+                    UpdateFailureKind.NotCached -> stringResource(R.string.update_err_not_cached)
+                    UpdateFailureKind.OpenInstallerFailed -> stringResource(R.string.update_err_open_installer)
+                    UpdateFailureKind.OfflineOrRateLimited -> stringResource(R.string.update_err_offline_or_rate_limited)
+                    UpdateFailureKind.HttpError -> stage.httpStatusCode?.let {
+                        stringResource(R.string.update_err_http, it)
+                    } ?: stage.message
+                    UpdateFailureKind.InvalidMetadata -> stringResource(R.string.update_err_invalid_metadata)
+                    UpdateFailureKind.ChecksumMismatch -> stringResource(R.string.update_err_checksum_mismatch)
+                    UpdateFailureKind.CheckUntrustedRedirect -> stringResource(R.string.update_err_check_untrusted_redirect)
+                    UpdateFailureKind.DownloadUntrustedRedirect -> stringResource(R.string.update_err_download_untrusted_redirect)
+                    UpdateFailureKind.CachedFileUnavailable -> stringResource(R.string.update_err_cached_file_unavailable)
+                    UpdateFailureKind.NetworkInterrupted -> stringResource(R.string.update_err_network_interrupted)
+                    null -> stage.message
+                }
                 Text(
-                    text = stage.message,
+                    text = localizedFailure,
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.dangerText,
                     maxLines = 2,
@@ -917,7 +993,7 @@ fun SettingsHelpScreen(onBack: () -> Unit) {
     val context = LocalContext.current
     val colors = RunnerThemeTokens.colors
     Column(modifier = Modifier.fillMaxSize()) {
-        RunnerTopBar(title = "Help & Feedback", onBack = onBack)
+        RunnerTopBar(title = stringResource(R.string.settings_help_title), onBack = onBack)
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(horizontal = 18.dp, vertical = 14.dp),
@@ -932,12 +1008,12 @@ fun SettingsHelpScreen(onBack: () -> Unit) {
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Text(
-                            text = "Pairing troubleshooting",
+                            text = stringResource(R.string.help_pairing_title),
                             style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                             color = colors.fg,
                         )
                         Text(
-                            text = "Make sure Remote access is enabled in Runner desktop Settings and that your phone and computer share the same LAN or Tailscale tailnet.",
+                            text = stringResource(R.string.help_pairing_body),
                             style = MaterialTheme.typography.bodySmall,
                             color = colors.fg2,
                         )
@@ -946,11 +1022,11 @@ fun SettingsHelpScreen(onBack: () -> Unit) {
             }
             item {
                 RunnerCard {
-                    LinkRow("Report an issue or send feedback") {
+                    LinkRow(stringResource(R.string.help_report_issue)) {
                         ExternalLinks.openInCustomTab(context, ExternalLinks.RUNNER_ANDROID_ISSUES_URL)
                     }
                     RunnerDivider()
-                    LinkRow("Get Runner for your computer") {
+                    LinkRow(stringResource(R.string.help_get_desktop)) {
                         ExternalLinks.openInCustomTab(context, ExternalLinks.RUNNER_DESKTOP_URL)
                     }
                 }

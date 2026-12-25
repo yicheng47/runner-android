@@ -45,6 +45,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -189,16 +190,21 @@ class RunnerApp : Application() {
         notificationDispatcher: NotificationDispatcher,
         updateStore: UpdateStore,
     ) {
-        val startedActivities = AtomicInteger(0)
+        val foregroundTracker = ForegroundLifecycleTracker(
+            onEnterForeground = {
+                keepAliveController.onForegroundChanged(true)
+                updateStore.maybeCheckOnForeground()
+            },
+            onEnterBackground = {
+                keepAliveController.onForegroundChanged(false)
+            },
+        )
         val resumedActivities = AtomicInteger(0)
         registerActivityLifecycleCallbacks(
             object : ActivityLifecycleCallbacks {
                 override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
                 override fun onActivityStarted(activity: Activity) {
-                    if (startedActivities.incrementAndGet() == 1) {
-                        keepAliveController.onForegroundChanged(true)
-                        updateStore.maybeCheckOnForeground()
-                    }
+                    foregroundTracker.onActivityStarted()
                 }
 
                 override fun onActivityResumed(activity: Activity) {
@@ -215,10 +221,7 @@ class RunnerApp : Application() {
                 }
 
                 override fun onActivityStopped(activity: Activity) {
-                    val remaining = startedActivities.decrementAndGet().coerceAtLeast(0)
-                    if (remaining == 0 && !activity.isChangingConfigurations) {
-                        keepAliveController.onForegroundChanged(false)
-                    }
+                    foregroundTracker.onActivityStopped(activity.isChangingConfigurations)
                 }
 
                 override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
@@ -241,6 +244,27 @@ class RunnerApp : Application() {
                 hosts.syncAccountHosts()
             }
             hosts.requestEnsureOpenHost()
+        }
+    }
+}
+
+internal class ForegroundLifecycleTracker(
+    private val onEnterForeground: () -> Unit,
+    private val onEnterBackground: () -> Unit,
+) {
+    private val startedActivities = AtomicInteger(0)
+    private val inForeground = AtomicBoolean(false)
+
+    fun onActivityStarted() {
+        if (startedActivities.incrementAndGet() == 1 && inForeground.compareAndSet(false, true)) {
+            onEnterForeground()
+        }
+    }
+
+    fun onActivityStopped(isChangingConfigurations: Boolean) {
+        val remaining = startedActivities.decrementAndGet().coerceAtLeast(0)
+        if (remaining == 0 && !isChangingConfigurations && inForeground.compareAndSet(true, false)) {
+            onEnterBackground()
         }
     }
 }

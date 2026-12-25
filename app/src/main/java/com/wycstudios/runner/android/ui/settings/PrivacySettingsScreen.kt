@@ -24,11 +24,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.wycstudios.runner.android.R
 import com.wycstudios.runner.android.ui.components.RunnerCard
 import com.wycstudios.runner.android.ui.components.RunnerDivider
 import com.wycstudios.runner.android.ui.components.RunnerIcons
@@ -50,7 +52,7 @@ fun PrivacySettingsScreen(
     val colors = RunnerThemeTokens.colors
     val context = LocalContext.current
     Column(modifier = Modifier.fillMaxSize()) {
-        RunnerTopBar(title = "Privacy", onBack = onBack)
+        RunnerTopBar(title = stringResource(R.string.settings_privacy_title), onBack = onBack)
         Column(
             modifier = Modifier.verticalScroll(rememberScrollState()).padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -69,12 +71,12 @@ fun PrivacySettingsScreen(
                     ) {
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                             Text(
-                                "Anonymous daily heartbeat",
+                                stringResource(R.string.privacy_heartbeat_title),
                                 style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                                 color = colors.fg,
                             )
                             Text(
-                                "Counts active installs once per UTC day using version, arch, and route types.",
+                                stringResource(R.string.privacy_heartbeat_body),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colors.fg2,
                             )
@@ -86,13 +88,12 @@ fun PrivacySettingsScreen(
                 RunnerDivider()
                 InstallIdRow(enabled, installId, onReset)
                 RunnerDivider()
-                LinkRow("Privacy guide") {
+                LinkRow(stringResource(R.string.privacy_guide)) {
                     ExternalLinks.openInCustomTab(context, ExternalLinks.PRIVACY_GUIDE_URL)
                 }
             }
             Text(
-                "Prompts, terminal output, paths, paired fingerprints, accounts, and IP addresses are never collected. " +
-                    "Turning this off clears your Install ID immediately.",
+                stringResource(R.string.privacy_footer),
                 style = MaterialTheme.typography.bodySmall,
                 color = RunnerContrast.ensureContrast(colors.fg3, colors.bg),
             )
@@ -115,7 +116,7 @@ private fun DevBuildNotice() {
     ) {
         Icon(RunnerIcons.Info, null, Modifier.size(13.dp), tint = colors.fg2)
         Text(
-            "Unstamped development builds never send heartbeats.",
+            stringResource(R.string.privacy_dev_notice),
             style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.5.sp),
             color = RunnerContrast.ensureContrast(colors.fg2, colors.raised),
         )
@@ -132,7 +133,7 @@ private fun InstallIdRow(enabled: Boolean, installId: String?, onReset: () -> Un
     ) {
         Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(
-                "Install ID",
+                stringResource(R.string.privacy_install_id),
                 modifier = Modifier.weight(1f),
                 style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                 color = colors.fg,
@@ -150,7 +151,7 @@ private fun InstallIdRow(enabled: Boolean, installId: String?, onReset: () -> Un
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
             ) {
                 Icon(RunnerIcons.RotateCcw, null, Modifier.size(12.dp), tint = colors.fg)
-                Text("Reset", style = MaterialTheme.typography.labelMedium, color = colors.fg)
+                Text(stringResource(R.string.common_reset), style = MaterialTheme.typography.labelMedium, color = colors.fg)
             }
         }
         if (enabled) {
@@ -160,7 +161,7 @@ private fun InstallIdRow(enabled: Boolean, installId: String?, onReset: () -> Un
                 color = colors.fg2,
             )
         } else {
-            Text("Cleared while heartbeat is off.", style = MaterialTheme.typography.bodySmall, color = colors.fg2)
+            Text(stringResource(R.string.privacy_install_id_cleared), style = MaterialTheme.typography.bodySmall, color = colors.fg2)
         }
     }
 }

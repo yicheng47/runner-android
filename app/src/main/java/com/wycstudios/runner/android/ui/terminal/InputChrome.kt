@@ -1,5 +1,6 @@
 package com.wycstudios.runner.android.ui.terminal
 
+import androidx.annotation.StringRes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -25,6 +26,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
@@ -33,6 +35,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.wycstudios.runner.android.R
 import com.wycstudios.runner.android.terminal.ALT
 import com.wycstudios.runner.android.terminal.CTRL
 import com.wycstudios.runner.android.ui.components.RunnerIcons
@@ -62,14 +65,14 @@ internal fun DraftPanel(
         }
         val compact = maxHeight < 164.dp
         val actions: @Composable RowScope.() -> Unit = {
-            Text("Cancel", color = colors.fg2, fontSize = 14.sp, modifier = Modifier.clickable(onClick = onCancel)
+            Text(stringResource(R.string.common_cancel), color = colors.fg2, fontSize = 14.sp, modifier = Modifier.clickable(onClick = onCancel)
                 .padding(horizontal = if (compact) 12.dp else 0.dp, vertical = 10.dp))
-            if (!compact) Text("Pastes as one block, then Return", color = colors.fg3, fontSize = 11.sp,
+            if (!compact) Text(stringResource(R.string.terminal_draft_hint), color = colors.fg3, fontSize = 11.sp,
                 lineHeight = 13.sp, modifier = Modifier.weight(1f).padding(horizontal = 9.dp))
             Button(onClick = onSend, enabled = enabled && text.isNotEmpty(),
                 contentPadding = PaddingValues(horizontal = 18.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.accentInk)) {
-                Text("Send")
+                Text(stringResource(R.string.common_send))
             }
         }
         Column(Modifier.padding(horizontal = 12.dp, vertical = if (compact) 2.dp else 6.dp)) {
@@ -83,7 +86,7 @@ internal fun DraftPanel(
                         .padding(horizontal = 12.dp, vertical = if (compact) 3.dp else 12.dp),
                     decorationBox = { inner ->
                         Box {
-                            if (text.isEmpty()) Text("Draft", fontSize = 15.sp, color = colors.fg3)
+                            if (text.isEmpty()) Text(stringResource(R.string.terminal_draft_label), fontSize = 15.sp, color = colors.fg3)
                             inner()
                         }
                     },
@@ -98,18 +101,18 @@ internal fun DraftPanel(
 
 private data class KeyIconSpec(
     val icon: ImageVector,
-    val contentDescription: String,
+    @param:StringRes val contentDescriptionRes: Int,
 )
 
 private val KEY_BAR_ICONS: Map<String, KeyIconSpec> = mapOf(
-    "tab" to KeyIconSpec(RunnerIcons.Tab, "Tab"),
-    "shiftTab" to KeyIconSpec(RunnerIcons.ShiftTab, "Shift+Tab"),
-    "return" to KeyIconSpec(RunnerIcons.Return, "Return"),
-    "paste" to KeyIconSpec(RunnerIcons.Clipboard, "Paste"),
-    "up" to KeyIconSpec(RunnerIcons.ArrowUp, "Up"),
-    "down" to KeyIconSpec(RunnerIcons.ArrowDown, "Down"),
-    "left" to KeyIconSpec(RunnerIcons.ArrowLeft, "Left"),
-    "right" to KeyIconSpec(RunnerIcons.ArrowRight, "Right"),
+    "tab" to KeyIconSpec(RunnerIcons.Tab, R.string.terminal_key_tab),
+    "shiftTab" to KeyIconSpec(RunnerIcons.ShiftTab, R.string.terminal_key_shift_tab),
+    "return" to KeyIconSpec(RunnerIcons.Return, R.string.terminal_key_return),
+    "paste" to KeyIconSpec(RunnerIcons.Clipboard, R.string.terminal_key_paste),
+    "up" to KeyIconSpec(RunnerIcons.ArrowUp, R.string.terminal_key_up),
+    "down" to KeyIconSpec(RunnerIcons.ArrowDown, R.string.terminal_key_down),
+    "left" to KeyIconSpec(RunnerIcons.ArrowLeft, R.string.terminal_key_left),
+    "right" to KeyIconSpec(RunnerIcons.ArrowRight, R.string.terminal_key_right),
 )
 
 private val AGENT_MORE_KEYS = listOf("/", "@", "shiftTab", "left", "up", "down", "right")
@@ -182,7 +185,7 @@ internal fun KeyBar(
                 .size(38.dp)
                 .background(colors.raised, CircleShape),
         ) {
-            Icon(RunnerIcons.Edit, "Draft", Modifier.size(18.dp), tint = colors.fg)
+            Icon(RunnerIcons.Edit, stringResource(R.string.terminal_draft_label), Modifier.size(18.dp), tint = colors.fg)
         }
         BoxWithConstraints(Modifier.weight(1f)) {
             Row(
@@ -214,7 +217,7 @@ internal fun KeyBar(
                         contentAlignment = Alignment.Center,
                     ) {
                         if (iconSpec != null) {
-                            Icon(iconSpec.icon, iconSpec.contentDescription, Modifier.size(18.dp), tint = colors.fg)
+                            Icon(iconSpec.icon, stringResource(iconSpec.contentDescriptionRes), Modifier.size(18.dp), tint = colors.fg)
                         } else {
                             Text(
                                 text = token,
@@ -240,7 +243,7 @@ internal fun KeyBar(
             ) {
                 Icon(
                     RunnerIcons.MoreHoriz,
-                    "More keys",
+                    stringResource(R.string.terminal_key_more),
                     Modifier.size(18.dp),
                     tint = if (more) colors.accent else colors.fg,
                 )
@@ -255,7 +258,7 @@ internal fun KeyBar(
         ) {
             Icon(
                 RunnerIcons.Keyboard,
-                if (docked) "Hide keyboard" else "Show keyboard",
+                if (docked) stringResource(R.string.terminal_keyboard_hide) else stringResource(R.string.terminal_keyboard_show),
                 Modifier.size(18.dp),
                 tint = if (docked) colors.fg else colors.accent,
             )

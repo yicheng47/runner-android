@@ -36,11 +36,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
+import com.wycstudios.runner.android.R
+import com.wycstudios.runner.android.models.RouteKind
 import com.wycstudios.runner.android.services.keepalive.KeepAliveController
-import com.wycstudios.runner.android.services.keepalive.KeepAlivePolicy
 import com.wycstudios.runner.android.services.keepalive.KeepAliveStatus
 import com.wycstudios.runner.android.services.keepalive.NotificationDispatcher
 import com.wycstudios.runner.android.services.keepalive.SystemNotificationHelpers
@@ -113,7 +115,7 @@ fun BackgroundAlertsScreen(
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        RunnerTopBar(title = "Background & Alerts", onBack = onBack)
+        RunnerTopBar(title = stringResource(R.string.settings_background_title), onBack = onBack)
 
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
@@ -129,11 +131,15 @@ fun BackgroundAlertsScreen(
                     val settingsFallback = askedNotifPermission &&
                         !SystemNotificationHelpers.shouldShowNotificationRationale(context)
                     RunnerStatusBanner(
-                        title = "Notification permission needed",
-                        body = "Allow Android notifications so keep-alive status and agent approval alerts appear in the shade.",
+                        title = stringResource(R.string.bg_notif_perm_title),
+                        body = stringResource(R.string.bg_notif_perm_body),
                         tone = BannerTone.Warning,
                         icon = RunnerIcons.Bell,
-                        primaryActionLabel = if (settingsFallback) "Open notification settings" else "Allow notifications",
+                        primaryActionLabel = if (settingsFallback) {
+                            stringResource(R.string.bg_open_notif_settings)
+                        } else {
+                            stringResource(R.string.bg_allow_notifications)
+                        },
                         onPrimaryAction = {
                             if (settingsFallback) {
                                 SystemNotificationHelpers.openAppNotificationSettings(context)
@@ -148,7 +154,7 @@ fun BackgroundAlertsScreen(
             if (mutedHosts.isNotEmpty()) {
                 item(key = "muted_hosts") {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        RunnerSectionLabel(text = "Muted computers")
+                        RunnerSectionLabel(text = stringResource(R.string.bg_muted_computers))
                         RunnerCard {
                             val mutedList = mutedHosts.toList()
                             mutedList.forEachIndexed { idx, fp ->
@@ -163,7 +169,7 @@ fun BackgroundAlertsScreen(
                                 ) {
                                     Text(name, style = MaterialTheme.typography.bodyMedium, color = colors.fg)
                                     TextButton(onClick = { notificationDispatcher.unmuteHost(fp) }) {
-                                        Text("Unmute", color = colors.accent)
+                                        Text(stringResource(R.string.bg_unmute), color = colors.accent)
                                     }
                                 }
                             }
@@ -174,11 +180,11 @@ fun BackgroundAlertsScreen(
 
             item(key = "keepalive_group") {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    RunnerSectionLabel(text = "Keep-alive")
+                    RunnerSectionLabel(text = stringResource(R.string.bg_section_keepalive))
                     RunnerCard {
                         BackgroundToggleRow(
-                            title = "Background keep-alive",
-                            subtitle = "Posts a silent ongoing notification so Android won't suspend your active host.",
+                            title = stringResource(R.string.bg_keepalive_title),
+                            subtitle = stringResource(R.string.bg_keepalive_subtitle),
                             checked = prefs.keepAliveEnabled,
                             onCheckedChange = { enabled ->
                                 keepAliveController.onKeepAliveToggled(enabled)
@@ -187,17 +193,21 @@ fun BackgroundAlertsScreen(
                         )
                         RunnerDivider()
                         BackgroundValueRow(
-                            title = "Idle auto-sleep",
-                            subtitle = "Detach gracefully after no terminal activity.",
-                            value = AppPreferences.formatIdleAutoSleepLabel(prefs.idleAutoSleepMinutes),
+                            title = stringResource(R.string.bg_idle_sleep_title),
+                            subtitle = stringResource(R.string.bg_idle_sleep_subtitle),
+                            value = localizedIdleAutoSleepLabel(prefs.idleAutoSleepMinutes),
                             valueColor = colors.fg2,
                             onClick = { idleDialogOpen = true },
                         )
                         RunnerDivider()
                         BackgroundValueRow(
-                            title = "Battery optimization",
-                            subtitle = "Prevents aggressive battery managers from killing background sockets.",
-                            value = if (ignoringBatteryOpt) "Unrestricted" else "Optimized",
+                            title = stringResource(R.string.bg_battery_title),
+                            subtitle = stringResource(R.string.bg_battery_subtitle),
+                            value = if (ignoringBatteryOpt) {
+                                stringResource(R.string.bg_battery_unrestricted)
+                            } else {
+                                stringResource(R.string.bg_battery_optimized)
+                            },
                             valueColor = if (ignoringBatteryOpt) colors.accent else colors.warn,
                             onClick = { SystemNotificationHelpers.openBatteryOptimizationSettings(context) },
                         )
@@ -207,11 +217,11 @@ fun BackgroundAlertsScreen(
 
             item(key = "notifications_group") {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    RunnerSectionLabel(text = "Local notifications")
+                    RunnerSectionLabel(text = stringResource(R.string.bg_section_notifications))
                     RunnerCard {
                         BackgroundToggleRow(
-                            title = "Agent needs approval",
-                            subtitle = "Alert immediately when a chat or mission agent waits for confirmation.",
+                            title = stringResource(R.string.bg_notify_approval_title),
+                            subtitle = stringResource(R.string.bg_notify_approval_subtitle),
                             checked = prefs.notifyNeedsYou,
                             onCheckedChange = { enabled ->
                                 preferencesStore.setNotifyNeedsYou(enabled)
@@ -220,8 +230,8 @@ fun BackgroundAlertsScreen(
                         )
                         RunnerDivider()
                         BackgroundToggleRow(
-                            title = "Mission ask & reply",
-                            subtitle = "Notify when a crew posts an ask card or mentions you.",
+                            title = stringResource(R.string.bg_notify_ask_title),
+                            subtitle = stringResource(R.string.bg_notify_ask_subtitle),
                             checked = prefs.notifyMissionAsk,
                             onCheckedChange = { enabled ->
                                 preferencesStore.setNotifyMissionAsk(enabled)
@@ -230,8 +240,8 @@ fun BackgroundAlertsScreen(
                         )
                         RunnerDivider()
                         BackgroundToggleRow(
-                            title = "Mission finished",
-                            subtitle = "Notify when all mission agents reach idle or complete.",
+                            title = stringResource(R.string.bg_notify_finished_title),
+                            subtitle = stringResource(R.string.bg_notify_finished_subtitle),
                             checked = prefs.notifyMissionFinished,
                             onCheckedChange = { enabled ->
                                 preferencesStore.setNotifyMissionFinished(enabled)
@@ -240,9 +250,9 @@ fun BackgroundAlertsScreen(
                         )
                         RunnerDivider()
                         BackgroundValueRow(
-                            title = "Android notification channels",
-                            subtitle = "Sound, vibration & lock-screen visibility.",
-                            value = "System",
+                            title = stringResource(R.string.bg_channels_title),
+                            subtitle = stringResource(R.string.bg_channels_subtitle),
+                            value = stringResource(R.string.common_system),
                             valueColor = colors.fg2,
                             onClick = { SystemNotificationHelpers.openAppNotificationSettings(context) },
                         )
@@ -260,7 +270,7 @@ fun BackgroundAlertsScreen(
             containerColor = colors.panel,
             titleContentColor = colors.fg,
             textContentColor = colors.fg2,
-            title = { Text("Idle auto-sleep") },
+            title = { Text(stringResource(R.string.bg_idle_sleep_title)) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     for (option in AppPreferences.IDLE_AUTO_SLEEP_OPTIONS_MINUTES) {
@@ -289,7 +299,7 @@ fun BackgroundAlertsScreen(
                                 ),
                             )
                             Text(
-                                text = AppPreferences.formatIdleAutoSleepLabel(option),
+                                text = localizedIdleAutoSleepLabel(option),
                                 style = MaterialTheme.typography.bodyLarge,
                                 color = colors.fg,
                             )
@@ -299,12 +309,17 @@ fun BackgroundAlertsScreen(
             },
             confirmButton = {
                 TextButton(onClick = { idleDialogOpen = false }) {
-                    Text("Close", color = colors.fg2)
+                    Text(stringResource(R.string.common_close), color = colors.fg2)
                 }
             },
         )
     }
 }
+
+@Composable
+private fun localizedIdleAutoSleepLabel(minutes: Int): String =
+    if (minutes <= 0) stringResource(R.string.common_never)
+    else stringResource(R.string.common_minutes_short, minutes)
 
 @Composable
 private fun KeepAliveStatusHeroCard(status: KeepAliveStatus) {
@@ -319,32 +334,36 @@ private fun KeepAliveStatusHeroCard(status: KeepAliveStatus) {
     val iconTint = if (isActive) colors.accent else colors.fg2
 
     val title = when (status) {
-        is KeepAliveStatus.Active -> "Foreground service active"
-        KeepAliveStatus.IdleSlept -> "Paused by idle auto-sleep"
-        KeepAliveStatus.DisconnectedByUser -> "Disconnected from notification"
-        KeepAliveStatus.WaitingForHost -> "Waiting for active computer"
-        KeepAliveStatus.Disabled -> "Keep-alive is off"
+        is KeepAliveStatus.Active -> stringResource(R.string.bg_hero_active_title)
+        KeepAliveStatus.IdleSlept -> stringResource(R.string.bg_hero_idle_title)
+        KeepAliveStatus.DisconnectedByUser -> stringResource(R.string.bg_hero_disconnected_title)
+        KeepAliveStatus.WaitingForHost -> stringResource(R.string.bg_hero_waiting_title)
+        KeepAliveStatus.Disabled -> stringResource(R.string.bg_hero_disabled_title)
     }
     val subtitle = when (status) {
         is KeepAliveStatus.Active -> {
-            val detail = buildString {
-                if (status.route != null) {
-                    append(KeepAlivePolicy.routeLabel(status.route))
-                    if (status.rttMs != null) {
-                        append(" · ").append(status.rttMs).append(" ms")
+            val detail = when {
+                status.route != null -> {
+                    val routeName = when (status.route) {
+                        RouteKind.Lan -> stringResource(R.string.route_lan)
+                        RouteKind.Tailscale -> stringResource(R.string.route_tailscale)
+                        RouteKind.Relay -> stringResource(R.string.route_relay)
                     }
-                } else if (status.reconnecting) {
-                    append("reconnecting")
-                } else {
-                    append("connecting")
+                    if (status.rttMs != null) {
+                        stringResource(R.string.conn_route_rtt, routeName, status.rttMs)
+                    } else {
+                        routeName
+                    }
                 }
+                status.reconnecting -> stringResource(R.string.bg_hero_state_reconnecting)
+                else -> stringResource(R.string.bg_hero_state_connecting)
             }
-            "Keeping ${status.hostName} ($detail) warm across app switches."
+            stringResource(R.string.bg_hero_active_body, status.hostName, detail)
         }
-        KeepAliveStatus.IdleSlept -> "Detached after background inactivity. Return to a computer to reconnect."
-        KeepAliveStatus.DisconnectedByUser -> "Stopped after tapping Disconnect. Reconnect from Sessions when ready."
-        KeepAliveStatus.WaitingForHost -> "Keep-alive will start automatically once a paired computer connects."
-        KeepAliveStatus.Disabled -> "Turn on Background keep-alive to preserve active sockets across app switches."
+        KeepAliveStatus.IdleSlept -> stringResource(R.string.bg_hero_idle_body)
+        KeepAliveStatus.DisconnectedByUser -> stringResource(R.string.bg_hero_disconnected_body)
+        KeepAliveStatus.WaitingForHost -> stringResource(R.string.bg_hero_waiting_body)
+        KeepAliveStatus.Disabled -> stringResource(R.string.bg_hero_disabled_body)
     }
 
     Row(

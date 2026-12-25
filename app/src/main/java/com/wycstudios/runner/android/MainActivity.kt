@@ -13,15 +13,24 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.wycstudios.runner.android.services.keepalive.NotificationDeepLink
 import com.wycstudios.runner.android.ui.RunnerShell
+import com.wycstudios.runner.android.ui.i18n.AppLocale
+import com.wycstudios.runner.android.ui.i18n.LocalAppLocale
 import com.wycstudios.runner.android.ui.launch.LaunchCoverSpec
 import com.wycstudios.runner.android.ui.launch.LaunchCoverView
 import com.wycstudios.runner.android.ui.theme.RunnerTheme
@@ -33,6 +42,7 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
     private var wasStopped = false
     private var lastAppliedLightSystemBars: Boolean? = null
+    private var localeConfigGeneration by mutableIntStateOf(0)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -79,6 +89,14 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val prefs by container.preferencesStore.preferences.collectAsState()
+            val baseConfiguration = LocalConfiguration.current
+            val configGen = localeConfigGeneration
+            val localizedContext = remember(prefs.appLanguage, configGen, baseConfiguration) {
+                AppLocale.localizedContext(this@MainActivity, prefs.appLanguage, baseConfiguration)
+            }
+            val resolvedLanguage = remember(prefs.appLanguage, configGen, baseConfiguration) {
+                AppLocale.resolveLanguage(this@MainActivity, prefs.appLanguage, baseConfiguration)
+            }
             val systemDark = isSystemInDarkTheme()
             val resolvedSpec = RunnerThemes.resolve(
                 mode = prefs.appearanceMode,
@@ -96,11 +114,18 @@ class MainActivity : ComponentActivity() {
                 applySystemBarStyle(isLight = useLightSystemBars)
             }
 
-            RunnerTheme(
-                spec = resolvedSpec,
-                uiTextSizeSp = prefs.uiTextSizeSp,
+            CompositionLocalProvider(
+                LocalContext provides localizedContext,
+                LocalConfiguration provides localizedContext.resources.configuration,
+                LocalResources provides localizedContext.resources,
+                LocalAppLocale provides resolvedLanguage,
             ) {
-                RunnerShell(container = container)
+                RunnerTheme(
+                    spec = resolvedSpec,
+                    uiTextSizeSp = prefs.uiTextSizeSp,
+                ) {
+                    RunnerShell(container = container)
+                }
             }
         }
 
@@ -122,6 +147,14 @@ class MainActivity : ComponentActivity() {
                 ),
             )
         }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        localeConfigGeneration++
+        val container = (application as RunnerApp).container
+        container.keepAliveController.onLocaleChanged()
+        container.notificationDispatcher.onLocaleChanged()
     }
 
     override fun onStop() {

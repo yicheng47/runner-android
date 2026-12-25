@@ -15,6 +15,7 @@ import android.os.PowerManager
 import android.provider.Settings
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import com.wycstudios.runner.android.R
 
 object NotificationChannels {
     const val CHANNEL_KEEPALIVE: String = "runner_keepalive"
@@ -25,10 +26,10 @@ object NotificationChannels {
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
         val keepAlive = NotificationChannel(
             CHANNEL_KEEPALIVE,
-            "Background keep-alive",
+            context.getString(R.string.notif_channel_keepalive_name),
             NotificationManager.IMPORTANCE_LOW,
         ).apply {
-            description = "Silent ongoing notification keeping your active Runner computer warm across app switches."
+            description = context.getString(R.string.notif_channel_keepalive_desc)
             setShowBadge(false)
             setSound(null, null)
             enableVibration(false)
@@ -38,20 +39,20 @@ object NotificationChannels {
 
         val needsYou = NotificationChannel(
             CHANNEL_NEEDS_YOU,
-            "Approvals & mission asks",
+            context.getString(R.string.notif_channel_needs_you_name),
             NotificationManager.IMPORTANCE_HIGH,
         ).apply {
-            description = "Alerts when an agent waits for approval or a mission crew posts an ask or mentions you."
+            description = context.getString(R.string.notif_channel_needs_you_desc)
             setShowBadge(true)
             enableVibration(true)
         }
 
         val missionDone = NotificationChannel(
             CHANNEL_MISSION_DONE,
-            "Mission finished",
+            context.getString(R.string.notif_channel_mission_done_name),
             NotificationManager.IMPORTANCE_HIGH,
         ).apply {
-            description = "Alerts when a running mission finishes or all crew agents reach idle."
+            description = context.getString(R.string.notif_channel_mission_done_desc)
             setShowBadge(true)
             enableVibration(true)
         }

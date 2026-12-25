@@ -41,6 +41,7 @@ import com.wycstudios.runner.android.models.companion.Status
 import com.wycstudios.runner.android.models.companion.StatusPush
 import com.wycstudios.runner.android.models.companion.Tab
 import com.wycstudios.runner.android.models.companion.TerminalBytes
+import com.wycstudios.runner.android.ForegroundLifecycleTracker
 import com.wycstudios.runner.android.observeActiveHost
 import com.wycstudios.runner.android.services.account.AccountService
 import com.wycstudios.runner.android.services.account.HttpJsonResponse
@@ -72,6 +73,9 @@ import com.wycstudios.runner.android.services.keystore.SecretStore
 import com.wycstudios.runner.android.services.keystore.SecretStoreUnavailableException
 import com.wycstudios.runner.android.terminal.Grid
 import com.wycstudios.runner.android.terminal.TerminalKey
+import com.wycstudios.runner.android.ui.missions.switchMissionAgentSession
+import com.wycstudios.runner.android.ui.navigation.AppRouter
+import com.wycstudios.runner.android.ui.navigation.Destination
 import com.wycstudios.runner.android.testsupport.FakeRunnerHost
 import com.wycstudios.runner.android.testsupport.FakeWebSocketPair
 import com.wycstudios.runner.android.testsupport.InMemorySecretStore
@@ -770,18 +774,74 @@ class ConnectionAndStoresTest {
             assertEquals(14, pingDeferred.getOrThrow())
             assertEquals(14, (client.state.value as HostConnectionState.Connected).rttMs)
 
-            // Bind a HostStore with a draft and verify higher-route upgrade preserves HostStore state!
+            // Bind a HostStore with a draft and attached terminal, then verify higher-route upgrade
+            // preserves HostStore state AND updates activeConnectionId so post-upgrade detach +
+            // same-route reattach delivers fresh Snapshot, Output, and Resized without discarding them.
             val hostStore = HostStore(host.fingerprint, scope, viewportDebounceMs = 30L)
             hostStore.bindClient(client)
             hostStore.updateDraft("s1", "unsent CJK draft 你好")
+            hostStore.attachTerminal("s1", 44, 28, 9, 18, control = ControlMode.Take).getOrThrow()
+            host.activeServerSessions.last().sendMessage(
+                HostMessage.ResizedPush(Resized("s1", seq = 1L, cols = 44, rows = 28, cellWidth = 9, cellHeight = 18, controller = Controller.You)),
+            )
+            waitUntil { hostStore.terminals.value["s1"]?.controller == Controller.You }
 
             // LAN recovers -> higher-route probe upgrades Relay -> LAN seamlessly.
+            host.receivedClientMessages.clear()
             lanFast = true
             val upgraded = client.probeHigherPriorityRoutes(orderedTargets, keys)
             assertEquals(RouteKind.Lan, upgraded)
             assertEquals(RouteKind.Lan, (client.state.value as HostConnectionState.Connected).route)
             assertNull((client.state.value as HostConnectionState.Connected).rttMs)
             assertEquals("unsent CJK draft 你好", hostStore.terminals.value["s1"]?.draftText)
+            waitUntil {
+                host.receivedClientMessages.any { it is ClientMessage.Attach && it.request.session == "s1" } &&
+                    hostStore.terminals.value["s1"]?.attached == true
+            }
+
+            // Detach and reattach on the SAME upgraded LAN route (both explicit detach and Keep-alive ON suspend/resume).
+            val lanServer = host.activeServerSessions.last()
+            hostStore.detachTerminal("s1").getOrThrow()
+            assertEquals(false, hostStore.terminals.value["s1"]?.attached)
+            hostStore.attachTerminal("s1", 44, 28, 9, 18, control = ControlMode.IfFree).getOrThrow()
+            lanServer.sendMessage(
+                HostMessage.SnapshotPush(
+                    Snapshot("s1", seq = 10L, cols = 44, rows = 28, data = TerminalBytes("lan-snap ".toByteArray()), more = false),
+                ),
+            )
+            lanServer.sendMessage(
+                HostMessage.OutputPush(
+                    Output("s1", seq = 11L, data = TerminalBytes("lan-out".toByteArray())),
+                ),
+            )
+            lanServer.sendMessage(
+                HostMessage.ResizedPush(
+                    Resized("s1", seq = 12L, cols = 44, rows = 28, cellWidth = 9, cellHeight = 18, controller = Controller.You),
+                ),
+            )
+            waitUntil {
+                val term = hostStore.terminals.value["s1"]
+                term != null && term.lastSeq == 12L && term.controller == Controller.You
+            }
+            assertEquals("lan-snap lan-out", hostStore.terminals.value["s1"]?.flattenedReplayBytes()?.decodeToString())
+
+            // Keep-alive ON background suspend -> foreground resume on the same upgraded LAN route also works.
+            hostStore.suspendTerminalsForBackground().join()
+            hostStore.resumeBackgroundSuspendedTerminals().join()
+            lanServer.sendMessage(
+                HostMessage.OutputPush(
+                    Output("s1", seq = 20L, data = TerminalBytes("post-bg".toByteArray())),
+                ),
+            )
+            lanServer.sendMessage(
+                HostMessage.ResizedPush(
+                    Resized("s1", seq = 21L, cols = 120, rows = 40, cellWidth = 9, cellHeight = 18, controller = Controller.Desktop),
+                ),
+            )
+            waitUntil {
+                val term = hostStore.terminals.value["s1"]
+                term != null && term.lastSeq == 21L && term.controller == Controller.Desktop
+            }
 
             client.disconnect()
             assertEquals(HostConnectionState.Disconnected, client.state.value)
@@ -895,6 +955,92 @@ class ConnectionAndStoresTest {
         assertEquals(5, ping.await().getOrThrow())
         input.await().getOrThrow()
         client.disconnect()
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun explicitDisconnectFlushesCreditBlockedQueuedDetachAndRetiresReadAheadSlots() = runTest {
+        val host = FakeRunnerHost()
+        val respond = host.onClientMessage
+        host.onClientMessage = { msg, reply ->
+            if (msg is ClientMessage.Ping) delay(5)
+            respond(msg, reply)
+        }
+        val delayed = Channel<TransportFrame>(Channel.UNLIMITED)
+        val dialer = object : WebSocketDialer {
+            override suspend fun connect(request: WebSocketDialRequest): WebSocketDialResult {
+                val socket = host.acceptConnection(backgroundScope)
+                backgroundScope.launch {
+                    var frameCount = 0
+                    for (frame in socket.incoming) {
+                        // Delay the credit grant after Accept(1), Welcome(2), Output(3), Pong(4) by 120 ms
+                        // (strictly inside the 250 ms detachFlushTimeoutMs budget!).
+                        if (++frameCount == 5) delay(120)
+                        delayed.send(frame)
+                    }
+                }
+                return WebSocketDialResult.Connected(object : WebSocketConnection by socket {
+                    override val incoming = delayed
+                })
+            }
+        }
+        val keys = pairKeysFor(host)
+        val secrets = InMemorySecretStore().apply { putHostKeys(keys) }
+        val dir = tempFolder.newFolder("credit-blocked-detach")
+        val local = LocalComputerStore(dir).apply {
+            upsertPaired(host.fingerprint, "Studio", "2026-12-20T00:00:00Z", lan = DirectEndpoint("192.168.1.42", 41920))
+        }
+        val hosts = Hosts(
+            secretStore = secrets,
+            localStore = local,
+            accountStore = AccountStore(secrets, AccountService(unusedHttp)),
+            preferencesStore = PreferencesStore(dir),
+            dialer = dialer,
+            scope = backgroundScope,
+            closeSettleTimeoutMs = 50L,
+            detachFlushTimeoutMs = 250L,
+            monotonicMs = { testScheduler.currentTime },
+        )
+        hosts.openHost(host.fingerprint).getOrThrow()
+        val store = hosts.hostStoreFor(host.fingerprint)
+        val server = host.activeServerSessions.single()
+
+        // 1. Leave an unacked terminal output + read-ahead Pong sitting in Records.handling / incomingMessages!
+        store.setManualReceiptMode("s-readahead", enabled = true)
+        server.sendMessage(HostMessage.OutputPush(Output("s-readahead", 1L, TerminalBytes(ByteArray(32)))))
+        runCurrent()
+        assertEquals(1, store.terminals.value["s-readahead"]?.unackedReceipts)
+        val client = hosts.activeHostClient()!!
+        val pingJob = async { client.ping() }
+        advanceTimeBy(10)
+        assertTrue(pingJob.await().isSuccess)
+
+        // 2. Exhaust send credit with a 420 KB Input, then releaseTerminal("s1") (which removes s1 from
+        // desiredAttachments BEFORE queueing Detach — so Detach is credit-blocked in outboundQueue!).
+        val ctrl = store.openTerminal("s1")
+        ctrl.viewport(Grid(44, 28, 9, 18))
+        ctrl.attach()
+        runCurrent()
+        val bigInput = async {
+            client.request { ClientMessage.Input(InputRequest(it, "s1", TerminalBytes(ByteArray(420_000)))) }
+        }
+        runCurrent()
+        assertFalse(bigInput.isCompleted)
+
+        // Release s1 (removes desiredAttachments["s1"] and queues Detach("s1") behind credit-blocked Input)
+        // and IMMEDIATELY call disconnectActiveHost()!
+        store.releaseTerminal("s1")
+        runCurrent()
+        assertTrue(store.attachedTerminalIds().isEmpty())
+        assertTrue("Detach must still be credit-blocked before disconnect", host.receivedClientMessages.none { it is ClientMessage.Detach && it.request.session == "s1" })
+
+        val disconnectJob = async { hosts.disconnectActiveHost() }
+        advanceTimeBy(300)
+        disconnectJob.await()
+        assertTrue(
+            "Explicit disconnect must flush already-queued credit-blocked Detach once delayed credit arrives within budget",
+            host.receivedClientMessages.any { it is ClientMessage.Detach && it.request.session == "s1" },
+        )
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -1045,6 +1191,7 @@ class ConnectionAndStoresTest {
         assertEquals(5, (store.connectionState.value as HostConnectionState.Connected).rttMs)
         assertEquals(3, pings)
 
+        prefs.setKeepAliveEnabled(true)
         repeat(2) {
             keepAlive.onForegroundChanged(false)
             val before = pings
@@ -1909,6 +2056,330 @@ class ConnectionAndStoresTest {
             val afterClear = host.receivedClientMessages.filterIsInstance<ClientMessage.Attach>().associateBy { it.request.session }
             assertEquals(ControlMode.IfFree, afterClear.getValue("sYou").request.control)
             assertEquals(ControlMode.IfFree, afterClear.getValue("sRelease").request.control)
+        } finally {
+            client.disconnect()
+            client.close()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun missionSlotSwitchAndSplitPaneSwitchImmediatelyDetachPreviousTerminalAndPreserveDraft(): Unit = runBlocking {
+        val scope = testScope()
+        val host = FakeRunnerHost()
+        val dialer = object : WebSocketDialer {
+            override suspend fun connect(request: WebSocketDialRequest) =
+                WebSocketDialResult.Connected(host.acceptConnection(scope))
+        }
+        val routes = listOf(RouteTarget.Direct(RouteKind.Lan, DirectEndpoint("192.168.1.42", 41920)))
+        val keys = pairKeysFor(host)
+        val client = HostClient(host.fingerprint, dialer, scope, closeSettleTimeoutMs = 50L)
+        val store = HostStore(host.fingerprint, scope, viewportDebounceMs = 40L)
+        try {
+            store.bindClient(client)
+            client.connect(routes, keys).getOrThrow()
+            waitUntil { store.connectionState.value is HostConnectionState.Connected }
+            val server = host.activeServerSessions.single()
+
+            // 1. Open Mission Agent A, attach with Take control, and write an unsent draft.
+            val agentA = store.openTerminal("agent-a")
+            agentA.viewport(Grid(44, 28, 9, 18))
+            agentA.attach()
+            waitUntil { store.terminals.value["agent-a"]?.attached == true }
+            server.sendMessage(
+                HostMessage.ResizedPush(
+                    Resized("agent-a", seq = 1L, cols = 44, rows = 28, cellWidth = 9, cellHeight = 18, controller = Controller.You),
+                ),
+            )
+            waitUntil { store.terminals.value["agent-a"]?.controller == Controller.You }
+            store.updateDraft("agent-a", "unsent mission agent draft")
+
+            // 2. Switch Agent A -> Agent B: Agent A detaches immediately while draft survives, then Agent B attaches.
+            val selectedAfterB = switchMissionAgentSession("agent-a", "agent-b", store)
+            assertEquals("agent-b", selectedAfterB)
+            waitUntil { host.receivedClientMessages.any { it is ClientMessage.Detach && it.request.session == "agent-a" } }
+            assertEquals(false, store.terminals.value["agent-a"]?.attached)
+            assertEquals(Controller.None, store.terminals.value["agent-a"]?.controller)
+            assertEquals("unsent mission agent draft", store.terminals.value["agent-a"]?.draftText)
+            assertFalse("agent-a" in store.attachedTerminalIds())
+
+            val agentB = store.openTerminal("agent-b")
+            agentB.viewport(Grid(44, 28, 9, 18))
+            agentB.attach()
+            waitUntil { store.terminals.value["agent-b"]?.attached == true }
+            assertEquals(listOf("agent-b"), store.attachedTerminalIds())
+
+            // 3. Switch Agent B -> Feed: Agent B detaches immediately too.
+            val selectedAfterFeed = switchMissionAgentSession("agent-b", null, store)
+            assertNull(selectedAfterFeed)
+            waitUntil { host.receivedClientMessages.any { it is ClientMessage.Detach && it.request.session == "agent-b" } }
+            assertTrue(store.attachedTerminalIds().isEmpty())
+
+            // 4. Split-tab pane switch parity (TerminalScreen.switchTo via AppRouter.replaceTop):
+            val router = AppRouter(hasPairedComputers = true, hasSkippedOnboarding = true)
+            val pane1Dest = Destination.Terminal(host.fingerprint, "pane-1", tabId = "tab-1")
+            router.navigate(pane1Dest)
+            val pane1 = store.openTerminal("pane-1")
+            pane1.viewport(Grid(44, 28, 9, 18))
+            pane1.attach()
+            waitUntil { store.terminals.value["pane-1"]?.attached == true }
+            store.updateDraft("pane-1", "pane-1 draft")
+
+            // Activity recreation keeps same destination -> must NOT release pane-1.
+            assertTrue(pane1Dest.isSameSession(router.state.value.current))
+
+            // Replacing top with pane-2 ends pane-1's session -> releases pane-1 immediately while keeping draft.
+            router.replaceTop(pane1Dest.copy(sessionId = "pane-2"))
+            assertFalse(pane1Dest.isSameSession(router.state.value.current))
+            store.releaseTerminal("pane-1")
+            waitUntil { host.receivedClientMessages.any { it is ClientMessage.Detach && it.request.session == "pane-1" } }
+            assertEquals("pane-1 draft", store.terminals.value["pane-1"]?.draftText)
+        } finally {
+            client.disconnect()
+            client.close()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun rapidMissionSlotReopenWithDelayedOldDetachAndImmediateResizedKeepsSessionAttachedAndControlled(): Unit = runBlocking {
+        val scope = testScope()
+        val host = FakeRunnerHost()
+        val dialer = object : WebSocketDialer {
+            override suspend fun connect(request: WebSocketDialRequest) =
+                WebSocketDialResult.Connected(host.acceptConnection(scope))
+        }
+        val routes = listOf(RouteTarget.Direct(RouteKind.Lan, DirectEndpoint("192.168.1.42", 41920)))
+        val keys = pairKeysFor(host)
+        val client = HostClient(host.fingerprint, dialer, scope, closeSettleTimeoutMs = 50L)
+        val store = HostStore(host.fingerprint, scope, viewportDebounceMs = 40L)
+        try {
+            store.bindClient(client)
+            client.connect(routes, keys).getOrThrow()
+            waitUntil { store.connectionState.value is HostConnectionState.Connected }
+            val server = host.activeServerSessions.single()
+
+            // Initial attach of Agent A.
+            var terminal = store.openTerminal("agent-a")
+            terminal.viewport(Grid(44, 28, 9, 18))
+            terminal.attach()
+            waitUntil { store.terminals.value["agent-a"]?.attached == true }
+            server.sendMessage(
+                HostMessage.ResizedPush(
+                    Resized("agent-a", seq = 1L, cols = 44, rows = 28, cellWidth = 9, cellHeight = 18, controller = Controller.You),
+                ),
+            )
+            waitUntil { terminal.interactive }
+            store.updateDraft("agent-a", "keep across rapid toggle")
+
+            // Hammer rapid A -> Feed -> A cycles where the old Detach reply is delayed until AFTER
+            // the new Attach arrives, stale pre-detach frames arrive before old Detach ack, and fresh
+            // Resized arrives immediately around the new Attach Result (alternating before/after).
+            repeat(12) { round ->
+                val detachSeen = CompletableDeferred<Long>()
+                val allowDetachReply = CompletableDeferred<Unit>()
+                val detachReplySent = CompletableDeferred<Unit>()
+                val baseSeq = (round + 1) * 100L
+                val sendResizedBeforeAttachResult = round % 2 == 0
+
+                host.onClientMessage = { msg, reply ->
+                    when (msg) {
+                        is ClientMessage.Detach -> {
+                            detachSeen.complete(msg.request.id)
+                            scope.launch {
+                                allowDetachReply.await()
+                                // Stale pushes arriving before old Detach ack MUST be dropped!
+                                server.sendMessage(
+                                    HostMessage.OutputPush(
+                                        Output("agent-a", seq = baseSeq - 1L, data = TerminalBytes("stale".toByteArray())),
+                                    ),
+                                )
+                                server.sendMessage(
+                                    HostMessage.ResizedPush(
+                                        Resized("agent-a", seq = baseSeq - 1L, cols = 120, rows = 40, cellWidth = 9, cellHeight = 18, controller = Controller.Desktop),
+                                    ),
+                                )
+                                server.sendMessage(HostMessage.Result(ResultMessage(msg.request.id, JsonNull)))
+                                detachReplySent.complete(Unit)
+                            }
+                        }
+                        is ClientMessage.Attach -> {
+                            scope.launch {
+                                // Ensure old Detach has been sent and release it right as new Attach runs.
+                                detachSeen.await()
+                                allowDetachReply.complete(Unit)
+                                detachReplySent.await()
+                                server.sendMessage(
+                                    HostMessage.SnapshotPush(
+                                        Snapshot(
+                                            "agent-a",
+                                            seq = baseSeq,
+                                            cols = 44,
+                                            rows = 28,
+                                            data = TerminalBytes("round-$round".toByteArray()),
+                                            more = false,
+                                        ),
+                                    ),
+                                )
+                                if (sendResizedBeforeAttachResult) {
+                                    server.sendMessage(
+                                        HostMessage.ResizedPush(
+                                            Resized("agent-a", seq = baseSeq + 1L, cols = 44, rows = 28, cellWidth = 9, cellHeight = 18, controller = Controller.You),
+                                        ),
+                                    )
+                                    server.sendMessage(
+                                        HostMessage.Result(ResultMessage(msg.request.id, CompanionJson.parseToJsonElement("""{"resumed":false}"""))),
+                                    )
+                                } else {
+                                    server.sendMessage(
+                                        HostMessage.Result(ResultMessage(msg.request.id, CompanionJson.parseToJsonElement("""{"resumed":false}"""))),
+                                    )
+                                    server.sendMessage(
+                                        HostMessage.ResizedPush(
+                                            Resized("agent-a", seq = baseSeq + 1L, cols = 44, rows = 28, cellWidth = 9, cellHeight = 18, controller = Controller.You),
+                                        ),
+                                    )
+                                }
+                            }
+                        }
+                        else -> msg.requestId()?.let { id -> reply(HostMessage.Result(ResultMessage(id, JsonNull))) }
+                    }
+                }
+
+                // Rapid A -> Feed (starts delayed old Detach) then immediately Feed -> A (new Attach).
+                assertNull(switchMissionAgentSession("agent-a", null, store))
+                detachSeen.await()
+                val reopened = store.openTerminal("agent-a")
+                reopened.viewport(Grid(44, 28, 9, 18))
+                reopened.attach()
+                terminal = reopened
+
+                waitUntil {
+                    val st = store.terminals.value["agent-a"]
+                    st != null && st.attached && st.controller == Controller.You && st.lastSeq == baseSeq + 1L && terminal.interactive
+                }
+                // Give any delayed old Detach continuation a chance to run and verify it NEVER clobbers state.
+                delay(15)
+                val settled = store.terminals.value["agent-a"]!!
+                assertTrue("Round $round must stay attached", settled.attached)
+                assertEquals("Round $round must preserve Controller.You", Controller.You, settled.controller)
+                assertTrue("Round $round must stay interactive", terminal.interactive)
+                assertEquals("keep across rapid toggle", settled.draftText)
+            }
+        } finally {
+            client.disconnect()
+            client.close()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun foregroundLifecycleTrackerIgnoresConfigChangesAndOnlyFiresOnTrueBackground(): Unit {
+        var foregroundCount = 0
+        var backgroundCount = 0
+        val tracker = ForegroundLifecycleTracker(
+            onEnterForeground = { foregroundCount++ },
+            onEnterBackground = { backgroundCount++ },
+        )
+
+        // Cold launch enters foreground once.
+        tracker.onActivityStarted()
+        assertEquals(1, foregroundCount)
+        assertEquals(0, backgroundCount)
+
+        // Configuration change (rotation / dark-mode / font-scale): old Activity stops with isChangingConfigurations=true,
+        // new Activity starts -> neither background nor duplicate foreground fires!
+        tracker.onActivityStopped(isChangingConfigurations = true)
+        assertEquals(1, foregroundCount)
+        assertEquals(0, backgroundCount)
+        tracker.onActivityStarted()
+        assertEquals(1, foregroundCount)
+        assertEquals(0, backgroundCount)
+
+        // Secondary Activity starts/stops on top while MainActivity stays or transitions -> no premature background.
+        tracker.onActivityStarted()
+        tracker.onActivityStopped(isChangingConfigurations = false)
+        assertEquals(1, foregroundCount)
+        assertEquals(0, backgroundCount)
+
+        // True background (last started Activity stops without config change) -> fires background once.
+        tracker.onActivityStopped(isChangingConfigurations = false)
+        assertEquals(1, foregroundCount)
+        assertEquals(1, backgroundCount)
+
+        // Return from true background -> enters foreground again.
+        tracker.onActivityStarted()
+        assertEquals(2, foregroundCount)
+        assertEquals(1, backgroundCount)
+    }
+
+    @Test
+    fun hostStorePreservesFeedGoalAcrossLoadOlderFeedAndSendsDismissReopenQuestionRpcs(): Unit = runBlocking {
+        val scope = testScope()
+        val host = FakeRunnerHost()
+        host.onClientMessage = { msg, reply ->
+            when (msg) {
+                is ClientMessage.Feed -> {
+                    val page = if (msg.request.before == null) {
+                        FeedPage(
+                            entries = listOf(
+                                FeedEntry("e2", "2026-10-20T09:02:00Z", "coder", emptyList(), FeedContent.Message("latest")),
+                            ),
+                            before = "e2",
+                            goal = "  Ship parity cleanly  ",
+                        )
+                    } else {
+                        FeedPage(
+                            entries = listOf(
+                                FeedEntry("e1", "2026-10-20T09:01:00Z", "system", emptyList(), FeedContent.Signal("mission_start", kotlinx.serialization.json.buildJsonObject {})),
+                            ),
+                            before = null,
+                            goal = null,
+                        )
+                    }
+                    reply(HostMessage.Result(ResultMessage(msg.request.id, CompanionJson.encodeToJsonElement(page))))
+                }
+                else -> msg.requestId()?.let { id -> reply(HostMessage.Result(ResultMessage(id, JsonNull))) }
+            }
+        }
+        val dialer = object : WebSocketDialer {
+            override suspend fun connect(request: WebSocketDialRequest) =
+                WebSocketDialResult.Connected(host.acceptConnection(scope))
+        }
+        val routes = listOf(RouteTarget.Direct(RouteKind.Lan, DirectEndpoint("192.168.1.42", 41920)))
+        val keys = pairKeysFor(host)
+        val client = HostClient(host.fingerprint, dialer, scope, closeSettleTimeoutMs = 50L)
+        val store = HostStore(host.fingerprint, scope)
+        try {
+            store.bindClient(client)
+            client.connect(routes, keys).getOrThrow()
+
+            // Initial page populates trimmed goal and hasServerGoal=true.
+            store.loadFeedPage("m1").getOrThrow()
+            assertEquals("Ship parity cleanly", store.feeds.value["m1"]?.goal)
+            assertEquals(true, store.feeds.value["m1"]?.hasServerGoal)
+
+            // loadOlderFeed (before != null, page.goal == null) MUST NOT clobber goal or hasServerGoal!
+            store.loadOlderFeed("m1").getOrThrow()
+            assertEquals("Ship parity cleanly", store.feeds.value["m1"]?.goal)
+            assertEquals(true, store.feeds.value["m1"]?.hasServerGoal)
+            assertEquals(listOf("e1", "e2"), store.feeds.value["m1"]?.entries?.map { it.id })
+
+            // dismissQuestion & reopenQuestion wire requests
+            store.dismissQuestion("m1", "q-1").getOrThrow()
+            store.reopenQuestion("m1", "q-1").getOrThrow()
+            assertTrue(
+                host.receivedClientMessages.any {
+                    it is ClientMessage.Action && it.request is ActionRequest.DismissQuestion &&
+                        it.request.mission == "m1" && it.request.question == "q-1"
+                },
+            )
+            assertTrue(
+                host.receivedClientMessages.any {
+                    it is ClientMessage.Action && it.request is ActionRequest.ReopenQuestion &&
+                        it.request.mission == "m1" && it.request.question == "q-1"
+                },
+            )
         } finally {
             client.disconnect()
             client.close()

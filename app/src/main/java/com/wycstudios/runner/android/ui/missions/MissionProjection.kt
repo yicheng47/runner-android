@@ -1,5 +1,7 @@
 package com.wycstudios.runner.android.ui.missions
 
+import android.content.Context
+import com.wycstudios.runner.android.R
 import com.wycstudios.runner.android.models.companion.Ask
 import com.wycstudios.runner.android.models.companion.Checkout
 import com.wycstudios.runner.android.models.companion.FeedContent
@@ -8,21 +10,326 @@ import com.wycstudios.runner.android.models.companion.Mission
 import com.wycstudios.runner.android.models.companion.MissionPhase
 import com.wycstudios.runner.android.models.companion.MissionState
 import com.wycstudios.runner.android.models.companion.Overview
+import com.wycstudios.runner.android.models.companion.QuestionOutcome
+import com.wycstudios.runner.android.models.companion.QuestionUpdateStatus
 import com.wycstudios.runner.android.models.companion.Session
 import com.wycstudios.runner.android.models.companion.Status
 import com.wycstudios.runner.android.stores.MissionFeedState
+import com.wycstudios.runner.android.ui.i18n.AppLocale
+import com.wycstudios.runner.android.ui.i18n.SupportedLanguage
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
-import java.time.Instant
 import java.time.ZoneId
-import java.time.format.DateTimeFormatter
+
+data class MissionStrings(
+    val endedMissionTitle: String = "Ended mission",
+    val loadingMissionTitle: String = "Loading mission…",
+    val unavailableMissionTitle: String = "Mission unavailable",
+    val you: String = "you",
+    val crew: String = "Crew",
+    val messageCrewPlaceholder: String = "Message the crew",
+    val messageTargetsPlaceholder: (String) -> String = { "Message $it" },
+    val statusNeedsYou: String = "Needs you",
+    val statusWorking: String = "Working",
+    val statusStarting: String = "Starting",
+    val statusIdle: String = "Idle",
+    val statusStopped: String = "Stopped",
+    val statusError: String = "Error",
+    val agentsCount: (Int) -> String = { if (it == 1) "1 agent" else "$it agents" },
+    val asksWaitingCount: (Int) -> String = { if (it == 1) "1 ask waiting" else "$it asks waiting" },
+    val needsYouCount: (Int) -> String = { "$it needs you" },
+    val signalStarted: String = "Mission started",
+    val signalStopped: String = "Mission stopped",
+    val signalResumed: String = "Mission resumed",
+    val signalRoleJoined: (String) -> String = { "$it joined the crew" },
+    val signalRoleRemoved: (String) -> String = { "$it left the crew" },
+    val signalSlotRestarted: (String) -> String = { "$it restarted" },
+    val signalEntryTooLarge: String = "This feed entry is too large to send. View it on the host.",
+    val signalQuestionUpdate: (String) -> String = { "Question update ($it)" },
+    val signalRejectedAnswer: (String, String) -> String = { sender, answer -> "$sender answer: $answer" },
+) {
+    companion object {
+        fun fromContext(context: Context): MissionStrings {
+            val res = context.resources
+            return MissionStrings(
+                endedMissionTitle = context.getString(R.string.mission_ended_title),
+                loadingMissionTitle = context.getString(R.string.mission_loading_title),
+                unavailableMissionTitle = context.getString(R.string.mission_unavailable_title),
+                you = context.getString(R.string.common_you),
+                crew = context.getString(R.string.mission_recipient_crew),
+                messageCrewPlaceholder = context.getString(R.string.mission_composer_placeholder_crew),
+                messageTargetsPlaceholder = { targets ->
+                    context.getString(R.string.mission_composer_placeholder_targets, targets)
+                },
+                statusNeedsYou = context.getString(R.string.status_needs_you),
+                statusWorking = context.getString(R.string.status_working),
+                statusStarting = context.getString(R.string.status_starting),
+                statusIdle = context.getString(R.string.status_idle),
+                statusStopped = context.getString(R.string.status_stopped),
+                statusError = context.getString(R.string.status_error),
+                agentsCount = { count -> res.getQuantityString(R.plurals.mission_agents_count, count, count) },
+                asksWaitingCount = { count -> res.getQuantityString(R.plurals.mission_asks_waiting_count, count, count) },
+                needsYouCount = { count -> context.getString(R.string.mission_switcher_needs_you_count, count) },
+                signalStarted = context.getString(R.string.mission_signal_started),
+                signalStopped = context.getString(R.string.mission_signal_stopped),
+                signalResumed = context.getString(R.string.mission_signal_resumed),
+                signalRoleJoined = { handle -> context.getString(R.string.mission_signal_role_joined, handle) },
+                signalRoleRemoved = { handle -> context.getString(R.string.mission_signal_role_removed, handle) },
+                signalSlotRestarted = { handle -> context.getString(R.string.mission_signal_slot_restarted, handle) },
+                signalEntryTooLarge = context.getString(R.string.mission_signal_entry_too_large),
+                signalQuestionUpdate = { raw -> context.getString(R.string.mission_signal_question_update, raw) },
+                signalRejectedAnswer = { sender, answer ->
+                    context.getString(R.string.mission_signal_rejected_answer, sender, answer)
+                },
+            )
+        }
+    }
+}
 
 sealed interface MissionViewMode {
     data object Feed : MissionViewMode
     data class Agent(val sessionId: String) : MissionViewMode
+}
+
+enum class QuestionMutation {
+    Answering,
+    Dismissing,
+    Reopening,
+}
+
+sealed class ServerQuestionSignature {
+    data class Loaded(
+        val lastEntryId: String?,
+        val resolvedOutcome: ResolvedQuestionOutcome?,
+    ) : ServerQuestionSignature()
+
+    data class OffPage(
+        val lastEntryId: String?,
+        val resolvedOutcome: ResolvedQuestionOutcome?,
+        val inOverviewAsks: Boolean,
+    ) : ServerQuestionSignature()
+}
+
+sealed class QuestionOptimisticOverride {
+    data class Resolved(val outcome: ResolvedQuestionOutcome) : QuestionOptimisticOverride()
+    data object Reopened : QuestionOptimisticOverride()
+}
+
+data class PendingOptimisticOverride(
+    val override: QuestionOptimisticOverride,
+    val baseline: ServerQuestionSignature?,
+)
+
+data class QuestionMutationState(
+    val inFlight: Map<String, QuestionMutation> = emptyMap(),
+    val inFlightBaselines: Map<String, ServerQuestionSignature?> = emptyMap(),
+    val optimisticOverrides: Map<String, PendingOptimisticOverride> = emptyMap(),
+) {
+    fun begin(
+        questionId: String,
+        mutation: QuestionMutation,
+        serverSignatures: Map<String, ServerQuestionSignature>,
+    ): QuestionMutationState? {
+        if (questionId in inFlight) return null
+        return copy(
+            inFlight = inFlight + (questionId to mutation),
+            inFlightBaselines = inFlightBaselines + (questionId to serverSignatures[questionId]),
+        )
+    }
+
+    fun completeSuccess(
+        questionId: String,
+        override: QuestionOptimisticOverride,
+        currentServerSignatures: Map<String, ServerQuestionSignature>,
+    ): QuestionMutationState {
+        val hasBaseline = questionId in inFlightBaselines
+        val baseline = inFlightBaselines[questionId]
+        val serverAlreadyAdvanced = hasBaseline && currentServerSignatures[questionId] != baseline
+        val nextOverrides = if (serverAlreadyAdvanced) {
+            optimisticOverrides - questionId
+        } else {
+            optimisticOverrides + (questionId to PendingOptimisticOverride(override, baseline))
+        }
+        return copy(
+            inFlight = inFlight - questionId,
+            inFlightBaselines = inFlightBaselines - questionId,
+            optimisticOverrides = nextOverrides,
+        ).reconcile(currentServerSignatures)
+    }
+
+    fun completeFailure(
+        questionId: String,
+        currentServerSignatures: Map<String, ServerQuestionSignature>,
+    ): QuestionMutationState = copy(
+        inFlight = inFlight - questionId,
+        inFlightBaselines = inFlightBaselines - questionId,
+    ).reconcile(currentServerSignatures)
+
+    fun reconcile(currentServerSignatures: Map<String, ServerQuestionSignature>): QuestionMutationState {
+        if (optimisticOverrides.isEmpty()) return this
+        val retained = optimisticOverrides.filter { (qid, entry) ->
+            currentServerSignatures[qid] == entry.baseline
+        }
+        return if (retained.size == optimisticOverrides.size) this else copy(optimisticOverrides = retained)
+    }
+
+    fun activeResolvedOutcomes(
+        currentServerSignatures: Map<String, ServerQuestionSignature>,
+    ): Map<String, ResolvedQuestionOutcome> = buildMap {
+        for ((qid, entry) in optimisticOverrides) {
+            if (currentServerSignatures[qid] == entry.baseline && entry.override is QuestionOptimisticOverride.Resolved) {
+                put(qid, entry.override.outcome)
+            }
+        }
+    }
+
+    fun activeReopenedIds(
+        currentServerSignatures: Map<String, ServerQuestionSignature>,
+    ): Set<String> = buildSet {
+        for ((qid, entry) in optimisticOverrides) {
+            if (currentServerSignatures[qid] == entry.baseline && entry.override is QuestionOptimisticOverride.Reopened) {
+                add(qid)
+            }
+        }
+    }
+}
+
+class MissionQuestionActionRunner(
+    private val currentServerSignatures: () -> Map<String, ServerQuestionSignature>,
+    private val answerRpc: suspend (questionId: String, choice: String) -> Result<Unit>,
+    private val dismissRpc: suspend (questionId: String) -> Result<Unit>,
+    private val reopenRpc: suspend (questionId: String) -> Result<Unit>,
+    private val clearReplyDraft: (questionId: String) -> Unit = {},
+    private val onRefresh: () -> Unit = {},
+    private val onError: (String) -> Unit = {},
+    private val defaultAnswerError: () -> String = { "Failed to answer ask." },
+    private val defaultDismissError: () -> String = { "Failed to dismiss question." },
+    private val defaultReopenError: () -> String = { "Failed to reopen question." },
+) {
+    private val lock = Any()
+    private val _state = MutableStateFlow(QuestionMutationState())
+    val state: StateFlow<QuestionMutationState> = _state.asStateFlow()
+
+    fun reconcile(signatures: Map<String, ServerQuestionSignature> = currentServerSignatures()) {
+        synchronized(lock) {
+            _state.value = _state.value.reconcile(signatures)
+        }
+    }
+
+    suspend fun answer(questionId: String, answerText: String, canAnswer: Boolean = true): Boolean {
+        if (!canAnswer || answerText.isBlank()) return false
+        if (!tryBegin(questionId, QuestionMutation.Answering)) return false
+        return try {
+            answerRpc(questionId, answerText)
+                .onSuccess {
+                    finishSuccess(
+                        questionId,
+                        QuestionOptimisticOverride.Resolved(ResolvedQuestionOutcome.Answered(choice = answerText)),
+                    )
+                    clearReplyDraft(questionId)
+                    onRefresh()
+                }
+                .onFailure { err ->
+                    finishFailure(questionId)
+                    onError(err.message ?: defaultAnswerError())
+                    onRefresh()
+                }
+            true
+        } catch (err: Throwable) {
+            finishFailure(questionId)
+            throw err
+        }
+    }
+
+    suspend fun dismiss(questionId: String, canDismiss: Boolean = true): Boolean {
+        if (!canDismiss) return false
+        if (!tryBegin(questionId, QuestionMutation.Dismissing)) return false
+        return try {
+            dismissRpc(questionId)
+                .onSuccess {
+                    finishSuccess(
+                        questionId,
+                        QuestionOptimisticOverride.Resolved(ResolvedQuestionOutcome.Dismissed),
+                    )
+                    onRefresh()
+                }
+                .onFailure { err ->
+                    finishFailure(questionId)
+                    onError(err.message ?: defaultDismissError())
+                    onRefresh()
+                }
+            true
+        } catch (err: Throwable) {
+            finishFailure(questionId)
+            throw err
+        }
+    }
+
+    suspend fun reopen(questionId: String, canReopen: Boolean = true): Boolean {
+        if (!canReopen) return false
+        if (!tryBegin(questionId, QuestionMutation.Reopening)) return false
+        return try {
+            reopenRpc(questionId)
+                .onSuccess {
+                    finishSuccess(questionId, QuestionOptimisticOverride.Reopened)
+                    onRefresh()
+                }
+                .onFailure { err ->
+                    finishFailure(questionId)
+                    onError(err.message ?: defaultReopenError())
+                    onRefresh()
+                }
+            true
+        } catch (err: Throwable) {
+            finishFailure(questionId)
+            throw err
+        }
+    }
+
+    private fun tryBegin(questionId: String, mutation: QuestionMutation): Boolean = synchronized(lock) {
+        val next = _state.value.begin(questionId, mutation, currentServerSignatures()) ?: return false
+        _state.value = next
+        true
+    }
+
+    private fun finishSuccess(questionId: String, override: QuestionOptimisticOverride) = synchronized(lock) {
+        _state.value = _state.value.completeSuccess(questionId, override, currentServerSignatures())
+    }
+
+    private fun finishFailure(questionId: String) = synchronized(lock) {
+        _state.value = _state.value.completeFailure(questionId, currentServerSignatures())
+    }
+}
+
+sealed class ResolvedQuestionOutcome {
+    data class Answered(
+        val choice: String,
+        val note: String? = null,
+    ) : ResolvedQuestionOutcome() {
+        val formattedText: String
+            get() = MissionProjector.formatAnswerText(choice, note)
+    }
+
+    data object Dismissed : ResolvedQuestionOutcome()
+
+    data class Withdrawn(
+        val reason: String,
+    ) : ResolvedQuestionOutcome()
+
+    data class Replaced(
+        val replacementQuestionId: String,
+        val reason: String,
+    ) : ResolvedQuestionOutcome()
+
+    data class Unknown(
+        val rawKind: String? = null,
+    ) : ResolvedQuestionOutcome()
 }
 
 data class MissionPresentation(
@@ -62,6 +369,7 @@ data class MissionPresentation(
             lastKnownMission: Mission? = null,
             confirmedAbsent: Boolean = false,
             refreshFailed: Boolean = false,
+            strings: MissionStrings = MissionStrings(),
         ): MissionPresentation {
             val hasSeenLive = lastKnownMission != null
             val isEnded = overviewLoaded && mission == null && (hasSeenLive || confirmedAbsent)
@@ -71,9 +379,9 @@ data class MissionPresentation(
             val title = mission?.title?.ifBlank { null }
                 ?: lastKnownMission?.title?.ifBlank { null }
                 ?: when {
-                    isEnded -> "Ended mission"
-                    isLoading -> "Loading mission…"
-                    else -> "Mission unavailable"
+                    isEnded -> strings.endedMissionTitle
+                    isLoading -> strings.loadingMissionTitle
+                    else -> strings.unavailableMissionTitle
                 }
             val stateLabel = when {
                 isEnded -> "ended"
@@ -112,6 +420,7 @@ data class MissionSwitcherProjection(
     val feedSelected: Boolean,
     val feedSubtitle: String,
     val feedHasPendingAsk: Boolean,
+    val pendingAskCount: Int,
     val members: List<MissionMemberOption>,
     val activeMember: MissionMemberOption?,
     val otherViewNeedsYou: Boolean,
@@ -119,12 +428,14 @@ data class MissionSwitcherProjection(
     val headerUnread: Boolean,
 )
 
-data class DockedAskItem(
+data class PendingAskSummary(
     val questionId: String,
     val from: String,
     val prompt: String,
     val choices: List<String>?,
     val timestampLabel: String?,
+    val isOffPage: Boolean,
+    val rowKey: String?,
 )
 
 sealed class MissionFeedRow {
@@ -142,15 +453,13 @@ sealed class MissionFeedRow {
         val isGoal: Boolean = false,
     ) : MissionFeedRow()
 
-    data class AnswerRow(
+    data class PendingAskRow(
         override val key: String,
         val entryId: String,
         val from: String,
-        val isHuman: Boolean,
         val questionId: String,
-        val askerHandle: String?,
-        val promptPreview: String?,
-        val text: String,
+        val prompt: String,
+        val choices: List<String>?,
         val timestampLabel: String,
     ) : MissionFeedRow()
 
@@ -160,7 +469,21 @@ sealed class MissionFeedRow {
         val from: String,
         val questionId: String,
         val prompt: String,
-        val answerText: String,
+        val outcome: ResolvedQuestionOutcome,
+        val timestampLabel: String,
+    ) : MissionFeedRow()
+
+    data class AnswerRow(
+        override val key: String,
+        val entryId: String,
+        val from: String,
+        val isHuman: Boolean,
+        val questionId: String,
+        val askerHandle: String?,
+        val promptPreview: String?,
+        val choice: String,
+        val note: String?,
+        val text: String,
         val timestampLabel: String,
     ) : MissionFeedRow()
 
@@ -183,55 +506,233 @@ sealed class MissionFeedRow {
 
 data class MissionFeedProjection(
     val rows: List<MissionFeedRow>,
-    val dockedAsks: List<DockedAskItem>,
+    val pendingAsks: List<PendingAskSummary>,
+    val questionRowKeys: Map<String, String>,
     val hasOlderHistory: Boolean,
+    val serverResolvedQuestionIds: Set<String> = emptySet(),
+    val serverPendingQuestionIds: Set<String> = emptySet(),
+    val serverQuestionSignatures: Map<String, ServerQuestionSignature> = emptyMap(),
 )
 
 object MissionProjector {
 
-    private val TIME_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("H:mm")
+    private sealed class FoldedState {
+        data object Pending : FoldedState()
+        data class Resolved(val outcome: ResolvedQuestionOutcome) : FoldedState()
+    }
+
+    fun formatAnswerText(choice: String, note: String?): String {
+        val trimmedNote = note?.trim()?.takeIf { it.isNotEmpty() }
+        return if (trimmedNote != null) "$choice — $trimmedNote" else choice
+    }
+
+    fun serverQuestionSignatures(
+        mission: Mission?,
+        feedState: MissionFeedState?,
+    ): Map<String, ServerQuestionSignature> = foldQuestionLifecycle(mission, feedState).serverSignatures
+
+    private data class FoldedLifecycle(
+        val loadedAskEntries: Map<String, FeedEntry>,
+        val rawFoldedState: Map<String, FoldedState>,
+        val standaloneUpdates: Map<String, Pair<FeedEntry, ResolvedQuestionOutcome>>,
+        val closedQuestions: Set<String>,
+        val serverSignatures: Map<String, ServerQuestionSignature>,
+    )
+
+    private fun foldQuestionLifecycle(
+        mission: Mission?,
+        feedState: MissionFeedState?,
+    ): FoldedLifecycle {
+        val entries = feedState?.entries.orEmpty()
+        val missionAsksByQuestion = mission?.asks.orEmpty().associateBy { it.question }
+        val loadedAskEntries = LinkedHashMap<String, FeedEntry>()
+        val rawFoldedState = LinkedHashMap<String, FoldedState>()
+        val standaloneUpdates = LinkedHashMap<String, Pair<FeedEntry, ResolvedQuestionOutcome>>()
+        val closedQuestions = HashSet<String>()
+        val lastFeedEntryIdByQuestion = LinkedHashMap<String, String>()
+
+        for (entry in entries) {
+            when (val content = entry.content) {
+                is FeedContent.Ask -> {
+                    loadedAskEntries[content.question] = entry
+                    standaloneUpdates.remove(content.question)
+                    lastFeedEntryIdByQuestion[content.question] = entry.id
+                    val wireOutcome = content.outcome
+                    if (wireOutcome == null) {
+                        rawFoldedState[content.question] = FoldedState.Pending
+                        closedQuestions.remove(content.question)
+                    } else {
+                        rawFoldedState[content.question] = FoldedState.Resolved(mapWireOutcome(wireOutcome))
+                        closedQuestions.add(content.question)
+                    }
+                    val replacedId = content.replaces?.takeIf { it.isNotBlank() }
+                    if (replacedId != null) {
+                        val replacedOutcome = ResolvedQuestionOutcome.Replaced(
+                            replacementQuestionId = content.question,
+                            reason = content.reason.orEmpty(),
+                        )
+                        if (replacedId in loadedAskEntries) {
+                            rawFoldedState[replacedId] = FoldedState.Resolved(replacedOutcome)
+                        }
+                        lastFeedEntryIdByQuestion[replacedId] = entry.id
+                        closedQuestions.add(replacedId)
+                    }
+                }
+
+                is FeedContent.Answer -> {
+                    if (entry.from == "human") {
+                        val outcome = ResolvedQuestionOutcome.Answered(choice = content.text, note = content.note)
+                        if (content.question in loadedAskEntries) {
+                            rawFoldedState[content.question] = FoldedState.Resolved(outcome)
+                        }
+                        standaloneUpdates.remove(content.question)
+                        lastFeedEntryIdByQuestion[content.question] = entry.id
+                        closedQuestions.add(content.question)
+                    }
+                }
+
+                is FeedContent.QuestionUpdate -> {
+                    when (content.status) {
+                        QuestionUpdateStatus.Dismissed -> {
+                            val outcome = ResolvedQuestionOutcome.Dismissed
+                            if (content.question in loadedAskEntries) {
+                                rawFoldedState[content.question] = FoldedState.Resolved(outcome)
+                            } else {
+                                standaloneUpdates[content.question] = entry to outcome
+                            }
+                            lastFeedEntryIdByQuestion[content.question] = entry.id
+                            closedQuestions.add(content.question)
+                        }
+
+                        QuestionUpdateStatus.Withdrawn -> {
+                            val outcome = ResolvedQuestionOutcome.Withdrawn(reason = content.reason.orEmpty())
+                            if (content.question in loadedAskEntries) {
+                                rawFoldedState[content.question] = FoldedState.Resolved(outcome)
+                            } else {
+                                standaloneUpdates[content.question] = entry to outcome
+                            }
+                            lastFeedEntryIdByQuestion[content.question] = entry.id
+                            closedQuestions.add(content.question)
+                        }
+
+                        QuestionUpdateStatus.Reopened -> {
+                            if (content.question in loadedAskEntries) {
+                                rawFoldedState[content.question] = FoldedState.Pending
+                            } else {
+                                standaloneUpdates.remove(content.question)
+                            }
+                            lastFeedEntryIdByQuestion[content.question] = entry.id
+                            closedQuestions.remove(content.question)
+                        }
+
+                        is QuestionUpdateStatus.Unrecognized -> Unit
+                    }
+                }
+
+                else -> Unit
+            }
+        }
+
+        val allQuestionIds = LinkedHashSet<String>()
+        allQuestionIds.addAll(loadedAskEntries.keys)
+        allQuestionIds.addAll(standaloneUpdates.keys)
+        allQuestionIds.addAll(lastFeedEntryIdByQuestion.keys)
+        allQuestionIds.addAll(missionAsksByQuestion.keys)
+
+        val serverSignatures = LinkedHashMap<String, ServerQuestionSignature>(allQuestionIds.size)
+        for (qid in allQuestionIds) {
+            if (qid in loadedAskEntries) {
+                val folded = rawFoldedState[qid]
+                val resolved = (folded as? FoldedState.Resolved)?.outcome
+                serverSignatures[qid] = ServerQuestionSignature.Loaded(
+                    lastEntryId = lastFeedEntryIdByQuestion[qid],
+                    resolvedOutcome = resolved,
+                )
+            } else {
+                serverSignatures[qid] = ServerQuestionSignature.OffPage(
+                    lastEntryId = lastFeedEntryIdByQuestion[qid],
+                    resolvedOutcome = standaloneUpdates[qid]?.second,
+                    inOverviewAsks = qid in missionAsksByQuestion,
+                )
+            }
+        }
+
+        return FoldedLifecycle(
+            loadedAskEntries = loadedAskEntries,
+            rawFoldedState = rawFoldedState,
+            standaloneUpdates = standaloneUpdates,
+            closedQuestions = closedQuestions,
+            serverSignatures = serverSignatures,
+        )
+    }
 
     fun projectFeed(
         mission: Mission?,
         feedState: MissionFeedState?,
         sessions: Map<String, Session>? = null,
-        optimisticallyAnsweredIds: Set<String> = emptySet(),
+        optimisticallyResolvedOutcomes: Map<String, ResolvedQuestionOutcome> = emptyMap(),
+        optimisticallyReopenedIds: Set<String> = emptySet(),
+        questionMutationState: QuestionMutationState = QuestionMutationState(),
         zoneId: ZoneId = ZoneId.systemDefault(),
+        language: SupportedLanguage = SupportedLanguage.English,
+        is24Hour: Boolean = true,
+        strings: MissionStrings = MissionStrings(),
     ): MissionFeedProjection {
         val entries = feedState?.entries.orEmpty()
+        val hasOlderHistory = feedState?.beforeCursor != null
+        val missionAsksByQuestion = mission?.asks.orEmpty().associateBy { it.question }
 
-        val answersByQuestion = LinkedHashMap<String, String>()
-        val asksByQuestion = LinkedHashMap<String, FeedEntry>()
-        for (entry in entries) {
-            when (val content = entry.content) {
-                is FeedContent.Ask -> asksByQuestion[content.question] = entry
-                is FeedContent.Answer -> answersByQuestion[content.question] = content.text
-                else -> Unit
-            }
+        val normalizedServerGoal = feedState?.goal?.trim()?.takeIf { it.isNotEmpty() }
+        val hasServerGoal = feedState?.hasServerGoal == true || normalizedServerGoal != null
+
+        // Pass 1: Walk loaded entries chronologically to fold question lifecycle state.
+        val lifecycle = foldQuestionLifecycle(mission, feedState)
+        val loadedAskEntries = lifecycle.loadedAskEntries
+        val rawFoldedState = lifecycle.rawFoldedState
+        val standaloneUpdates = lifecycle.standaloneUpdates
+        val closedQuestions = lifecycle.closedQuestions
+        val serverSignatures = lifecycle.serverSignatures
+
+        val effectiveResolved = if (questionMutationState.optimisticOverrides.isEmpty()) {
+            optimisticallyResolvedOutcomes
+        } else {
+            optimisticallyResolvedOutcomes + questionMutationState.activeResolvedOutcomes(serverSignatures)
+        }
+        val effectiveReopened = if (questionMutationState.optimisticOverrides.isEmpty()) {
+            optimisticallyReopenedIds
+        } else {
+            optimisticallyReopenedIds + questionMutationState.activeReopenedIds(serverSignatures)
         }
 
-        val dockedAsks = collectDockedAsks(
-            mission = mission,
-            sessions = sessions,
-            feedEntries = entries,
-            answeredQuestionIds = answersByQuestion.keys + optimisticallyAnsweredIds,
-            asksByQuestion = asksByQuestion,
-            zoneId = zoneId,
-        )
-        val dockedIds = dockedAsks.mapTo(HashSet()) { it.questionId }
+        val serverResolvedIds = rawFoldedState.entries
+            .filter { it.value is FoldedState.Resolved }
+            .mapTo(HashSet()) { it.key }
+        val serverPendingIds = rawFoldedState.entries
+            .filter { it.value is FoldedState.Pending }
+            .mapTo(HashSet()) { it.key }
 
-        val rows = ArrayList<MissionFeedRow>(entries.size)
+        fun effectiveStateForLoadedAsk(questionId: String): FoldedState {
+            effectiveResolved[questionId]?.let { return FoldedState.Resolved(it) }
+            if (questionId in effectiveReopened) return FoldedState.Pending
+            return rawFoldedState[questionId] ?: FoldedState.Pending
+        }
+
+        // Pass 2: Emit chronological rows, folding answers/updates onto their loaded Ask and placing Goal.
+        val rows = ArrayList<MissionFeedRow>(entries.size + 1)
+        val questionRowKeys = LinkedHashMap<String, String>()
+        val loadedPendingSummaries = ArrayList<PendingAskSummary>()
+        var emittedServerGoal = false
+
         for (entry in entries) {
-            val tsLabel = formatTimestamp(entry.ts, zoneId)
+            val tsLabel = formatTimestamp(entry.ts, zoneId, language, is24Hour)
             when (val content = entry.content) {
                 is FeedContent.Message -> {
-                    val isHuman = isHumanHandle(entry.from)
                     rows.add(
                         MissionFeedRow.MessageRow(
                             key = "msg:${entry.id}",
                             entryId = entry.id,
                             from = entry.from,
-                            isHuman = isHuman,
+                            isHuman = isHumanHandle(entry.from),
                             recipients = entry.to,
                             text = content.text,
                             attachmentCount = content.attachmentCount,
@@ -241,119 +742,181 @@ object MissionProjector {
                 }
 
                 is FeedContent.Ask -> {
-                    if (content.question in dockedIds) {
-                        // Currently docked above the composer to avoid duplicate ask controls.
-                        continue
-                    }
-                    val resolvedAnswer = answersByQuestion[content.question]
-                    if (resolvedAnswer != null) {
-                        rows.add(
-                            MissionFeedRow.ResolvedAskRow(
-                                key = "ask:${entry.id}",
-                                entryId = entry.id,
-                                from = entry.from,
-                                questionId = content.question,
-                                prompt = content.prompt,
-                                answerText = resolvedAnswer,
-                                timestampLabel = tsLabel,
-                            ),
-                        )
-                    } else {
-                        // Historical ask no longer active on mission.asks and not answered in loaded slice.
-                        rows.add(
-                            MissionFeedRow.MessageRow(
-                                key = "ask_msg:${entry.id}",
-                                entryId = entry.id,
-                                from = entry.from,
-                                isHuman = false,
-                                recipients = entry.to,
-                                text = content.prompt,
-                                attachmentCount = 0,
-                                timestampLabel = tsLabel,
-                            ),
-                        )
+                    val rowKey = "ask:${entry.id}"
+                    val askerHandle = resolveAskerHandle(entry.from, content.question, missionAsksByQuestion)
+                    val choices = normalizeChoices(content.choices)
+                    questionRowKeys[content.question] = rowKey
+                    when (val state = effectiveStateForLoadedAsk(content.question)) {
+                        FoldedState.Pending -> {
+                            rows.add(
+                                MissionFeedRow.PendingAskRow(
+                                    key = rowKey,
+                                    entryId = entry.id,
+                                    from = askerHandle,
+                                    questionId = content.question,
+                                    prompt = content.prompt,
+                                    choices = choices,
+                                    timestampLabel = tsLabel,
+                                ),
+                            )
+                            loadedPendingSummaries.add(
+                                PendingAskSummary(
+                                    questionId = content.question,
+                                    from = askerHandle,
+                                    prompt = content.prompt,
+                                    choices = choices,
+                                    timestampLabel = tsLabel.ifEmpty { null },
+                                    isOffPage = false,
+                                    rowKey = rowKey,
+                                ),
+                            )
+                        }
+
+                        is FoldedState.Resolved -> {
+                            rows.add(
+                                MissionFeedRow.ResolvedAskRow(
+                                    key = rowKey,
+                                    entryId = entry.id,
+                                    from = askerHandle,
+                                    questionId = content.question,
+                                    prompt = content.prompt,
+                                    outcome = state.outcome,
+                                    timestampLabel = tsLabel,
+                                ),
+                            )
+                        }
                     }
                 }
 
                 is FeedContent.Answer -> {
-                    val askEntry = asksByQuestion[content.question]
-                    val askPrompt = (askEntry?.content as? FeedContent.Ask)?.prompt
-                    rows.add(
-                        MissionFeedRow.AnswerRow(
-                            key = "ans:${entry.id}",
-                            entryId = entry.id,
-                            from = entry.from,
-                            isHuman = isHumanHandle(entry.from),
-                            questionId = content.question,
-                            askerHandle = askEntry?.from,
-                            promptPreview = askPrompt,
-                            text = content.text,
-                            timestampLabel = tsLabel,
-                        ),
-                    )
+                    if (entry.from != "human") {
+                        val formatted = formatAnswerText(content.text, content.note)
+                        rows.add(
+                            MissionFeedRow.SignalRow(
+                                key = "sig:${entry.id}",
+                                entryId = entry.id,
+                                signalName = "answer",
+                                summary = strings.signalRejectedAnswer(formatSenderLabel(entry.from, strings), formatted),
+                                timestampLabel = tsLabel,
+                            ),
+                        )
+                    } else if (content.question !in loadedAskEntries) {
+                        // Partial-page standalone valid answer; once loadOlderFeed brings in the Ask it folds in place.
+                        val formatted = formatAnswerText(content.text, content.note)
+                        val missionAsk = missionAsksByQuestion[content.question]
+                        rows.add(
+                            MissionFeedRow.AnswerRow(
+                                key = "ans:${entry.id}",
+                                entryId = entry.id,
+                                from = entry.from,
+                                isHuman = true,
+                                questionId = content.question,
+                                askerHandle = missionAsk?.from,
+                                promptPreview = missionAsk?.prompt,
+                                choice = content.text,
+                                note = content.note?.trim()?.takeIf { it.isNotEmpty() },
+                                text = formatted,
+                                timestampLabel = tsLabel,
+                            ),
+                        )
+                    }
+                }
+
+                is FeedContent.QuestionUpdate -> {
+                    when (val status = content.status) {
+                        QuestionUpdateStatus.Reopened -> Unit
+                        QuestionUpdateStatus.Dismissed, QuestionUpdateStatus.Withdrawn -> {
+                            if (content.question !in loadedAskEntries && content.question !in effectiveReopened) {
+                                val latest = standaloneUpdates[content.question]
+                                if (latest != null && latest.first.id == entry.id) {
+                                    val rowKey = "qu:${entry.id}"
+                                    val asker = content.asker?.trim()?.takeIf { it.isNotEmpty() }
+                                        ?: missionAsksByQuestion[content.question]?.from?.trim()?.takeIf { it.isNotEmpty() }
+                                        ?: entry.from
+                                    questionRowKeys[content.question] = rowKey
+                                    rows.add(
+                                        MissionFeedRow.ResolvedAskRow(
+                                            key = rowKey,
+                                            entryId = entry.id,
+                                            from = asker,
+                                            questionId = content.question,
+                                            prompt = content.prompt.orEmpty(),
+                                            outcome = latest.second,
+                                            timestampLabel = tsLabel,
+                                        ),
+                                    )
+                                }
+                            }
+                        }
+
+                        is QuestionUpdateStatus.Unrecognized -> {
+                            rows.add(
+                                MissionFeedRow.SignalRow(
+                                    key = "sig:${entry.id}",
+                                    entryId = entry.id,
+                                    signalName = "questionUpdate",
+                                    summary = strings.signalQuestionUpdate(status.wireValue),
+                                    timestampLabel = tsLabel,
+                                ),
+                            )
+                        }
+                    }
                 }
 
                 is FeedContent.Signal -> {
-                    when (content.signal) {
-                        "mission_goal" -> {
-                            val obj = content.payload as? JsonObject
-                            val goalText = obj?.get("text")?.jsonPrimitive?.contentOrNull.orEmpty()
-                            if (goalText.isNotBlank()) {
-                                rows.add(
-                                    MissionFeedRow.MessageRow(
-                                        key = "goal:${entry.id}",
-                                        entryId = entry.id,
-                                        from = entry.from,
-                                        isHuman = isHumanHandle(entry.from),
-                                        recipients = extractSignalRecipients(obj) ?: entry.to,
-                                        text = goalText,
-                                        attachmentCount = 0,
-                                        timestampLabel = tsLabel,
-                                        isGoal = true,
-                                    ),
-                                )
-                            } else {
-                                rows.add(
-                                    MissionFeedRow.SignalRow(
-                                        key = "sig:${entry.id}",
-                                        entryId = entry.id,
-                                        signalName = content.signal,
-                                        summary = formatSignalSummary(entry, content),
-                                        timestampLabel = tsLabel,
-                                    ),
-                                )
-                            }
-                        }
-
-                        "human_said" -> {
-                            val obj = content.payload as? JsonObject
-                            val text = obj?.get("text")?.jsonPrimitive?.contentOrNull.orEmpty()
-                            if (text.isNotBlank()) {
-                                rows.add(
-                                    MissionFeedRow.MessageRow(
-                                        key = "hs:${entry.id}",
-                                        entryId = entry.id,
-                                        from = "human",
-                                        isHuman = true,
-                                        recipients = extractSignalRecipients(obj) ?: entry.to,
-                                        text = text,
-                                        attachmentCount = 0,
-                                        timestampLabel = tsLabel,
-                                    ),
-                                )
-                            }
-                        }
-
-                        else -> {
+                    if (content.signal == "mission_goal" && !hasServerGoal) {
+                        val obj = content.payload as? JsonObject
+                        val goalText = obj?.get("text")?.jsonPrimitive?.contentOrNull.orEmpty()
+                        if (goalText.isNotBlank()) {
+                            rows.add(
+                                MissionFeedRow.MessageRow(
+                                    key = "goal:${entry.id}",
+                                    entryId = entry.id,
+                                    from = entry.from,
+                                    isHuman = isHumanHandle(entry.from),
+                                    recipients = extractSignalRecipients(obj) ?: entry.to,
+                                    text = goalText,
+                                    attachmentCount = 0,
+                                    timestampLabel = tsLabel,
+                                    isGoal = true,
+                                ),
+                            )
+                        } else {
                             rows.add(
                                 MissionFeedRow.SignalRow(
                                     key = "sig:${entry.id}",
                                     entryId = entry.id,
                                     signalName = content.signal,
-                                    summary = formatSignalSummary(entry, content),
+                                    summary = formatSignalSummary(entry, content, strings),
                                     timestampLabel = tsLabel,
                                 ),
                             )
+                        }
+                    } else {
+                        rows.add(
+                            MissionFeedRow.SignalRow(
+                                key = "sig:${entry.id}",
+                                entryId = entry.id,
+                                signalName = content.signal,
+                                summary = formatSignalSummary(entry, content, strings),
+                                timestampLabel = tsLabel,
+                            ),
+                        )
+                        if (content.signal == "mission_start" && normalizedServerGoal != null && !emittedServerGoal) {
+                            rows.add(
+                                MissionFeedRow.MessageRow(
+                                    key = "mission_goal",
+                                    entryId = "mission_goal",
+                                    from = "human",
+                                    isHuman = true,
+                                    recipients = emptyList(),
+                                    text = normalizedServerGoal,
+                                    attachmentCount = 0,
+                                    timestampLabel = tsLabel,
+                                    isGoal = true,
+                                ),
+                            )
+                            emittedServerGoal = true
                         }
                     }
                 }
@@ -373,56 +936,98 @@ object MissionProjector {
             }
         }
 
-        return MissionFeedProjection(
-            rows = rows,
-            dockedAsks = dockedAsks,
-            hasOlderHistory = feedState?.beforeCursor != null,
-        )
-    }
-
-    private fun collectDockedAsks(
-        mission: Mission?,
-        sessions: Map<String, Session>?,
-        feedEntries: List<FeedEntry>,
-        answeredQuestionIds: Set<String>,
-        asksByQuestion: Map<String, FeedEntry>,
-        zoneId: ZoneId,
-    ): List<DockedAskItem> {
-        val result = LinkedHashMap<String, DockedAskItem>()
-        for (ask in mission?.asks.orEmpty()) {
-            if (ask.question in answeredQuestionIds) continue
-            val ts = asksByQuestion[ask.question]?.ts?.let { formatTimestamp(it, zoneId) }
-            result[ask.question] = DockedAskItem(
-                questionId = ask.question,
-                from = ask.from,
-                prompt = ask.prompt,
-                choices = ask.choices?.filter { it.isNotBlank() }?.takeIf { it.isNotEmpty() },
-                timestampLabel = ts,
+        if (normalizedServerGoal != null && !emittedServerGoal && !hasOlderHistory) {
+            rows.add(
+                0,
+                MissionFeedRow.MessageRow(
+                    key = "mission_goal",
+                    entryId = "mission_goal",
+                    from = "human",
+                    isHuman = true,
+                    recipients = emptyList(),
+                    text = normalizedServerGoal,
+                    attachmentCount = 0,
+                    timestampLabel = "",
+                    isGoal = true,
+                ),
             )
         }
-        val includeFeedAsks = mission == null || MissionPresentation.isMissionRunning(mission, sessions)
-        if (includeFeedAsks) {
-            for (entry in feedEntries) {
-                val content = entry.content as? FeedContent.Ask ?: continue
-                if (content.question in answeredQuestionIds || content.question in result) continue
-                result[content.question] = DockedAskItem(
-                    questionId = content.question,
-                    from = entry.from,
-                    prompt = content.prompt,
-                    choices = content.choices?.filter { it.isNotBlank() }?.takeIf { it.isNotEmpty() },
-                    timestampLabel = formatTimestamp(entry.ts, zoneId),
+
+        // Build oldest-first pendingAsks: off-page asks from mission.asks (older pages) first,
+        // followed by loaded pending asks in chronological order.
+        val pendingAsks = ArrayList<PendingAskSummary>()
+        val seenPendingIds = HashSet<String>()
+        for (ask in mission?.asks.orEmpty()) {
+            if (ask.question in loadedAskEntries) continue
+            if (ask.question in effectiveResolved) continue
+            if (ask.question in closedQuestions && ask.question !in effectiveReopened) continue
+            if (seenPendingIds.add(ask.question)) {
+                pendingAsks.add(
+                    PendingAskSummary(
+                        questionId = ask.question,
+                        from = ask.from,
+                        prompt = ask.prompt,
+                        choices = normalizeChoices(ask.choices),
+                        timestampLabel = null,
+                        isOffPage = true,
+                        rowKey = null,
+                    ),
                 )
             }
         }
-        return result.values.toList()
+        for (loaded in loadedPendingSummaries) {
+            if (seenPendingIds.add(loaded.questionId)) {
+                pendingAsks.add(loaded)
+            }
+        }
+
+        return MissionFeedProjection(
+            rows = rows,
+            pendingAsks = pendingAsks,
+            questionRowKeys = questionRowKeys,
+            hasOlderHistory = hasOlderHistory,
+            serverResolvedQuestionIds = serverResolvedIds,
+            serverPendingQuestionIds = serverPendingIds,
+            serverQuestionSignatures = serverSignatures,
+        )
     }
+
+    private fun mapWireOutcome(outcome: QuestionOutcome): ResolvedQuestionOutcome = when (outcome) {
+        is QuestionOutcome.Answered -> ResolvedQuestionOutcome.Answered(choice = outcome.choice, note = outcome.note)
+        QuestionOutcome.Dismissed -> ResolvedQuestionOutcome.Dismissed
+        is QuestionOutcome.Withdrawn -> ResolvedQuestionOutcome.Withdrawn(reason = outcome.reason)
+        is QuestionOutcome.Replaced -> ResolvedQuestionOutcome.Replaced(
+            replacementQuestionId = outcome.replacement,
+            reason = outcome.reason,
+        )
+        is QuestionOutcome.Unknown -> {
+            val rawKind = (outcome.raw as? JsonObject)?.get("kind")?.let { (it as? JsonPrimitive)?.contentOrNull }
+            ResolvedQuestionOutcome.Unknown(rawKind)
+        }
+    }
+
+    private fun resolveAskerHandle(
+        entryFrom: String,
+        questionId: String,
+        missionAsksByQuestion: Map<String, Ask>,
+    ): String {
+        if (entryFrom == "router") {
+            val fromMission = missionAsksByQuestion[questionId]?.from?.trim()?.takeIf { it.isNotEmpty() }
+            if (fromMission != null) return fromMission
+        }
+        return entryFrom
+    }
+
+    private fun normalizeChoices(choices: List<String>?): List<String>? =
+        choices?.filter { it.isNotBlank() }?.takeIf { it.isNotEmpty() }
 
     fun projectSwitcher(
         mission: Mission?,
         overview: Overview?,
         presentation: MissionPresentation,
         selectedView: MissionViewMode,
-        dockedAsks: List<DockedAskItem>,
+        pendingAsks: List<PendingAskSummary>,
+        strings: MissionStrings = MissionStrings(),
     ): MissionSwitcherProjection {
         val sessions = overview?.sessions.orEmpty()
         val selectedAgentId = (selectedView as? MissionViewMode.Agent)?.sessionId
@@ -436,24 +1041,25 @@ object MissionProjector {
                 lead = member.lead,
                 runtimeLabel = formatRuntimeDisplay(session?.runtime),
                 status = status,
-                statusLabel = formatStatusLabel(status),
+                statusLabel = formatStatusLabel(status, strings),
                 unread = unread,
                 selected = selectedAgentId == member.session,
             )
         }
 
+        val actionablePendingCount = if (presentation.isRunning && !presentation.isEnded) pendingAsks.size else 0
         val needsYouAgentsCount = members.count { it.status.effective() == Status.NeedsYou }
-        val feedHasPendingAsk = dockedAsks.isNotEmpty()
+        val feedHasPendingAsk = actionablePendingCount > 0
         val totalNeeds = needsYouAgentsCount + if (feedHasPendingAsk && needsYouAgentsCount == 0) 1 else 0
-        val agentCountText = if (members.size == 1) "1 agent" else "${members.size} agents"
+        val agentCountText = strings.agentsCount(members.size)
         val feedSubtitle = buildString {
             append(agentCountText)
             if (feedHasPendingAsk) {
                 append(" · ")
-                append(if (dockedAsks.size == 1) "1 ask waiting" else "${dockedAsks.size} asks waiting")
+                append(strings.asksWaitingCount(actionablePendingCount))
             } else if (needsYouAgentsCount > 0) {
                 append(" · ")
-                append("$needsYouAgentsCount needs you")
+                append(strings.needsYouCount(needsYouAgentsCount))
             }
         }
 
@@ -485,6 +1091,7 @@ object MissionProjector {
             feedSelected = selectedView is MissionViewMode.Feed,
             feedSubtitle = feedSubtitle,
             feedHasPendingAsk = feedHasPendingAsk,
+            pendingAskCount = actionablePendingCount,
             members = members,
             activeMember = activeMember,
             otherViewNeedsYou = otherViewNeedsYou,
@@ -499,28 +1106,44 @@ object MissionProjector {
         return if (cleaned in current) current - cleaned else current + cleaned
     }
 
-    fun formatRecipientPill(recipients: List<String>): String = when {
-        recipients.isEmpty() -> "Crew"
+    fun formatRecipientPill(
+        recipients: List<String>,
+        strings: MissionStrings = MissionStrings(),
+    ): String = when {
+        recipients.isEmpty() -> strings.crew
         recipients.size == 1 -> "@${recipients[0]}"
         else -> "@${recipients[0]} +${recipients.size - 1}"
     }
 
-    fun formatComposerPlaceholder(recipients: List<String>): String = when {
-        recipients.isEmpty() -> "Message the crew"
-        recipients.size == 1 -> "Message @${recipients[0]}"
-        else -> "Message ${recipients.joinToString(", ") { "@$it" }}"
+    fun formatComposerPlaceholder(
+        recipients: List<String>,
+        strings: MissionStrings = MissionStrings(),
+    ): String = when {
+        recipients.isEmpty() -> strings.messageCrewPlaceholder
+        recipients.size == 1 -> strings.messageTargetsPlaceholder("@${recipients[0]}")
+        else -> strings.messageTargetsPlaceholder(recipients.joinToString(", ") { "@$it" })
     }
 
     fun isHumanHandle(handle: String): Boolean =
         handle.equals("human", ignoreCase = true) || handle.equals("you", ignoreCase = true)
 
-    fun formatSenderLabel(from: String): String =
-        if (isHumanHandle(from)) "you" else "@${from.removePrefix("@")}"
+    fun formatSenderLabel(
+        from: String,
+        strings: MissionStrings = MissionStrings(),
+    ): String =
+        if (isHumanHandle(from)) strings.you else "@${from.removePrefix("@")}"
 
-    fun formatTimestamp(isoTimestamp: String, zoneId: ZoneId = ZoneId.systemDefault()): String {
-        val instant = runCatching { Instant.parse(isoTimestamp) }.getOrNull() ?: return ""
-        return instant.atZone(zoneId).format(TIME_FORMATTER)
-    }
+    fun formatTimestamp(
+        isoTimestamp: String,
+        zoneId: ZoneId = ZoneId.systemDefault(),
+        language: SupportedLanguage = SupportedLanguage.English,
+        is24Hour: Boolean = true,
+    ): String = AppLocale.formatFeedTime(
+        isoTimestamp = isoTimestamp,
+        language = language,
+        zoneId = zoneId,
+        is24Hour = is24Hour,
+    )
 
     fun formatRuntimeDisplay(runtime: String?): String? = when (runtime?.lowercase()) {
         null, "" -> null
@@ -531,42 +1154,49 @@ object MissionProjector {
         else -> runtime.replaceFirstChar { it.uppercase() }
     }
 
-    fun formatStatusLabel(status: Status): String = when (status.effective()) {
-        Status.NeedsYou -> "Needs you"
-        Status.Working -> "Working"
-        Status.Starting -> "Starting"
-        Status.Idle -> "Idle"
-        Status.Stopped -> "Stopped"
-        Status.Error -> "Error"
-        is Status.Unrecognized -> "Idle"
+    fun formatStatusLabel(
+        status: Status,
+        strings: MissionStrings = MissionStrings(),
+    ): String = when (status.effective()) {
+        Status.NeedsYou -> strings.statusNeedsYou
+        Status.Working -> strings.statusWorking
+        Status.Starting -> strings.statusStarting
+        Status.Idle -> strings.statusIdle
+        Status.Stopped -> strings.statusStopped
+        Status.Error -> strings.statusError
+        is Status.Unrecognized -> strings.statusIdle
     }
 
-    fun formatSignalSummary(entry: FeedEntry, signal: FeedContent.Signal): String {
+    fun formatSignalSummary(
+        entry: FeedEntry,
+        signal: FeedContent.Signal,
+        strings: MissionStrings = MissionStrings(),
+    ): String {
         val obj = signal.payload as? JsonObject
         val explicitMessage = obj?.get("message")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
         if (explicitMessage != null) return explicitMessage
 
-        val actor = if (entry.from.isBlank() || entry.from == "system") null else formatSenderLabel(entry.from)
+        val actor = if (entry.from.isBlank() || entry.from == "system") null else formatSenderLabel(entry.from, strings)
         val targets = entry.to.takeIf { it.isNotEmpty() }?.joinToString(", ") { "@$it" }
         return when (signal.signal) {
-            "mission_start" -> "Mission started"
-            "mission_stopped" -> "Mission stopped"
-            "mission_reopened" -> "Mission resumed"
+            "mission_start" -> strings.signalStarted
+            "mission_stopped" -> strings.signalStopped
+            "mission_reopened" -> strings.signalResumed
             "role_joined" -> {
                 val handle = obj?.get("handle")?.jsonPrimitive?.contentOrNull ?: entry.from
-                "@${handle.removePrefix("@")} joined the crew"
+                strings.signalRoleJoined("@${handle.removePrefix("@")}")
             }
             "role_removed" -> {
                 val handle = obj?.get("handle")?.jsonPrimitive?.contentOrNull ?: entry.from
-                "@${handle.removePrefix("@")} left the crew"
+                strings.signalRoleRemoved("@${handle.removePrefix("@")}")
             }
             "slot_restarted" -> {
                 val handle = obj?.get("handle")?.jsonPrimitive?.contentOrNull ?: entry.from
-                "@${handle.removePrefix("@")} restarted"
+                strings.signalSlotRestarted("@${handle.removePrefix("@")}")
             }
-            "feedEntryTooLarge" -> "This feed entry is too large to send. View it on the host."
+            "feedEntryTooLarge" -> strings.signalEntryTooLarge
             else -> {
-                val label = signal.signal.replace('_', ' ').ifBlank { "event" }
+                val label = signal.signal.ifBlank { "event" }
                 val textSnippet = obj?.get("text")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
                 buildString {
                     if (actor != null) append(actor).append(' ')

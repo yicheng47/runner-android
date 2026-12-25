@@ -38,11 +38,14 @@ import kotlin.math.roundToInt
 internal class TerminalView(context: Context, private val controller: TerminalController) : View(context) {
     private val engine = controller.engine
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG)
-    private val margin = 8 * resources.displayMetrics.density
+    private val horizontalInset = TerminalViewportLayout.horizontalInsetPx(resources.displayMetrics.density)
+    private val verticalInset = TerminalViewportLayout.verticalInsetPx(resources.displayMetrics.density)
     private var cellWidth = 1f
     private var cellHeight = 1f
     private var baseline = 0f
     private var scale = 1f
+    private var originX = horizontalInset
+    private var originY = verticalInset
     private var visibleRows = IntRange.EMPTY
     private var cols = 0
     private var rows = arrayOfNulls<TerminalRow>(0)
@@ -77,6 +80,9 @@ internal class TerminalView(context: Context, private val controller: TerminalCo
             if (isAttachedToWindow && hasFocus()) context.getSystemService<InputMethodManager>()?.restartInput(this)
         }
     var canAttach = false
+    var clipboardLabel: String = "Terminal"
+    var copyLabel: String = "Copy"
+    var pasteLabel: String = "Paste"
     var onText: (String, Int) -> Unit = { _, _ -> }
     var onKey: (TerminalKey, Int) -> Unit = { _, _ -> }
     var onTap: () -> Unit = {}
@@ -107,13 +113,16 @@ internal class TerminalView(context: Context, private val controller: TerminalCo
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) = viewport()
 
     fun viewport() {
-        if (width <= margin * 2 || height <= 0 || prefs == null) return
-        controller.viewport(Grid(
-            cols = ((width - margin * 2) / cellWidth).toInt().coerceIn(20, 512),
-            rows = (height / cellHeight).toInt().coerceIn(8, 256),
-            cellWidth = cellWidth.roundToInt(),
-            cellHeight = cellHeight.roundToInt(),
-        ))
+        if (prefs == null) return
+        val grid = TerminalViewportLayout.desiredGrid(
+            viewWidth = width,
+            viewHeight = height,
+            horizontalInset = horizontalInset,
+            verticalInset = verticalInset,
+            cellWidth = cellWidth,
+            cellHeight = cellHeight,
+        ) ?: return
+        controller.viewport(grid)
         if (canAttach) controller.attach()
     }
 
@@ -124,6 +133,7 @@ internal class TerminalView(context: Context, private val controller: TerminalCo
 
     private fun updateRows() {
         if (!pending) return
+        if (!TerminalViewportLayout.hasValidCellMetrics(cellWidth, cellHeight)) return
         pending = false
         val frame = engine.frame(force) ?: return
         header = frame[0]!!
@@ -181,11 +191,22 @@ internal class TerminalView(context: Context, private val controller: TerminalCo
         // AndroidView can share its Canvas clip with the Compose header.
         paint.color = header[1]
         canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), paint)
-        visibleRows = visibleTerminalRows(rows.size, header[3], (height / cellHeight).toInt())
-        val rowCount = visibleRows.last - visibleRows.first + 1
-        scale = min(1f, min((width - margin * 2) / (cols * cellWidth), height / (rowCount * cellHeight)))
-        if (scale <= 0f) return
-        canvas.withTranslation(x = margin) {
+        val transform = TerminalViewportLayout.renderTransform(
+            viewWidth = width,
+            viewHeight = height,
+            horizontalInset = horizontalInset,
+            verticalInset = verticalInset,
+            cols = cols,
+            totalRows = rows.size,
+            cursorRow = header[3],
+            cellWidth = cellWidth,
+            cellHeight = cellHeight,
+        ) ?: return
+        visibleRows = transform.visibleRows
+        scale = transform.scale
+        originX = transform.originX
+        originY = transform.originY
+        canvas.withTranslation(x = originX, y = originY) {
             canvas.scale(scale, scale)
             for (y in visibleRows) {
                 val row = rows[y] ?: continue
@@ -280,13 +301,14 @@ internal class TerminalView(context: Context, private val controller: TerminalCo
         return super.onKeyDown(keyCode, event)
     }
 
-    private fun MotionEvent.col() = ((x - margin) / scale / cellWidth).coerceIn(0f, cols - .01f)
-    private fun MotionEvent.row() = (visibleRows.first + y / scale / cellHeight)
-        .coerceIn(visibleRows.first.toFloat(), visibleRows.last + .99f)
+    private fun MotionEvent.col() = TerminalViewportLayout.colAt(x, originX, scale, cellWidth, cols)
+    private fun MotionEvent.row() = TerminalViewportLayout.rowAt(y, originY, scale, cellHeight, visibleRows)
     private fun MotionEvent.cell() = row().toInt() * cols + col().toInt()
 
     private fun scrollByPixels(distance: Float, col: Float, row: Float, fling: Boolean = false) {
-        remainder += distance / (scale * cellHeight)
+        val scaledCellHeight = scale * cellHeight
+        if (!scaledCellHeight.isFinite() || scaledCellHeight <= 0f) return
+        remainder += distance / scaledCellHeight
         val delta = remainder.toInt()
         if (delta == 0) return
         remainder -= delta
@@ -359,7 +381,9 @@ internal class TerminalView(context: Context, private val controller: TerminalCo
     // GestureDetector calls performClick only for taps, after link and selection handling.
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (cols == 0 || rows.isEmpty() || scale <= 0f) return false
+        if (cols == 0 || rows.isEmpty() || visibleRows.isEmpty() || scale <= 0f ||
+            !TerminalViewportLayout.hasValidCellMetrics(cellWidth, cellHeight)
+        ) return false
         if (selection != null && actions == null) {
             when (event.actionMasked) {
                 MotionEvent.ACTION_MOVE -> {
@@ -401,8 +425,8 @@ internal class TerminalView(context: Context, private val controller: TerminalCo
 
     private val selectionActions = object : ActionMode.Callback {
         override fun onCreateActionMode(mode: ActionMode, menu: Menu): Boolean {
-            menu.add(0, 1, 0, android.R.string.copy)
-            if (controller.interactive) menu.add(0, 2, 1, android.R.string.paste)
+            menu.add(0, 1, 0, copyLabel)
+            if (controller.interactive) menu.add(0, 2, 1, pasteLabel)
             return true
         }
 
@@ -412,7 +436,7 @@ internal class TerminalView(context: Context, private val controller: TerminalCo
             val clipboard = context.getSystemService<ClipboardManager>() ?: return false
             if (item.itemId == 1) {
                 selection?.let { range ->
-                    clipboard.setPrimaryClip(ClipData.newPlainText("Terminal", rows.selectedText(cols, range)))
+                    clipboard.setPrimaryClip(ClipData.newPlainText(clipboardLabel, rows.selectedText(cols, range)))
                 }
             } else {
                 clipboard.readText(context)?.let { controller.send(engine.paste(it)) }

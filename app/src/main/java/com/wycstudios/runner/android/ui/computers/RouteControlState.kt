@@ -1,5 +1,7 @@
 package com.wycstudios.runner.android.ui.computers
 
+import android.content.Context
+import com.wycstudios.runner.android.R
 import com.wycstudios.runner.android.models.Computer
 import com.wycstudios.runner.android.models.DirectEndpoint
 import com.wycstudios.runner.android.models.DirectProbeFailureKind
@@ -144,6 +146,56 @@ data class RouteControlProjection(
     val hasCustomPolicy: Boolean,
 )
 
+data class RouteControlStrings(
+    val titleLan: String = "Local network",
+    val titleTailscale: String = "Tailscale",
+    val titleRelay: String = "Runner relay",
+    val shortLan: String = "LAN",
+    val shortTailscale: String = "Tailscale",
+    val shortRelay: String = "Relay",
+    val badgeOff: String = "Off",
+    val badgeSignIn: String = "Sign in",
+    val badgeNotSet: String = "Not set",
+    val badgeActive: String = "Active",
+    val badgeReady: String = "Ready",
+    val badgePermission: String = "Permission",
+    val badgeRttMs: (Int) -> String = { "$it ms" },
+    val subtitleRelaySignIn: String = "Sign in to Runner Hub for fallback",
+    val subtitleRelayNotLinked: String = "Not linked to Runner relay",
+    val subtitleRelayFallback: String = "Cloud fallback",
+    val subtitleTapToAdd: String = "Tap to add address",
+    val diagTimedOut: String = "Timed out",
+    val diagRefused: String = "Refused",
+    val diagKeyMismatch: String = "Key mismatch",
+    val diagUnreachable: String = "Unreachable",
+) {
+    companion object {
+        fun fromContext(context: Context): RouteControlStrings = RouteControlStrings(
+            titleLan = context.getString(R.string.route_local_network),
+            titleTailscale = context.getString(R.string.route_tailscale),
+            titleRelay = context.getString(R.string.route_runner_relay),
+            shortLan = context.getString(R.string.route_lan),
+            shortTailscale = context.getString(R.string.route_tailscale),
+            shortRelay = context.getString(R.string.route_relay),
+            badgeOff = context.getString(R.string.route_badge_off),
+            badgeSignIn = context.getString(R.string.route_badge_sign_in),
+            badgeNotSet = context.getString(R.string.route_badge_not_set),
+            badgeActive = context.getString(R.string.route_badge_active),
+            badgeReady = context.getString(R.string.route_badge_ready),
+            badgePermission = context.getString(R.string.route_badge_permission),
+            badgeRttMs = { rtt -> context.getString(R.string.common_ms, rtt) },
+            subtitleRelaySignIn = context.getString(R.string.route_relay_sign_in_hint),
+            subtitleRelayNotLinked = context.getString(R.string.route_relay_not_linked),
+            subtitleRelayFallback = context.getString(R.string.route_relay_cloud_fallback),
+            subtitleTapToAdd = context.getString(R.string.route_tap_to_add_address),
+            diagTimedOut = context.getString(R.string.route_diag_timed_out),
+            diagRefused = context.getString(R.string.route_diag_refused),
+            diagKeyMismatch = context.getString(R.string.route_diag_key_mismatch),
+            diagUnreachable = context.getString(R.string.route_diag_unreachable),
+        )
+    }
+}
+
 object RouteControlProjector {
     fun project(
         computer: Computer,
@@ -151,6 +203,7 @@ object RouteControlProjector {
         globalDefaultPriority: List<RouteKind>,
         isSignedIn: Boolean,
         hasLanPermission: Boolean = true,
+        strings: RouteControlStrings = RouteControlStrings(),
     ): RouteControlProjection {
         val policy = computer.routeOverride
         val ordered = if (policy != null && !policy.useDefault && policy.order.isNotEmpty()) {
@@ -167,7 +220,7 @@ object RouteControlProjector {
             when (kind) {
                 RouteKind.Lan -> buildDirectRow(
                     kind = RouteKind.Lan,
-                    title = "Local network",
+                    title = strings.titleLan,
                     endpoint = computer.lanEndpoint,
                     diagnostic = computer.lanDiagnostic,
                     enabled = enabled,
@@ -176,10 +229,11 @@ object RouteControlProjector {
                     else if (connected == null && computer.activeRoute == RouteKind.Lan) computer.activeRttMs else null,
                     turnedOff = turnedOff,
                     permissionBlocked = !hasLanPermission,
+                    strings = strings,
                 )
                 RouteKind.Tailscale -> buildDirectRow(
                     kind = RouteKind.Tailscale,
-                    title = "Tailscale",
+                    title = strings.titleTailscale,
                     endpoint = computer.tailscaleEndpoint,
                     diagnostic = computer.tailscaleDiagnostic,
                     enabled = enabled,
@@ -188,25 +242,26 @@ object RouteControlProjector {
                     else if (connected == null && computer.activeRoute == RouteKind.Tailscale) computer.activeRttMs else null,
                     turnedOff = turnedOff,
                     permissionBlocked = false,
+                    strings = strings,
                 )
                 RouteKind.Relay -> {
                     val configured = computer.relayConfigured
                     val activeRelay = connected?.route == RouteKind.Relay
                     val badgeText = when {
-                        turnedOff || !enabled -> "Off"
-                        !isSignedIn -> "Sign in"
-                        !configured -> "Not set"
-                        activeRelay -> connected?.rttMs?.let { "$it ms" } ?: "Active"
-                        else -> "Ready"
+                        turnedOff || !enabled -> strings.badgeOff
+                        !isSignedIn -> strings.badgeSignIn
+                        !configured -> strings.badgeNotSet
+                        activeRelay -> connected?.rttMs?.let { strings.badgeRttMs(it) } ?: strings.badgeActive
+                        else -> strings.badgeReady
                     }
                     val subtitle = when {
-                        !isSignedIn -> "Sign in to Runner Hub for fallback"
-                        !configured -> "Not linked to Runner relay"
-                        else -> "Cloud fallback"
+                        !isSignedIn -> strings.subtitleRelaySignIn
+                        !configured -> strings.subtitleRelayNotLinked
+                        else -> strings.subtitleRelayFallback
                     }
                     RouteRowModel(
                         kind = RouteKind.Relay,
-                        title = "Runner relay",
+                        title = strings.titleRelay,
                         subtitle = subtitle,
                         badgeText = badgeText,
                         badgeActive = enabled && activeRelay,
@@ -240,10 +295,10 @@ object RouteControlProjector {
         return mutable
     }
 
-    fun shortLabel(kind: RouteKind): String = when (kind) {
-        RouteKind.Lan -> "LAN"
-        RouteKind.Tailscale -> "Tailscale"
-        RouteKind.Relay -> "Relay"
+    fun shortLabel(kind: RouteKind, strings: RouteControlStrings = RouteControlStrings()): String = when (kind) {
+        RouteKind.Lan -> strings.shortLan
+        RouteKind.Tailscale -> strings.shortTailscale
+        RouteKind.Relay -> strings.shortRelay
     }
 
     private fun buildDirectRow(
@@ -256,22 +311,23 @@ object RouteControlProjector {
         activeRttMs: Int?,
         turnedOff: Boolean,
         permissionBlocked: Boolean,
+        strings: RouteControlStrings,
     ): RouteRowModel {
         val configured = endpoint != null
-        val diagLabel = diagnostic?.let { diagnosticText(it.kind) }
+        val diagLabel = diagnostic?.let { diagnosticText(it.kind, strings) }
         val badgeText = when {
-            turnedOff || !enabled -> "Off"
-            !configured -> "Not set"
-            permissionBlocked -> "Permission"
-            isActiveConnected -> activeRttMs?.let { "$it ms" } ?: "Active"
-            activeRttMs != null -> "$activeRttMs ms"
+            turnedOff || !enabled -> strings.badgeOff
+            !configured -> strings.badgeNotSet
+            permissionBlocked -> strings.badgePermission
+            isActiveConnected -> activeRttMs?.let { strings.badgeRttMs(it) } ?: strings.badgeActive
+            activeRttMs != null -> strings.badgeRttMs(activeRttMs)
             diagLabel != null -> diagLabel
-            else -> "Ready"
+            else -> strings.badgeReady
         }
         return RouteRowModel(
             kind = kind,
             title = title,
-            subtitle = endpoint?.formatHostPort() ?: "Tap to add address",
+            subtitle = endpoint?.formatHostPort() ?: strings.subtitleTapToAdd,
             badgeText = badgeText,
             badgeActive = enabled && !permissionBlocked && (isActiveConnected || activeRttMs != null),
             badgeWarning = enabled && (permissionBlocked || (diagLabel != null && !isActiveConnected && activeRttMs == null)),
@@ -282,10 +338,10 @@ object RouteControlProjector {
         )
     }
 
-    private fun diagnosticText(kind: DirectProbeFailureKind): String = when (kind) {
-        DirectProbeFailureKind.TimedOut -> "Timed out"
-        DirectProbeFailureKind.ConnectionRefused -> "Refused"
-        DirectProbeFailureKind.HostMismatch -> "Key mismatch"
-        DirectProbeFailureKind.Unreachable -> "Unreachable"
+    private fun diagnosticText(kind: DirectProbeFailureKind, strings: RouteControlStrings): String = when (kind) {
+        DirectProbeFailureKind.TimedOut -> strings.diagTimedOut
+        DirectProbeFailureKind.ConnectionRefused -> strings.diagRefused
+        DirectProbeFailureKind.HostMismatch -> strings.diagKeyMismatch
+        DirectProbeFailureKind.Unreachable -> strings.diagUnreachable
     }
 }

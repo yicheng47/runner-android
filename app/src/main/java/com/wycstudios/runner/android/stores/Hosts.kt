@@ -4,10 +4,13 @@ import com.wycstudios.runner.android.BuildConfig
 import com.wycstudios.runner.android.models.Computer
 import com.wycstudios.runner.android.models.DirectEndpoint
 import com.wycstudios.runner.android.models.DirectEndpointTestResult
+import com.wycstudios.runner.android.models.DirectEndpointValidationException
 import com.wycstudios.runner.android.models.DirectProbeFailureKind
 import com.wycstudios.runner.android.models.DirectRouteDiagnostic
 import com.wycstudios.runner.android.models.Fingerprint
 import com.wycstudios.runner.android.models.OUTGOING_TURNED_OFF_ERROR
+import com.wycstudios.runner.android.models.OriginValidationError
+import com.wycstudios.runner.android.models.OriginValidationException
 import com.wycstudios.runner.android.models.OriginValidator
 import com.wycstudios.runner.android.models.PairingLink
 import com.wycstudios.runner.android.models.PinValidator
@@ -59,6 +62,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.EmptyCoroutineContext
 
 const val LOCAL_NETWORK_PERMISSION_ERROR: String =
@@ -105,6 +109,8 @@ class Hosts(
     private val handshakeTimeoutMs: Long = 10_000L,
     private val standbyProbeTimeoutMs: Long = 3_000L,
     private val closeSettleTimeoutMs: Long = 250L,
+    private val detachFlushTimeoutMs: Long = 250L,
+    private val backgroundSuspendTimeoutMs: Long = DEFAULT_BACKGROUND_SUSPEND_TIMEOUT_MS,
     private val helloBuild: String = BuildConfig.VERSION_NAME,
     private val deferTerminalHandled: Boolean = true,
     val relayCooldown: RelayCooldownTracker = RelayCooldownTracker(clockMs),
@@ -148,6 +154,11 @@ class Hosts(
     private var pendingEnsureOpenJob: Job? = null
 
     private val autoReconnectLock = Any()
+    private val suspendLock = Any()
+    private val foregroundGeneration = AtomicLong(0L)
+    private var backgroundSuspendJob: Job? = null
+    @Volatile
+    private var backgroundSuspended: Boolean = false
     @Volatile
     private var appInForeground: Boolean = false
     @Volatile
@@ -268,6 +279,14 @@ class Hosts(
     fun activeHostClient(): HostClient? = activeClient
 
     fun setForeground(inForeground: Boolean) {
+        if (inForeground) {
+            foregroundGeneration.incrementAndGet()
+            synchronized(suspendLock) {
+                backgroundSuspended = false
+                backgroundSuspendJob?.cancel()
+                backgroundSuspendJob = null
+            }
+        }
         val pendingState: Triple<HostClient?, String, HostConnectionState>? = synchronized(autoReconnectLock) {
             appInForeground = inForeground
             if (!inForeground) {
@@ -294,12 +313,76 @@ class Hosts(
     }
 
     /**
+     * Keep-alive OFF true-background hook: cancels pending reconnects/dials and cleanly closes the
+     * active host channel without sending `ClientMessage.Detach` (preserving 60 s `terminalResume`),
+     * while clearing held-control flags after old event delivery stops so foreground return
+     * reattaches with `ControlMode.IfFree`. Guarded by [foregroundGeneration] so a rapid
+     * background → foreground transition cancels stale teardown cleanly.
+     */
+    fun beginBackgroundSuspend(): Job {
+        val gen = synchronized(suspendLock) {
+            if (appInForeground) return CompletableDeferred(Unit)
+            backgroundSuspended = true
+            foregroundGeneration.get()
+        }
+        cancelAutoReconnect(resetAttempts = true)
+        cancelInFlightDial()
+        val job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            withTimeoutOrNull(backgroundSuspendTimeoutMs) {
+                reconcileMutex.withLock {
+                    if (appInForeground || foregroundGeneration.get() != gen) return@withLock
+                    val openFp = _openSessionsHost.value
+                    val current = activeClient
+                    val currentFp = current?.fingerprint
+                    val st = current?.state?.value
+                    if (current != null && (st is HostConnectionState.Connected || st is HostConnectionState.Connecting)) {
+                        closeActiveClientLocked(detachTerminals = false)
+                    }
+                    // Clear held-control tracking strictly AFTER closing and unbinding the old socket
+                    // so a late in-flight Resized(You) cannot re-arm ControlMode.Take before reconnect.
+                    synchronized(storesLock) {
+                        openFp?.let { hostStores[it]?.clearControlForBackgroundSuspend() }
+                        if (currentFp != null && currentFp != openFp) {
+                            hostStores[currentFp]?.clearControlForBackgroundSuspend()
+                        }
+                    }
+                }
+            }
+        }
+        synchronized(suspendLock) {
+            if (appInForeground || foregroundGeneration.get() != gen) {
+                job.cancel()
+            } else {
+                backgroundSuspendJob?.cancel()
+                backgroundSuspendJob = job
+            }
+        }
+        return job
+    }
+
+    fun suspendTerminalsForBackground(): Job {
+        val fp = _openSessionsHost.value ?: activeClient?.fingerprint ?: return CompletableDeferred(Unit)
+        val store = synchronized(storesLock) { hostStores[fp] } ?: return CompletableDeferred(Unit)
+        return store.suspendTerminalsForBackground()
+    }
+
+    fun resumeBackgroundSuspendedTerminals(): Job {
+        val stores = synchronized(storesLock) { hostStores.values.toList() }
+        if (stores.isEmpty()) return CompletableDeferred(Unit)
+        val jobs = stores.map { it.resumeBackgroundSuspendedTerminals() }
+        return scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            jobs.forEach { it.join() }
+        }
+    }
+
+    /**
      * Switches the single active host (`openSessionsHost`). Any previously active [HostClient] is
      * cleanly closed before opening the new host so at most one persistent channel exists.
      * Re-evaluates allowed targets if the current active route is no longer permitted.
      */
     suspend fun openHost(fingerprint: String?): Result<Unit> {
         disconnectedByCaller = false
+        synchronized(suspendLock) { backgroundSuspended = false }
         if (fingerprint != null) _connectAttemptGeneration.update { it + 1L }
         cancelAutoReconnect(resetAttempts = true)
         cancelInFlightAutoReconnectDial()
@@ -316,6 +399,7 @@ class Hosts(
      */
     fun requestOpenHost(fingerprint: String?): Job {
         disconnectedByCaller = false
+        synchronized(suspendLock) { backgroundSuspended = false }
         if (fingerprint != null) _connectAttemptGeneration.update { it + 1L }
         cancelAutoReconnect(resetAttempts = true)
         val gen = synchronized(dialLock) {
@@ -387,12 +471,12 @@ class Hosts(
         cancelAutoReconnect(resetAttempts = true)
         cancelInFlightAutoReconnectDial()
         reconcileMutex.withLock {
-            closeActiveClientLocked()
+            closeActiveClientLocked(detachTerminals = true)
         }
     }
 
     suspend fun handleNetworkTransition(forceReconnect: Boolean = false) = reconcileMutex.withLock {
-        if (!canAutoReconnect()) return@withLock
+        if (!canAutoReconnect() || backgroundSuspended) return@withLock
         disconnectedByCaller = false
         cancelAutoReconnect(resetAttempts = true)
         val fp = _openSessionsHost.value ?: return@withLock
@@ -597,7 +681,7 @@ class Hosts(
                     }
                     is HostIntent.NetworkTransition -> {
                         val fp = _openSessionsHost.value
-                        if (fp != null && !localStore.isTurnedOff(fp)) {
+                        if (fp != null && !backgroundSuspended && !localStore.isTurnedOff(fp)) {
                             runTrackableDial(fp) {
                                 handleNetworkTransition(forceReconnect = intent.forceReconnect)
                             }
@@ -634,7 +718,7 @@ class Hosts(
         val fp = current.fingerprint
         val local = localStore.get(fp)
         if (local == null || local.isTurnedOff) {
-            closeActiveClientLocked()
+            closeActiveClientLocked(detachTerminals = true)
             return@withLock
         }
         val targets = buildOrderedTargets(fp, local)
@@ -647,7 +731,7 @@ class Hosts(
             else -> false
         }
         if (shouldReset) {
-            closeActiveClientLocked()
+            closeActiveClientLocked(detachTerminals = targets.isEmpty())
             if (targets.isNotEmpty()) {
                 val keys = runCatching { secretStore.getHostKeys(fp) }.getOrNull()
                 if (keys != null) {
@@ -659,7 +743,7 @@ class Hosts(
 
     private suspend fun openHostLocked(fingerprint: String?): Result<Unit> {
         if (fingerprint == null) {
-            closeActiveClientLocked()
+            closeActiveClientLocked(detachTerminals = true)
             _openSessionsHost.value = null
             return Result.success(Unit)
         }
@@ -667,7 +751,7 @@ class Hosts(
             ?: return Result.failure(IllegalStateException("Computer is not paired."))
         _standbyProbes.update { it - fingerprint }
         if (local.isTurnedOff) {
-            closeActiveClientLocked()
+            closeActiveClientLocked(detachTerminals = true)
             localStore.selectComputer(fingerprint)
             hostStoreFor(fingerprint).markOpenFailed()
             _openSessionsHost.value = fingerprint
@@ -686,7 +770,7 @@ class Hosts(
         localStore.selectComputer(fingerprint)
         val targets = buildOrderedTargets(fingerprint, local)
         if (targets.isEmpty()) {
-            closeActiveClientLocked()
+            closeActiveClientLocked(detachTerminals = true)
             hostStoreFor(fingerprint).markOpenFailed()
             _openSessionsHost.value = fingerprint
             val lanBlockedByPermission = local.lan != null &&
@@ -708,7 +792,8 @@ class Hosts(
                 return Result.success(Unit)
             }
         }
-        closeActiveClientLocked()
+        val switchingHost = existing != null && existing.fingerprint != fingerprint
+        closeActiveClientLocked(detachTerminals = switchingHost)
         _standbyProbes.update { it - fingerprint }
         return connectNewClientLocked(fingerprint, targets, keys)
     }
@@ -782,6 +867,7 @@ class Hosts(
      */
     suspend fun pairWithLink(link: PairingLink): Result<Computer> {
         disconnectedByCaller = false
+        synchronized(suspendLock) { backgroundSuspended = false }
         _connectAttemptGeneration.update { it + 1L }
         cancelAutoReconnect(resetAttempts = true)
         cancelInFlightDial()
@@ -795,7 +881,7 @@ class Hosts(
             val (clientKeys, previousPairedAt) = loadPairingIdentity(link.fingerprint).getOrElse { err ->
                 return@withLock Result.failure(err)
             }
-            closeActiveClientLocked()
+            closeActiveClientLocked(detachTerminals = previousOpenFp != null && previousOpenFp != link.fingerprint)
 
             val client = createClient(link.fingerprint)
             val store = hostStoreFor(link.fingerprint)
@@ -891,6 +977,7 @@ class Hosts(
         displayName: String? = null,
     ): Result<Computer> {
         disconnectedByCaller = false
+        synchronized(suspendLock) { backgroundSuspended = false }
         _connectAttemptGeneration.update { it + 1L }
         cancelAutoReconnect(resetAttempts = true)
         cancelInFlightDial()
@@ -910,7 +997,7 @@ class Hosts(
             val accountCred = accountStore.currentCredential()
                 ?: return@withLock Result.failure(IllegalStateException("Sign in to Runner Hub to pair over Relay."))
             val canonicalAccountOrigin = OriginValidator.canonicalOrigin(accountCred.origin).getOrElse {
-                return@withLock Result.failure(IllegalStateException("Saved account has an invalid origin."))
+                return@withLock Result.failure(OriginValidationException(OriginValidationError.SavedAccountInvalidOrigin))
             }
             if (origin != null) {
                 val canonicalRequested = OriginValidator.canonicalOrigin(origin).getOrElse { err ->
@@ -918,14 +1005,14 @@ class Hosts(
                 }
                 if (canonicalRequested != canonicalAccountOrigin) {
                     return@withLock Result.failure(
-                        IllegalArgumentException("Relay origin does not match the signed-in account."),
+                        OriginValidationException(OriginValidationError.RelayOriginMismatch),
                     )
                 }
             }
             val (clientKeys, previousPairedAt) = loadPairingIdentity(fingerprint).getOrElse { err ->
                 return@withLock Result.failure(err)
             }
-            closeActiveClientLocked()
+            closeActiveClientLocked(detachTerminals = previousOpenFp != null && previousOpenFp != fingerprint)
 
             val client = createClient(fingerprint)
             val store = hostStoreFor(fingerprint)
@@ -1170,6 +1257,7 @@ class Hosts(
             return DirectEndpointTestResult.Failed(
                 kind = DirectProbeFailureKind.Unreachable,
                 message = err.message ?: "Invalid endpoint.",
+                validationError = (err as? DirectEndpointValidationException)?.error,
             )
         }
         val keys = try {
@@ -1209,6 +1297,7 @@ class Hosts(
             return DirectEndpointTestResult.Failed(
                 kind = DirectProbeFailureKind.Unreachable,
                 message = err.message ?: "Invalid endpoint.",
+                validationError = (err as? DirectEndpointValidationException)?.error,
             )
         }
         val probe = testDirectEndpoint(fingerprint, route, normalized.address, normalized.port)
@@ -1324,7 +1413,7 @@ class Hosts(
         cancelInFlightDial(onlyIfTarget = fingerprint)
         return reconcileMutex.withLock {
             if (_openSessionsHost.value == fingerprint) {
-                closeActiveClientLocked()
+                closeActiveClientLocked(detachTerminals = true)
                 _openSessionsHost.value = null
             }
             try {
@@ -1367,6 +1456,7 @@ class Hosts(
         monotonicMs = monotonicMs,
         handshakeTimeoutMs = handshakeTimeoutMs,
         closeSettleTimeoutMs = closeSettleTimeoutMs,
+        detachFlushTimeoutMs = detachFlushTimeoutMs,
         helloBuild = helloBuild,
         deferTerminalHandled = deferTerminalHandled,
         relayCooldown = relayCooldown,
@@ -1542,14 +1632,19 @@ class Hosts(
         }
     }
 
-    private suspend fun closeActiveClientLocked() {
+    private suspend fun closeActiveClientLocked(detachTerminals: Boolean = false) {
         val existing = activeClient ?: return
         withContext(NonCancellable) {
+            val detaching = if (detachTerminals) {
+                synchronized(storesLock) { hostStores[existing.fingerprint]?.attachedTerminalIds().orEmpty() }
+            } else {
+                emptyList()
+            }
             activeClient = null
             activeStateJob?.cancel()
             activeStateJob = null
             try {
-                existing.disconnect()
+                existing.disconnect(detaching = detaching, flushPendingDetaches = detachTerminals)
             } finally {
                 existing.close()
                 synchronized(storesLock) {
@@ -1629,7 +1724,7 @@ class Hosts(
             return when {
                 lanBlocked -> Result.failure(LocalNetworkPermissionRequiredException())
                 originMismatch -> Result.failure(
-                    IllegalArgumentException("Pairing link relay origin does not match the signed-in account."),
+                    OriginValidationException(OriginValidationError.RelayOriginMismatch),
                 )
                 else -> Result.failure(
                     IllegalStateException("No usable routes in pairing link (sign in for Relay-only links)."),
@@ -1735,6 +1830,7 @@ class Hosts(
     companion object {
         const val STANDBY_PROBE_CONCURRENCY: Int = 4
         const val NETWORK_HANDOFF_PING_TIMEOUT_MS: Long = 2_500L
+        const val DEFAULT_BACKGROUND_SUSPEND_TIMEOUT_MS: Long = 2_000L
         const val DEFAULT_AUTO_RECONNECT_BASE_DELAY_MS: Long = 2_000L
         const val DEFAULT_AUTO_RECONNECT_MAX_DELAY_MS: Long = 30_000L
         const val DEFAULT_AUTO_RECONNECT_MAX_ATTEMPTS: Int = 5

@@ -29,16 +29,22 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.wycstudios.runner.android.R
 import com.wycstudios.runner.android.models.Computer
-import com.wycstudios.runner.android.models.SecretRedactor
+import com.wycstudios.runner.android.models.OriginValidationError
+import com.wycstudios.runner.android.models.OriginValidationException
 import com.wycstudios.runner.android.ui.components.BannerTone
 import com.wycstudios.runner.android.ui.components.RunnerIcons
 import com.wycstudios.runner.android.ui.components.RunnerStatusBanner
 import com.wycstudios.runner.android.ui.components.RunnerTopBar
+import com.wycstudios.runner.android.ui.i18n.LocalValidationMessages
+import com.wycstudios.runner.android.ui.i18n.LocalValidationStrings
 import com.wycstudios.runner.android.ui.theme.RunnerThemeTokens
 import kotlinx.coroutines.launch
 
@@ -52,14 +58,20 @@ fun PairWithPinScreen(
     onPairedSuccess: (Computer) -> Unit,
 ) {
     val colors = RunnerThemeTokens.colors
+    val resources = LocalResources.current
+    val validationStrings = remember(resources) { LocalValidationStrings.fromResources(resources) }
     val scope = rememberCoroutineScope()
     var pin by remember { mutableStateOf("") }
     var checking by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    var originValidationError by remember { mutableStateOf<OriginValidationError?>(null) }
+    var isLockedError by remember { mutableStateOf(false) }
 
     fun appendDigit(digit: Char) {
         if (checking || pin.length >= 6) return
         errorMessage = null
+        originValidationError = null
+        isLockedError = false
         val next = pin + digit
         pin = next
         if (next.length == 6) {
@@ -71,7 +83,15 @@ fun PairWithPinScreen(
                     onSuccess = { computer -> onPairedSuccess(computer) },
                     onFailure = { err ->
                         pin = ""
-                        errorMessage = SecretRedactor.redact(err.message ?: "Incorrect PIN or pairing failed.")
+                        val originErr = (err as? OriginValidationException)?.error
+                        originValidationError = originErr
+                        isLockedError = LocalValidationMessages.isPairingPinLocked(err)
+                        errorMessage = LocalValidationMessages.resolvePairingAttemptError(
+                            originError = originErr,
+                            rawMessage = err.message,
+                            fallback = resources.getString(R.string.pair_pin_failed_fallback),
+                            strings = validationStrings,
+                        )
                     },
                 )
             }
@@ -85,7 +105,7 @@ fun PairWithPinScreen(
 
     Column(modifier = Modifier.fillMaxSize()) {
         RunnerTopBar(
-            title = "Pair with PIN",
+            title = stringResource(R.string.pair_pin_title),
             onBack = onClose,
             backIcon = RunnerIcons.Close,
         )
@@ -123,13 +143,13 @@ fun PairWithPinScreen(
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "Online · Runner relay",
+                text = stringResource(R.string.conn_online_relay),
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.fg2,
             )
             Spacer(modifier = Modifier.height(12.dp))
             Text(
-                text = "Enter the six-digit PIN set on $computerName. Once paired, this phone can open terminals and run agents there.",
+                text = stringResource(R.string.pair_pin_instructions, computerName),
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.fg2,
                 textAlign = TextAlign.Center,
@@ -170,7 +190,7 @@ fun PairWithPinScreen(
 
             Spacer(modifier = Modifier.height(18.dp))
             Text(
-                text = "$computerName's fingerprint",
+                text = stringResource(R.string.pair_pin_fingerprint_of, computerName),
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.fg3,
             )
@@ -197,28 +217,34 @@ fun PairWithPinScreen(
                     modifier = Modifier.size(16.dp),
                 )
                 Text(
-                    text = "Scan QR code or paste link",
+                    text = stringResource(R.string.pair_pin_scan_instead),
                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                     color = colors.accent,
                 )
             }
 
+            val resolvedError = originValidationError?.let {
+                LocalValidationMessages.formatOriginValidationError(it, validationStrings)
+            } ?: errorMessage
             if (checking) {
                 Spacer(modifier = Modifier.height(12.dp))
                 RunnerStatusBanner(
-                    title = "Checking 6-digit PIN…",
-                    body = "Completing CPace + Noise XXpsk3 handshake and verifying $computerName's static key fingerprint.",
+                    title = stringResource(R.string.pair_pin_checking_title),
+                    body = stringResource(R.string.confirm_pair_in_progress_body, computerName),
                     tone = BannerTone.Neutral,
                     icon = RunnerIcons.ShieldCheck,
                 )
-            } else if (errorMessage != null) {
+            } else if (resolvedError != null) {
                 Spacer(modifier = Modifier.height(12.dp))
-                val isLocked = errorMessage!!.contains("lock", ignoreCase = true)
                 RunnerStatusBanner(
-                    title = if (isLocked) "Pairing locked" else "PIN verification failed",
-                    body = errorMessage!!,
-                    tone = if (isLocked) BannerTone.Danger else BannerTone.Warning,
-                    icon = if (isLocked) RunnerIcons.Lock else RunnerIcons.AlertTriangle,
+                    title = if (isLockedError) {
+                        stringResource(R.string.confirm_pair_locked_title)
+                    } else {
+                        stringResource(R.string.pair_pin_failed_title)
+                    },
+                    body = resolvedError,
+                    tone = if (isLockedError) BannerTone.Danger else BannerTone.Warning,
+                    icon = if (isLockedError) RunnerIcons.Lock else RunnerIcons.AlertTriangle,
                 )
             }
         }
@@ -255,7 +281,7 @@ fun PairWithPinScreen(
                             ) {
                                 Icon(
                                     imageVector = RunnerIcons.Backspace,
-                                    contentDescription = "Backspace",
+                                    contentDescription = stringResource(R.string.pair_pin_backspace),
                                     tint = colors.fg,
                                     modifier = Modifier.size(20.dp),
                                 )

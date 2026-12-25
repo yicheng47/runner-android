@@ -14,6 +14,7 @@ import com.wycstudios.runner.android.models.companion.CompanionErrorException
 import com.wycstudios.runner.android.models.companion.HostMessage
 import com.wycstudios.runner.android.models.companion.PROTOCOL_VERSION
 import com.wycstudios.runner.android.models.companion.PingRequest
+import com.wycstudios.runner.android.models.companion.SessionRequest
 import com.wycstudios.runner.android.models.companion.Welcome
 import com.wycstudios.runner.android.models.companion.androidHello
 import com.wycstudios.runner.android.services.channel.ChannelEvent
@@ -161,6 +162,7 @@ sealed class HostEvent {
     ) : HostEvent()
 
     data class ClosingReceived(val reason: ClosingReason) : HostEvent()
+    data class Detached(val connectionId: Long, val sessionId: String) : HostEvent()
     data class Disconnected(val state: HostConnectionState) : HostEvent()
 }
 
@@ -188,6 +190,7 @@ class HostClient(
     private val clockMs: () -> Long = System::currentTimeMillis,
     private val handshakeTimeoutMs: Long = 10_000L,
     private val closeSettleTimeoutMs: Long = 250L,
+    private val detachFlushTimeoutMs: Long = 250L,
     private val helloBuild: String = BuildConfig.VERSION_NAME,
     private val deferTerminalHandled: Boolean = true,
     private val relayCooldown: RelayCooldownTracker = RelayCooldownTracker(clockMs),
@@ -231,6 +234,8 @@ class HostClient(
         ) : ActorCmd()
 
         data class Disconnect(
+            val detaching: List<String>,
+            val flushPendingDetaches: Boolean,
             val ack: CompletableDeferred<Unit>,
         ) : ActorCmd()
     }
@@ -435,17 +440,23 @@ class HostClient(
         return null
     }
 
-    suspend fun request(build: (Long) -> ClientMessage): Result<JsonElement> {
+    internal fun enqueueRequest(build: (Long) -> ClientMessage): CompletableDeferred<Result<JsonElement>> {
+        val deferred = CompletableDeferred<Result<JsonElement>>()
         val handle = synchronized(actorLock) { activeActor }
-            ?: return Result.failure(IllegalStateException("Host is not connected."))
+        if (handle == null) {
+            deferred.complete(Result.failure(IllegalStateException("Host is not connected.")))
+            return deferred
+        }
         val id = nextRequestId.getAndIncrement()
         val msg = build(id)
-        val deferred = CompletableDeferred<Result<JsonElement>>()
         if (!handle.commands.trySend(ActorCmd.SendRequest(id, msg, deferred)).isSuccess) {
-            return Result.failure(IllegalStateException("Host is not connected."))
+            deferred.complete(Result.failure(IllegalStateException("Host is not connected.")))
         }
-        return deferred.await()
+        return deferred
     }
+
+    suspend fun request(build: (Long) -> ClientMessage): Result<JsonElement> =
+        enqueueRequest(build).await()
 
     suspend fun ping(): Result<Int> {
         val handle = synchronized(actorLock) { activeActor }
@@ -469,16 +480,22 @@ class HostClient(
         handle.commands.trySend(ActorCmd.AckReceipt(token))
     }
 
-    suspend fun disconnect() {
+    suspend fun disconnect(
+        detaching: Collection<String> = emptyList(),
+        flushPendingDetaches: Boolean = detaching.isNotEmpty(),
+    ) {
         val handle = synchronized(actorLock) { activeActor } ?: run {
             _state.value = HostConnectionState.Disconnected
             return
         }
         if (!handle.job.isCompleted) {
+            val sessionsToDetach = detaching.distinct()
             val ack = CompletableDeferred<Unit>()
-            if (handle.commands.trySend(ActorCmd.Disconnect(ack)).isSuccess) {
+            if (handle.commands.trySend(ActorCmd.Disconnect(sessionsToDetach, flushPendingDetaches, ack)).isSuccess) {
                 handle.job.start()
-                withTimeoutOrNull(closeSettleTimeoutMs + 500L) { ack.await() }
+                val willFlush = flushPendingDetaches || sessionsToDetach.isNotEmpty()
+                val timeoutMs = closeSettleTimeoutMs + (if (willFlush) detachFlushTimeoutMs else 0L) + 500L
+                withTimeoutOrNull(timeoutMs) { ack.await() }
             }
             handle.job.join()
         }
@@ -505,6 +522,7 @@ class HostClient(
         val job = scope.launch(start = CoroutineStart.LAZY) {
             var session = initialSession
             val pendingRequests = LinkedHashMap<Long, CompletableDeferred<Result<JsonElement>>>()
+            val pendingDetachRequests = LinkedHashMap<Long, String>()
             val pendingPings = LinkedHashMap<Long, ActorCmd.SendPing>()
             val outboundQueue = ArrayDeque<OutboundMessage>()
             var writingPing: ActorCmd.SendPing? = null
@@ -572,10 +590,18 @@ class HostClient(
                 flushOutgoing()
                 when (msg) {
                     null, is HostMessage.PongMessage -> Unit
-                    is HostMessage.Result -> pendingRequests.remove(msg.value.id)?.complete(Result.success(msg.value.result))
+                    is HostMessage.Result -> {
+                        pendingDetachRequests.remove(msg.value.id)?.let { sid ->
+                            _eventChannel.trySend(HostEvent.Detached(session.connectionId, sid))
+                        }
+                        pendingRequests.remove(msg.value.id)?.complete(Result.success(msg.value.result))
+                    }
                     is HostMessage.Error -> {
                         val reqId = msg.value.id
                         if (reqId != null) {
+                            pendingDetachRequests.remove(reqId)?.let { sid ->
+                                _eventChannel.trySend(HostEvent.Detached(session.connectionId, sid))
+                            }
                             pendingRequests.remove(reqId)?.complete(Result.failure(CompanionErrorException(msg.value)))
                         } else {
                             _eventChannel.trySend(HostEvent.Message(msg))
@@ -601,6 +627,7 @@ class HostClient(
                 val err = IllegalStateException(reason)
                 for ((_, d) in pendingRequests) d.complete(Result.failure(err))
                 pendingRequests.clear()
+                pendingDetachRequests.clear()
                 for ((_, p) in pendingPings) p.response.complete(Result.failure(err))
                 pendingPings.clear()
                 writingPing = null
@@ -637,11 +664,15 @@ class HostClient(
                                 null -> running = false
                                 is ActorCmd.SendRequest -> {
                                     pendingRequests[cmd.id] = cmd.response
+                                    if (cmd.message is ClientMessage.Detach) {
+                                        pendingDetachRequests[cmd.id] = cmd.message.request.session
+                                    }
                                     try {
                                         outboundQueue.addLast(OutboundMessage(ClientMessage.encodeToBytes(cmd.message)))
                                         flushOutgoing()
                                     } catch (err: Throwable) {
                                         pendingRequests.remove(cmd.id)
+                                        pendingDetachRequests.remove(cmd.id)
                                         cmd.response.complete(Result.failure(err))
                                     }
                                 }
@@ -701,6 +732,86 @@ class HostClient(
                                     }
                                 }
                                 is ActorCmd.Disconnect -> {
+                                    val shouldFlush = cmd.flushPendingDetaches || cmd.detaching.isNotEmpty()
+                                    if (shouldFlush) {
+                                        val pendingDetachIds = HashSet<Long>()
+                                        val alreadyDetachingSessions = HashSet<String>()
+                                        if (cmd.flushPendingDetaches) {
+                                            pendingDetachIds.addAll(pendingDetachRequests.keys)
+                                            alreadyDetachingSessions.addAll(pendingDetachRequests.values)
+                                        }
+                                        for (sessionId in cmd.detaching) {
+                                            if (!alreadyDetachingSessions.add(sessionId)) continue
+                                            val reqId = nextRequestId.getAndIncrement()
+                                            runCatching {
+                                                ClientMessage.encodeToBytes(
+                                                    ClientMessage.Detach(SessionRequest(reqId, sessionId)),
+                                                )
+                                            }.onSuccess { bytes ->
+                                                pendingDetachIds.add(reqId)
+                                                outboundQueue.addLast(OutboundMessage(bytes))
+                                            }
+                                        }
+                                        if (pendingDetachIds.isNotEmpty()) {
+                                            // Retire every unhandled receive slot (including read-ahead slots from
+                                            // incomingMessages) before calling onFrame(..., allowReadAhead = false).
+                                            if (pendingReceipt != null) {
+                                                pendingReceipt = null
+                                                session.channel.markHandled()
+                                            }
+                                            while (incomingMessages.isNotEmpty()) {
+                                                val buffered = incomingMessages.removeFirst()
+                                                when (buffered) {
+                                                    is HostMessage.Result -> {
+                                                        pendingDetachIds.remove(buffered.value.id)
+                                                        pendingDetachRequests.remove(buffered.value.id)
+                                                    }
+                                                    is HostMessage.Error -> {
+                                                        buffered.value.id?.let { id ->
+                                                            pendingDetachIds.remove(id)
+                                                            pendingDetachRequests.remove(id)
+                                                        }
+                                                    }
+                                                    else -> Unit
+                                                }
+                                                session.channel.markHandled()
+                                            }
+                                            flushOutgoing()
+                                            withTimeoutOrNull(detachFlushTimeoutMs) {
+                                                while (pendingDetachIds.isNotEmpty()) {
+                                                    val frame = session.connection.incoming.receiveCatching().getOrNull() ?: break
+                                                    when (frame) {
+                                                        is TransportFrame.Binary -> {
+                                                            val result = runCatching {
+                                                                session.channel.onFrame(frame.bytes)
+                                                            }
+                                                            if (result.isFailure) break
+                                                            when (val event = result.getOrNull()) {
+                                                                is ChannelEvent.Message -> {
+                                                                    session.channel.markHandled()
+                                                                    when (val msg = HostMessage.decode(event.payload).getOrNull()) {
+                                                                        is HostMessage.Result -> {
+                                                                            pendingDetachIds.remove(msg.value.id)
+                                                                            pendingDetachRequests.remove(msg.value.id)
+                                                                        }
+                                                                        is HostMessage.Error -> msg.value.id?.let { id ->
+                                                                            pendingDetachIds.remove(id)
+                                                                            pendingDetachRequests.remove(id)
+                                                                        }
+                                                                        else -> Unit
+                                                                    }
+                                                                }
+                                                                is ChannelEvent.Rejected -> break
+                                                                else -> Unit
+                                                            }
+                                                            flushOutgoing()
+                                                        }
+                                                        is TransportFrame.Closed, is TransportFrame.Failure -> break
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                     settleClose(session.connection, session.channel)
                                     terminalState = HostConnectionState.Disconnected
                                     cmd.ack.complete(Unit)

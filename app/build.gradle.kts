@@ -105,6 +105,16 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    androidResources {
+        localeFilters += listOf("en", "zh-rCN")
+    }
+
+    bundle {
+        language {
+            enableSplit = false
+        }
+    }
+
     sourceSets["test"].java.directories.add(rootProject.file("buildSrc/src/main/java").path)
 
     signingConfigs {

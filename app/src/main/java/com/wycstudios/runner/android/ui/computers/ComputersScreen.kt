@@ -39,9 +39,12 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.wycstudios.runner.android.R
 import com.wycstudios.runner.android.models.Computer
 import com.wycstudios.runner.android.models.RouteKind
 import com.wycstudios.runner.android.services.connection.HostConnectionState
@@ -53,6 +56,8 @@ import com.wycstudios.runner.android.ui.components.RunnerPrimaryButton
 import com.wycstudios.runner.android.ui.components.RunnerSectionLabel
 import com.wycstudios.runner.android.ui.components.RunnerTopBar
 import com.wycstudios.runner.android.ui.components.platformIcon
+import com.wycstudios.runner.android.ui.i18n.AppLocale
+import com.wycstudios.runner.android.ui.i18n.LocalAppLocale
 import com.wycstudios.runner.android.ui.theme.RunnerThemeTokens
 
 @Composable
@@ -86,7 +91,7 @@ fun ComputersScreen(
 
     Column(modifier = Modifier.fillMaxSize()) {
         RunnerTopBar(
-            title = "Computers",
+            title = stringResource(R.string.computers_title),
             onBack = onBack,
             trailing = {
                 Box(
@@ -100,7 +105,7 @@ fun ComputersScreen(
                 ) {
                     Icon(
                         imageVector = RunnerIcons.QrCode,
-                        contentDescription = "Scan QR code",
+                        contentDescription = stringResource(R.string.computers_scan_qr_cd),
                         tint = colors.accent,
                         modifier = Modifier.size(18.dp),
                     )
@@ -125,7 +130,7 @@ fun ComputersScreen(
             if (paired.isNotEmpty()) {
                 item(key = "paired_section") {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        RunnerSectionLabel(text = "Paired")
+                        RunnerSectionLabel(text = stringResource(R.string.computers_section_paired))
                         RunnerCard {
                             paired.forEachIndexed { idx, comp ->
                                 if (idx > 0) RunnerDivider()
@@ -144,7 +149,7 @@ fun ComputersScreen(
             if (unpaired.isNotEmpty()) {
                 item(key = "unpaired_section") {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        RunnerSectionLabel(text = "Not paired")
+                        RunnerSectionLabel(text = stringResource(R.string.computers_section_not_paired))
                         RunnerCard {
                             unpaired.forEachIndexed { idx, comp ->
                                 if (idx > 0) RunnerDivider()
@@ -169,17 +174,17 @@ fun ComputersScreen(
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             Text(
-                                text = "No computers yet",
+                                text = stringResource(R.string.computers_empty_title),
                                 style = MaterialTheme.typography.titleMedium,
                                 color = colors.fg,
                             )
                             Text(
-                                text = "Scan a runner://pair QR code or paste a pairing link from Runner on your computer.",
+                                text = stringResource(R.string.computers_empty_body),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colors.fg2,
                             )
                             RunnerPrimaryButton(
-                                text = "Scan QR code or paste link",
+                                text = stringResource(R.string.pair_pin_scan_instead),
                                 icon = RunnerIcons.QrCode,
                                 onClick = onScanQr,
                             )
@@ -202,17 +207,23 @@ private fun ConnectionMapCard(
     onPairWithPin: (Computer) -> Unit,
 ) {
     val colors = RunnerThemeTokens.colors
+    val context = LocalContext.current
+    val routeStrings = remember(context) { RouteControlStrings.fromContext(context) }
     var showAllOffline by remember { mutableStateOf(false) }
 
     val activeNode = projection.activeNode
-    val statusHeadline = if (activeNode != null) "This Phone · Connected" else "This Phone · Standby"
+    val statusHeadline = if (activeNode != null) {
+        stringResource(R.string.computers_phone_connected)
+    } else {
+        stringResource(R.string.computers_phone_standby)
+    }
     val summaryParts = buildList {
         if (activeNode != null && activeNode.route != null) {
-            add("1 active (${RouteControlProjector.shortLabel(activeNode.route)})")
+            add(stringResource(R.string.computers_summary_active, RouteControlProjector.shortLabel(activeNode.route, routeStrings)))
         }
-        if (projection.standbyCount > 0) add("${projection.standbyCount} standby")
-        if (projection.unpairedOnlineCount > 0) add("${projection.unpairedOnlineCount} unpaired")
-        if (isEmpty()) add("No active connections")
+        if (projection.standbyCount > 0) add(stringResource(R.string.computers_summary_standby, projection.standbyCount))
+        if (projection.unpairedOnlineCount > 0) add(stringResource(R.string.computers_summary_unpaired, projection.unpairedOnlineCount))
+        if (isEmpty()) add(stringResource(R.string.computers_summary_none))
     }.joinToString(" · ")
 
     RunnerCard {
@@ -329,18 +340,19 @@ private fun ConnectionMapCard(
                             modifier = Modifier.size(18.dp),
                         )
                         Text(
-                            text = "This Phone",
+                            text = stringResource(R.string.computers_this_phone),
                             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                             color = colors.fg,
                             maxLines = 1,
                         )
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(3.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            CapabilityChip("LAN", active = activeNode?.route == RouteKind.Lan)
-                            CapabilityChip("TS", active = activeNode?.route == RouteKind.Tailscale)
-                            CapabilityChip("Relay", active = activeNode?.route == RouteKind.Relay || isSignedIn)
+                            CapabilityChip(stringResource(R.string.route_lan), active = activeNode?.route == RouteKind.Lan)
+                            CapabilityChip(stringResource(R.string.route_ts_short), active = activeNode?.route == RouteKind.Tailscale)
+                            CapabilityChip(stringResource(R.string.route_relay), active = activeNode?.route == RouteKind.Relay || isSignedIn)
                         }
                     }
 
@@ -359,7 +371,7 @@ private fun ConnectionMapCard(
                                     .padding(14.dp),
                             ) {
                                 Text(
-                                    text = "No reachable computers",
+                                    text = stringResource(R.string.computers_no_reachable),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = colors.fg3,
                                 )
@@ -392,7 +404,7 @@ private fun ConnectionMapCard(
                     itemVerticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = "Offline (${projection.offlineComputers.size})",
+                        text = stringResource(R.string.computers_offline_count, projection.offlineComputers.size),
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.fg3,
                         modifier = Modifier.align(Alignment.CenterVertically),
@@ -406,7 +418,11 @@ private fun ConnectionMapCard(
                                 .clickable { onOpenDetail(off.fingerprint) }
                                 .padding(horizontal = 10.dp, vertical = 4.dp),
                         ) {
-                            val label = if (off.isTurnedOff) "• ${off.name} · Off" else "• ${off.name}"
+                            val label = if (off.isTurnedOff) {
+                                stringResource(R.string.computers_offline_turned_off, off.name)
+                            } else {
+                                "• ${off.name}"
+                            }
                             Text(
                                 text = label,
                                 style = MaterialTheme.typography.bodySmall,
@@ -425,7 +441,7 @@ private fun ConnectionMapCard(
                                 .padding(horizontal = 10.dp, vertical = 4.dp),
                         ) {
                             Text(
-                                text = "+$hiddenCount more",
+                                text = stringResource(R.string.computers_more_offline, hiddenCount),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colors.fg,
                             )
@@ -450,6 +466,8 @@ private fun CapabilityChip(label: String, active: Boolean) {
             text = label,
             style = MaterialTheme.typography.labelSmall,
             color = if (active) colors.accent else colors.fg3,
+            maxLines = 1,
+            softWrap = false,
         )
     }
 }
@@ -460,15 +478,26 @@ private fun MapHostNodeCard(
     onClick: () -> Unit,
 ) {
     val colors = RunnerThemeTokens.colors
+    val context = LocalContext.current
+    val routeStrings = remember(context) { RouteControlStrings.fromContext(context) }
     val isActiveConnected = node.role == MapNodeRole.Active
     val subtitle = when (node.role) {
-        MapNodeRole.Unpaired -> "Online · Not paired"
+        MapNodeRole.Unpaired -> stringResource(R.string.conn_online_not_paired)
         MapNodeRole.Active -> {
-            val r = node.route?.let { RouteControlProjector.shortLabel(it) } ?: "Connected"
-            if (node.rttMs != null) "Active · $r · ${node.rttMs} ms" else "Active · $r"
+            val r = node.route?.let { RouteControlProjector.shortLabel(it, routeStrings) }
+                ?: stringResource(R.string.conn_connected)
+            if (node.rttMs != null) {
+                stringResource(R.string.computers_node_active_rtt, r, node.rttMs)
+            } else {
+                stringResource(R.string.computers_node_active, r)
+            }
         }
         MapNodeRole.Standby -> {
-            if (node.route != null) "Standby · ${RouteControlProjector.shortLabel(node.route)}" else "Standby"
+            if (node.route != null) {
+                stringResource(R.string.computers_node_standby_route, RouteControlProjector.shortLabel(node.route, routeStrings))
+            } else {
+                stringResource(R.string.conn_standby)
+            }
         }
     }
 
@@ -517,7 +546,7 @@ private fun MapHostNodeCard(
                     .border(1.dp, colors.accentBorder, RoundedCornerShape(999.dp))
                     .padding(horizontal = 8.dp, vertical = 3.dp),
             ) {
-                Text("Pair", style = MaterialTheme.typography.labelSmall, color = colors.accent)
+                Text(stringResource(R.string.common_pair), style = MaterialTheme.typography.labelSmall, color = colors.accent)
             }
         }
     }
@@ -531,25 +560,33 @@ private fun PairedComputerRow(
     onClick: () -> Unit,
 ) {
     val colors = RunnerThemeTokens.colors
+    val context = LocalContext.current
+    val appLocale = LocalAppLocale.current
+    val routeStrings = remember(context) { RouteControlStrings.fromContext(context) }
     val connected = activeConn as? HostConnectionState.Connected
     val routeBadge = when {
-        computer.isTurnedOff -> "Off"
-        connected != null -> RouteControlProjector.shortLabel(connected.route)
-        computer.online -> ComputersMapProjector.verifiedStandbyRoute(computer)?.let { RouteControlProjector.shortLabel(it) }
+        computer.isTurnedOff -> stringResource(R.string.common_off)
+        connected != null -> RouteControlProjector.shortLabel(connected.route, routeStrings)
+        computer.online -> ComputersMapProjector.verifiedStandbyRoute(computer)?.let {
+            RouteControlProjector.shortLabel(it, routeStrings)
+        }
         else -> null
     }
     val subtitle = when {
-        computer.isTurnedOff -> "Turned off"
+        computer.isTurnedOff -> stringResource(R.string.conn_turned_off)
         connected != null -> {
             val rtt = connected.rttMs
-            if (rtt != null) "Connected · $rtt ms" else "Connected"
+            if (rtt != null) stringResource(R.string.conn_connected_rtt, rtt) else stringResource(R.string.conn_connected)
         }
-        activeConn is HostConnectionState.Revoked -> "Access revoked · Re-pair"
-        activeConn is HostConnectionState.Connecting -> "Connecting…"
+        activeConn is HostConnectionState.Revoked -> stringResource(R.string.conn_access_revoked_repair)
+        activeConn is HostConnectionState.Connecting -> stringResource(R.string.conn_connecting)
         computer.online && computer.activeRoute != null && computer.activeRoute != RouteKind.Relay ->
-            "Standby · Direct ready"
-        computer.online -> "Online · Standby"
-        else -> "Offline"
+            stringResource(R.string.conn_standby_direct_ready)
+        computer.online -> stringResource(R.string.conn_online_standby)
+        else -> {
+            val age = AppLocale.formatRelativeOfflineAge(computer.lastSeenAt, language = appLocale)
+            if (age != null) stringResource(R.string.conn_offline_seen, age) else stringResource(R.string.conn_offline)
+        }
     }
     val isOffline = computer.isTurnedOff || (!computer.online && connected == null && activeConn !is HostConnectionState.Connecting)
 
@@ -649,13 +686,13 @@ private fun UnpairedComputerRow(
                 color = colors.fg,
             )
             Text(
-                text = if (computer.online) "Online · Runner relay" else "Offline · Runner relay",
+                text = if (computer.online) stringResource(R.string.conn_online_relay) else stringResource(R.string.conn_offline_relay),
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.fg2,
             )
         }
         Text(
-            text = "Pair with PIN",
+            text = stringResource(R.string.pair_pin_title),
             style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
             color = colors.accent,
         )

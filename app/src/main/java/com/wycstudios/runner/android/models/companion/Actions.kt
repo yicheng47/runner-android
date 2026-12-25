@@ -201,6 +201,8 @@ sealed class ActionRequest {
             is UnlinkMission -> "unlinkMission"
             is AddMissionRole -> "addMissionRole"
             is RemoveMissionRole -> "removeMissionRole"
+            is DismissQuestion -> "dismissQuestion"
+            is ReopenQuestion -> "reopenQuestion"
             is WorktreeCheckout -> "worktreeCheckout"
             is WorktreeList -> "worktreeList"
             is WorktreeBranches -> "worktreeBranches"
@@ -628,6 +630,26 @@ sealed class ActionRequest {
     }
 
     @Serializable
+    data class DismissQuestion(
+        override val id: Long,
+        val mission: String,
+        val question: String,
+    ) : ActionRequest() {
+        override fun withId(newId: Long) = copy(id = newId)
+        override fun toString(): String = super.toString()
+    }
+
+    @Serializable
+    data class ReopenQuestion(
+        override val id: Long,
+        val mission: String,
+        val question: String,
+    ) : ActionRequest() {
+        override fun withId(newId: Long) = copy(id = newId)
+        override fun toString(): String = super.toString()
+    }
+
+    @Serializable
     data class WorktreeCheckout(
         override val id: Long,
         val cwd: String,
@@ -729,6 +751,8 @@ sealed class ActionRequest {
             "unlinkMission",
             "addMissionRole",
             "removeMissionRole",
+            "dismissQuestion",
+            "reopenQuestion",
             "worktreeCheckout",
             "worktreeList",
             "worktreeBranches",

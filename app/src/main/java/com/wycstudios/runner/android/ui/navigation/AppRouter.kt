@@ -1,6 +1,8 @@
 package com.wycstudios.runner.android.ui.navigation
 
 import com.wycstudios.runner.android.models.PairingLink
+import com.wycstudios.runner.android.models.PairingUriError
+import com.wycstudios.runner.android.models.PairingUriException
 import com.wycstudios.runner.android.models.SecretRedactor
 import com.wycstudios.runner.android.services.keepalive.NotificationDeepLink
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -101,6 +103,7 @@ sealed interface Destination {
     data class ComputerDetail(val fingerprint: String) : Destination
     data object SettingsAppearance : Destination
     data object SettingsTerminal : Destination
+    data object SettingsLanguage : Destination
     data object SettingsBackground : Destination
     data object SettingsPrivacy : Destination
     data object SettingsAbout : Destination
@@ -117,6 +120,7 @@ data class AppNavState(
     val expandedRollups: Set<String> = emptySet(),
     val activeCreateSheet: CreateSheetDraft? = null,
     val deepLinkError: String? = null,
+    val deepLinkErrorKind: PairingUriError? = null,
 ) {
     val current: Destination
         get() = backStack.last()
@@ -184,6 +188,7 @@ class AppRouter(
             cur.copy(
                 backStack = listOf(Destination.Sessions),
                 deepLinkError = null,
+                deepLinkErrorKind = null,
             )
         }
     }
@@ -195,6 +200,7 @@ class AppRouter(
                 searchActive = false,
                 searchQuery = "",
                 deepLinkError = null,
+                deepLinkErrorKind = null,
             )
         }
     }
@@ -220,7 +226,7 @@ class AppRouter(
                 }
                 val hasDetail = base.lastOrNull() == Destination.ComputerDetail(fingerprint)
                 val targetStack = if (hasDetail) base else listOf(Destination.Sessions, Destination.SettingsIndex, Destination.Computers, Destination.ComputerDetail(fingerprint))
-                cur.copy(backStack = targetStack, activeCreateSheet = retainedDraft, deepLinkError = null)
+                cur.copy(backStack = targetStack, activeCreateSheet = retainedDraft, deepLinkError = null, deepLinkErrorKind = null)
             } else {
                 cur.copy(
                     backStack = listOf(Destination.Sessions),
@@ -228,6 +234,7 @@ class AppRouter(
                     searchQuery = "",
                     activeCreateSheet = retainedDraft,
                     deepLinkError = null,
+                    deepLinkErrorKind = null,
                 )
             }
         }
@@ -249,12 +256,13 @@ class AppRouter(
                     val nextStack = cur.backStack
                         .dropLastWhile { it is Destination.ConfirmPairingLink } +
                         Destination.ConfirmPairingLink(link = link, requestId = reqId)
-                    cur.copy(backStack = nextStack, deepLinkError = null)
+                    cur.copy(backStack = nextStack, deepLinkError = null, deepLinkErrorKind = null)
                 }
             },
             onFailure = { err ->
                 val message = SecretRedactor.redact(err.message ?: "Invalid pairing link.")
-                _state.update { cur -> cur.copy(deepLinkError = message) }
+                val errorKind = (err as? PairingUriException)?.error
+                _state.update { cur -> cur.copy(deepLinkError = message, deepLinkErrorKind = errorKind) }
             },
         )
         return parsed
@@ -275,7 +283,7 @@ class AppRouter(
             NotificationDeepLink.Sessions -> {
                 _state.update { cur ->
                     if (cur.current == Destination.FirstLaunch) {
-                        cur.copy(backStack = listOf(Destination.Sessions), deepLinkError = null)
+                        cur.copy(backStack = listOf(Destination.Sessions), deepLinkError = null, deepLinkErrorKind = null)
                     } else {
                         cur
                     }
@@ -290,13 +298,14 @@ class AppRouter(
                 _state.update { cur ->
                     val top = cur.backStack.lastOrNull()
                     if (top is Destination.Terminal && dest.isSameSession(top)) {
-                        cur.copy(deepLinkError = null)
+                        cur.copy(deepLinkError = null, deepLinkErrorKind = null)
                     } else {
                         cur.copy(
                             backStack = listOf(Destination.Sessions, dest),
                             searchActive = false,
                             searchQuery = "",
                             deepLinkError = null,
+                            deepLinkErrorKind = null,
                         )
                     }
                 }
@@ -315,6 +324,7 @@ class AppRouter(
                         searchActive = false,
                         searchQuery = "",
                         deepLinkError = null,
+                        deepLinkErrorKind = null,
                     )
                 }
             }
@@ -323,7 +333,7 @@ class AppRouter(
     }
 
     fun clearDeepLinkError() {
-        _state.update { it.copy(deepLinkError = null) }
+        _state.update { it.copy(deepLinkError = null, deepLinkErrorKind = null) }
     }
 
     fun setSessionsView(view: SessionsView) {
@@ -387,17 +397,18 @@ class AppRouter(
             val prev = if (stack.size >= 2) stack[stack.size - 2] else null
             when {
                 prev is Destination.ConfirmPairingLink -> {
-                    cur.copy(backStack = stack.dropLast(1), deepLinkError = null)
+                    cur.copy(backStack = stack.dropLast(1), deepLinkError = null, deepLinkErrorKind = null)
                 }
                 stack.size == 2 && stack[0] == Destination.FirstLaunch -> {
                     leftFirstLaunch = true
                     cur.copy(
                         backStack = listOf(Destination.Sessions, Destination.Computers),
                         deepLinkError = null,
+                        deepLinkErrorKind = null,
                     )
                 }
                 stack.size > 1 -> {
-                    cur.copy(backStack = stack.dropLast(1), deepLinkError = null)
+                    cur.copy(backStack = stack.dropLast(1), deepLinkError = null, deepLinkErrorKind = null)
                 }
                 else -> cur
             }

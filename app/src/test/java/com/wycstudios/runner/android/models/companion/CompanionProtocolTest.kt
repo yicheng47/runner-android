@@ -315,4 +315,140 @@ class CompanionProtocolTest {
         assertTrue(runCatching { CompanionJson.decodeFromJsonElement<HostMessage>(badResult) }.isFailure)
         assertNull(ClientMessage.HelloMessage(androidHello()).requestId())
     }
+
+    @Test
+    fun missionQuestionLifecycleFeedGoalAnswerNotesAndActionsRoundTrip() {
+        // 1. dismissQuestion & reopenQuestion client action requests
+        val dismissJson = """{"type":"dismissQuestion","id":2,"mission":"m","question":"q"}"""
+        val dismissDecoded = ClientMessage.decode(dismissJson.toByteArray()).getOrThrow()
+        assertEquals(
+            ClientMessage.Action(ActionRequest.DismissQuestion(id = 2, mission = "m", question = "q")),
+            dismissDecoded,
+        )
+        assertEquals(
+            CompanionJson.parseToJsonElement(dismissJson),
+            CompanionJson.encodeToJsonElement(dismissDecoded),
+        )
+
+        val reopenJson = """{"type":"reopenQuestion","id":3,"mission":"m","question":"q"}"""
+        val reopenDecoded = ClientMessage.decode(reopenJson.toByteArray()).getOrThrow()
+        assertEquals(
+            ClientMessage.Action(ActionRequest.ReopenQuestion(id = 3, mission = "m", question = "q")),
+            reopenDecoded,
+        )
+        assertEquals(
+            CompanionJson.parseToJsonElement(reopenJson),
+            CompanionJson.encodeToJsonElement(reopenDecoded),
+        )
+
+        // 2. Welcome feature helpers
+        val welcomeFull = Welcome(
+            version = 1,
+            name = "Studio",
+            runnerVersion = "0.22.3",
+            platform = "macos",
+            features = listOf(TERMINAL_RESUME_FEATURE, DISMISS_QUESTION_FEATURE, REOPEN_QUESTION_FEATURE),
+        )
+        assertTrue(welcomeFull.supportsDismissQuestion)
+        assertTrue(welcomeFull.supportsReopenQuestion)
+        val welcomeOld = Welcome(1, "Studio", "0.22.2", "macos", features = listOf(TERMINAL_RESUME_FEATURE))
+        assertFalse(welcomeOld.supportsDismissQuestion)
+        assertFalse(welcomeOld.supportsReopenQuestion)
+
+        // 3. FeedPage.goal present vs omitted when null
+        val pageWithGoal = FeedPage(entries = emptyList(), before = null, goal = "Ship v1 cleanly")
+        val pageWithGoalJson = CompanionJson.encodeToJsonElement(pageWithGoal).jsonObject
+        assertEquals(JsonPrimitive("Ship v1 cleanly"), pageWithGoalJson["goal"])
+        assertEquals(pageWithGoal, CompanionJson.decodeFromJsonElement<FeedPage>(pageWithGoalJson))
+
+        val pageNoGoal = FeedPage(entries = emptyList(), before = null, goal = null)
+        val pageNoGoalJson = CompanionJson.encodeToJsonElement(pageNoGoal).jsonObject
+        assertFalse("goal must be omitted when null", "goal" in pageNoGoalJson)
+
+        // 4. Ask with replaces, reason, and all QuestionOutcome variants + Unknown forward compatibility
+        val askWire = """{"id":"e1","ts":"2026-10-20T09:00:00Z","from":"coder","to":[],"kind":"ask","question":"b","prompt":"B","choices":["yes"],"replaces":"a","reason":"new","outcome":{"kind":"answered","choice":"yes","note":"later"}}"""
+        val askEntry = CompanionJson.decodeFromJsonElement<FeedEntry>(CompanionJson.parseToJsonElement(askWire))
+        val askContent = askEntry.content as FeedContent.Ask
+        assertEquals("b", askContent.question)
+        assertEquals("a", askContent.replaces)
+        assertEquals("new", askContent.reason)
+        assertEquals(QuestionOutcome.Answered(choice = "yes", note = "later"), askContent.outcome)
+        assertEquals(CompanionJson.parseToJsonElement(askWire), CompanionJson.encodeToJsonElement(askEntry))
+
+        val outcomeCases = listOf(
+            QuestionOutcome.Answered(choice = "yes", note = null) to """{"kind":"answered","choice":"yes"}""",
+            QuestionOutcome.Dismissed to """{"kind":"dismissed"}""",
+            QuestionOutcome.Withdrawn(reason = "no longer needed") to """{"kind":"withdrawn","reason":"no longer needed"}""",
+            QuestionOutcome.Replaced(replacement = "q-new", reason = "clarified") to """{"kind":"replaced","replacement":"q-new","reason":"clarified"}""",
+        )
+        for ((outcome, expectedJson) in outcomeCases) {
+            val encoded = CompanionJson.encodeToJsonElement(outcome)
+            assertEquals(CompanionJson.parseToJsonElement(expectedJson), encoded)
+            assertEquals(outcome, CompanionJson.decodeFromJsonElement<QuestionOutcome>(encoded))
+        }
+
+        val unknownOutcomeWire = """{"id":"e2","ts":"2026-10-20T09:01:00Z","from":"coder","to":[],"kind":"ask","question":"c","prompt":"C","choices":null,"outcome":{"kind":"expired","at":123}}"""
+        val unknownOutcomeEntry = CompanionJson.decodeFromJsonElement<FeedEntry>(CompanionJson.parseToJsonElement(unknownOutcomeWire))
+        val unknownOutcome = (unknownOutcomeEntry.content as FeedContent.Ask).outcome
+        assertTrue(unknownOutcome is QuestionOutcome.Unknown)
+        assertEquals(CompanionJson.parseToJsonElement(unknownOutcomeWire), CompanionJson.encodeToJsonElement(unknownOutcomeEntry))
+
+        // 5. QuestionUpdate variants (reopened, dismissed, withdrawn with optional fields, unrecognized status)
+        val reopenedWire = """{"id":"e3","ts":"2026-10-20T09:02:00Z","from":"human","to":[],"kind":"questionUpdate","question":"a","status":"reopened"}"""
+        val reopenedEntry = CompanionJson.decodeFromJsonElement<FeedEntry>(CompanionJson.parseToJsonElement(reopenedWire))
+        assertEquals(
+            FeedContent.QuestionUpdate(question = "a", status = QuestionUpdateStatus.Reopened),
+            reopenedEntry.content,
+        )
+        assertEquals(CompanionJson.parseToJsonElement(reopenedWire), CompanionJson.encodeToJsonElement(reopenedEntry))
+
+        val dismissedWire = """{"id":"e3b","ts":"2026-10-20T09:02:30Z","from":"human","to":[],"kind":"questionUpdate","question":"a","status":"dismissed","asker":"coder","prompt":"Ship?"}"""
+        val dismissedEntry = CompanionJson.decodeFromJsonElement<FeedEntry>(CompanionJson.parseToJsonElement(dismissedWire))
+        assertEquals(
+            FeedContent.QuestionUpdate(
+                question = "a",
+                status = QuestionUpdateStatus.Dismissed,
+                asker = "coder",
+                prompt = "Ship?",
+            ),
+            dismissedEntry.content,
+        )
+        assertEquals(CompanionJson.parseToJsonElement(dismissedWire), CompanionJson.encodeToJsonElement(dismissedEntry))
+
+        val dismissedMinimalWire = """{"id":"e3c","ts":"2026-10-20T09:02:45Z","from":"human","to":[],"kind":"questionUpdate","question":"a","status":"dismissed"}"""
+        val dismissedMinimal = CompanionJson.decodeFromJsonElement<FeedEntry>(CompanionJson.parseToJsonElement(dismissedMinimalWire))
+        assertEquals(FeedContent.QuestionUpdate(question = "a", status = QuestionUpdateStatus.Dismissed), dismissedMinimal.content)
+        assertEquals(CompanionJson.parseToJsonElement(dismissedMinimalWire), CompanionJson.encodeToJsonElement(dismissedMinimal))
+
+        val withdrawnWire = """{"id":"e4","ts":"2026-10-20T09:03:00Z","from":"qa","to":[],"kind":"questionUpdate","question":"a","status":"withdrawn","reason":"done","asker":"qa","prompt":"Go?"}"""
+        val withdrawnEntry = CompanionJson.decodeFromJsonElement<FeedEntry>(CompanionJson.parseToJsonElement(withdrawnWire))
+        assertEquals(
+            FeedContent.QuestionUpdate(
+                question = "a",
+                status = QuestionUpdateStatus.Withdrawn,
+                reason = "done",
+                asker = "qa",
+                prompt = "Go?",
+            ),
+            withdrawnEntry.content,
+        )
+        assertEquals(CompanionJson.parseToJsonElement(withdrawnWire), CompanionJson.encodeToJsonElement(withdrawnEntry))
+
+        val unknownUpdateWire = """{"id":"e5","ts":"2026-10-20T09:04:00Z","from":"system","to":[],"kind":"questionUpdate","question":"a","status":"snoozed"}"""
+        val unknownUpdateEntry = CompanionJson.decodeFromJsonElement<FeedEntry>(CompanionJson.parseToJsonElement(unknownUpdateWire))
+        assertEquals(
+            FeedContent.QuestionUpdate(question = "a", status = QuestionUpdateStatus.Unrecognized("snoozed")),
+            unknownUpdateEntry.content,
+        )
+        assertEquals(CompanionJson.parseToJsonElement(unknownUpdateWire), CompanionJson.encodeToJsonElement(unknownUpdateEntry))
+
+        // 6. Answer with and without note
+        val answerWithNoteWire = """{"id":"e6","ts":"2026-10-20T09:05:00Z","from":"human","to":[],"kind":"answer","question":"b","text":"yes","note":"ship after CI"}"""
+        val answerWithNote = CompanionJson.decodeFromJsonElement<FeedEntry>(CompanionJson.parseToJsonElement(answerWithNoteWire))
+        assertEquals(FeedContent.Answer(question = "b", text = "yes", note = "ship after CI"), answerWithNote.content)
+        assertEquals(CompanionJson.parseToJsonElement(answerWithNoteWire), CompanionJson.encodeToJsonElement(answerWithNote))
+
+        val answerNoNote = FeedEntry("e7", "2026-10-20T09:06:00Z", "human", emptyList(), FeedContent.Answer("b", "yes", null))
+        assertFalse("note" in CompanionJson.encodeToJsonElement(answerNoNote).jsonObject)
+    }
 }

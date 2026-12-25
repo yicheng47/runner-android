@@ -1,8 +1,36 @@
 package com.wycstudios.runner.android.services.keepalive
 
+import android.content.Context
+import com.wycstudios.runner.android.R
 import com.wycstudios.runner.android.models.RouteKind
 import com.wycstudios.runner.android.services.connection.HostConnectionState
 import com.wycstudios.runner.android.stores.AppPreferences
+
+data class KeepAliveStrings(
+    val connectedTitle: (String) -> String = { "Connected to $it" },
+    val connectingTitle: (String) -> String = { "Connecting to $it…" },
+    val reconnectingTitle: (String) -> String = { "Reconnecting to $it…" },
+    val bodyRouteRtt: (String, Int) -> String = { route, rtt -> "$route · $rtt ms · End-to-end encrypted · Tap to open" },
+    val bodyRoute: (String) -> String = { route -> "$route · End-to-end encrypted · Tap to open" },
+    val bodyKeepingWarm: String = "Keeping host channel ready · Tap to open",
+    val routeLan: String = "LAN",
+    val routeTailscale: String = "Tailscale",
+    val routeRelay: String = "Relay",
+) {
+    companion object {
+        fun fromContext(context: Context): KeepAliveStrings = KeepAliveStrings(
+            connectedTitle = { host -> context.getString(R.string.notif_keepalive_connected_title, host) },
+            connectingTitle = { host -> context.getString(R.string.notif_keepalive_connecting_title, host) },
+            reconnectingTitle = { host -> context.getString(R.string.notif_keepalive_reconnecting_title, host) },
+            bodyRouteRtt = { route, rtt -> context.getString(R.string.notif_keepalive_body_route_rtt, route, rtt) },
+            bodyRoute = { route -> context.getString(R.string.notif_keepalive_body_route, route) },
+            bodyKeepingWarm = context.getString(R.string.notif_keepalive_body_keeping_warm),
+            routeLan = context.getString(R.string.route_lan),
+            routeTailscale = context.getString(R.string.route_tailscale),
+            routeRelay = context.getString(R.string.route_relay),
+        )
+    }
+}
 
 data class KeepAliveSnapshot(
     val keepAliveEnabled: Boolean,
@@ -48,7 +76,10 @@ data class KeepAliveDecision(
  */
 object KeepAlivePolicy {
 
-    fun evaluate(snapshot: KeepAliveSnapshot): KeepAliveDecision {
+    fun evaluate(
+        snapshot: KeepAliveSnapshot,
+        strings: KeepAliveStrings = KeepAliveStrings(),
+    ): KeepAliveDecision {
         if (!snapshot.keepAliveEnabled) {
             return stopped(KeepAliveStatus.Disabled)
         }
@@ -101,6 +132,7 @@ object KeepAlivePolicy {
                 hostName = hostName,
                 conn = conn,
                 nextIdleCheckDelayMs = remainingMs,
+                strings = strings,
             )
         }
 
@@ -108,6 +140,7 @@ object KeepAlivePolicy {
             hostName = hostName,
             conn = conn,
             nextIdleCheckDelayMs = null,
+            strings = strings,
         )
     }
 
@@ -115,6 +148,7 @@ object KeepAlivePolicy {
         hostName: String,
         conn: HostConnectionState,
         nextIdleCheckDelayMs: Long?,
+        strings: KeepAliveStrings,
     ): KeepAliveDecision {
         val connected = conn as? HostConnectionState.Connected
         val route = connected?.route
@@ -123,20 +157,14 @@ object KeepAlivePolicy {
         val reconnecting = connected == null && !connecting
 
         val title = when {
-            connected != null -> "Connected to $hostName"
-            connecting -> "Connecting to $hostName…"
-            else -> "Reconnecting to $hostName…"
+            connected != null -> strings.connectedTitle(hostName)
+            connecting -> strings.connectingTitle(hostName)
+            else -> strings.reconnectingTitle(hostName)
         }
-        val body = buildString {
-            if (route != null) {
-                append(routeLabel(route))
-                if (rtt != null) {
-                    append(" · ").append(rtt).append(" ms")
-                }
-                append(" · End-to-end encrypted · Tap to open")
-            } else {
-                append("Keeping host channel ready · Tap to open")
-            }
+        val body = when {
+            route != null && rtt != null -> strings.bodyRouteRtt(routeLabel(route, strings), rtt)
+            route != null -> strings.bodyRoute(routeLabel(route, strings))
+            else -> strings.bodyKeepingWarm
         }
         return KeepAliveDecision(
             shouldRunService = true,
@@ -163,9 +191,12 @@ object KeepAlivePolicy {
         notificationBody = "",
     )
 
-    fun routeLabel(route: RouteKind): String = when (route) {
-        RouteKind.Lan -> "LAN"
-        RouteKind.Tailscale -> "Tailscale"
-        RouteKind.Relay -> "Relay"
+    fun routeLabel(
+        route: RouteKind,
+        strings: KeepAliveStrings = KeepAliveStrings(),
+    ): String = when (route) {
+        RouteKind.Lan -> strings.routeLan
+        RouteKind.Tailscale -> strings.routeTailscale
+        RouteKind.Relay -> strings.routeRelay
     }
 }

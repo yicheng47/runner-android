@@ -3,6 +3,8 @@ package com.wycstudios.runner.android.stores
 import com.wycstudios.runner.android.models.Account
 import com.wycstudios.runner.android.models.Computer
 import com.wycstudios.runner.android.models.DEFAULT_ORIGIN
+import com.wycstudios.runner.android.models.OriginValidationError
+import com.wycstudios.runner.android.models.OriginValidationException
 import com.wycstudios.runner.android.models.OriginValidator
 import com.wycstudios.runner.android.models.Secret
 import com.wycstudios.runner.android.models.SecretRedactor
@@ -27,8 +29,18 @@ import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.util.concurrent.atomic.AtomicLong
 
+sealed class AccountSignedOutReason {
+    data class InvalidOrigin(val error: OriginValidationError) : AccountSignedOutReason()
+    data object CodeExpired : AccountSignedOutReason()
+    data object RequestDenied : AccountSignedOutReason()
+    data object SessionRevoked : AccountSignedOutReason()
+}
+
 sealed class AccountState {
-    data class SignedOut(val lastError: String? = null) : AccountState()
+    data class SignedOut(
+        val lastError: String? = null,
+        val lastErrorReason: AccountSignedOutReason? = null,
+    ) : AccountState()
 
     data class Enrolling(
         val origin: String,
@@ -130,7 +142,10 @@ class AccountStore(
             synchronized(stateLock) {
                 activeCredential = null
                 generation.incrementAndGet()
-                _state.value = AccountState.SignedOut(lastError = err.message?.let(SecretRedactor::redact))
+                _state.value = AccountState.SignedOut(
+                    lastError = err.message?.let(SecretRedactor::redact),
+                    lastErrorReason = (err as? OriginValidationException)?.let { AccountSignedOutReason.InvalidOrigin(it.error) },
+                )
             }
             return Result.failure(err)
         }
@@ -175,7 +190,10 @@ class AccountStore(
             synchronized(stateLock) {
                 if (generation.get() == pollGen && _state.value === enrolling) {
                     generation.incrementAndGet()
-                    _state.value = AccountState.SignedOut(lastError = "Sign-in code expired.")
+                    _state.value = AccountState.SignedOut(
+                        lastError = "Sign-in code expired.",
+                        lastErrorReason = AccountSignedOutReason.CodeExpired,
+                    )
                 }
             }
             return Result.success(EnrollmentState.Expired)
@@ -193,11 +211,17 @@ class AccountStore(
                 EnrollmentState.Pending, EnrollmentState.Unspecified -> Unit
                 EnrollmentState.Denied -> {
                     generation.incrementAndGet()
-                    _state.value = AccountState.SignedOut(lastError = "Sign-in request was denied.")
+                    _state.value = AccountState.SignedOut(
+                        lastError = "Sign-in request was denied.",
+                        lastErrorReason = AccountSignedOutReason.RequestDenied,
+                    )
                 }
                 EnrollmentState.Expired -> {
                     generation.incrementAndGet()
-                    _state.value = AccountState.SignedOut(lastError = "Sign-in code expired.")
+                    _state.value = AccountState.SignedOut(
+                        lastError = "Sign-in code expired.",
+                        lastErrorReason = AccountSignedOutReason.CodeExpired,
+                    )
                 }
                 EnrollmentState.Approved -> {
                     val cred = AccountCredential(
@@ -390,6 +414,7 @@ class AccountStore(
                                 generation.incrementAndGet()
                                 _state.value = AccountState.SignedOut(
                                     lastError = "Session revoked. Sign in again to use Relay.",
+                                    lastErrorReason = AccountSignedOutReason.SessionRevoked,
                                 )
                                 runCatching { secretStore.deleteAccountCredential() }
                             } else {
@@ -420,6 +445,7 @@ class AccountStore(
             generation.incrementAndGet()
             _state.value = AccountState.SignedOut(
                 lastError = "Session revoked. Sign in again to use Relay.",
+                lastErrorReason = AccountSignedOutReason.SessionRevoked,
             )
             runCatching { secretStore.deleteAccountCredential() }
         }
@@ -496,7 +522,10 @@ class AccountStore(
             return AccountState.SignedOut(lastError = err.message?.let(SecretRedactor::redact)) to null
         } ?: return AccountState.SignedOut() to null
         val canonical = OriginValidator.canonicalOrigin(saved.origin).getOrNull()
-            ?: return AccountState.SignedOut(lastError = "Saved account has an invalid origin.") to null
+            ?: return AccountState.SignedOut(
+                lastError = OriginValidationError.SavedAccountInvalidOrigin.message,
+                lastErrorReason = AccountSignedOutReason.InvalidOrigin(OriginValidationError.SavedAccountInvalidOrigin),
+            ) to null
         val normalized = saved.copy(origin = canonical)
         return AccountState.SignedIn(
             origin = normalized.origin,

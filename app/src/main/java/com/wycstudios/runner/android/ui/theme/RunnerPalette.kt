@@ -667,6 +667,12 @@ data class RunnerColors(
     val warn: Color = Color(spec.warn),
     val warnTint: Color = Color(spec.warn).copy(alpha = if (spec.isLight) 0.12f else 0.13f),
     val warnBorder: Color = Color(spec.warn).copy(alpha = if (spec.isLight) 0.30f else 0.32f),
+    val warnText: Color = RunnerContrast.ensureContrast(
+        color = Color(spec.warn),
+        reference = Color(spec.warn).copy(alpha = if (spec.isLight) 0.12f else 0.13f).compositeOver(Color(spec.panel)),
+        minRatio = 4.6,
+        darken = spec.isLight,
+    ),
     val danger: Color = Color(spec.danger),
     val dangerTint: Color = Color(spec.danger).copy(alpha = if (spec.isLight) 0.12f else 0.15f),
     val dangerBorder: Color = Color(spec.danger).copy(alpha = 0.32f),

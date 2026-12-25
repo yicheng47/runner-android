@@ -46,6 +46,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -53,9 +55,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.LifecycleResumeEffect
+import com.wycstudios.runner.android.R
 import com.wycstudios.runner.android.models.DEFAULT_DIRECT_PORT
 import com.wycstudios.runner.android.models.DirectEndpoint
 import com.wycstudios.runner.android.models.DirectEndpointTestResult
+import com.wycstudios.runner.android.models.DirectEndpointValidationError
 import com.wycstudios.runner.android.models.RouteKind
 import com.wycstudios.runner.android.services.connection.HostConnectionState
 import com.wycstudios.runner.android.stores.Hosts
@@ -70,6 +74,10 @@ import com.wycstudios.runner.android.ui.components.RunnerStatusBanner
 import com.wycstudios.runner.android.ui.components.RunnerSwitch
 import com.wycstudios.runner.android.ui.components.RunnerTopBar
 import com.wycstudios.runner.android.ui.components.platformIcon
+import com.wycstudios.runner.android.ui.i18n.AppLocale
+import com.wycstudios.runner.android.ui.i18n.LocalAppLocale
+import com.wycstudios.runner.android.ui.i18n.LocalValidationMessages
+import com.wycstudios.runner.android.ui.i18n.LocalValidationStrings
 import com.wycstudios.runner.android.ui.onboarding.ExternalLinks
 import com.wycstudios.runner.android.ui.permissions.LocalNetworkPermission
 import com.wycstudios.runner.android.ui.theme.RunnerThemeTokens
@@ -90,6 +98,9 @@ fun ComputerDetailScreen(
 ) {
     val colors = RunnerThemeTokens.colors
     val context = LocalContext.current
+    val resources = LocalResources.current
+    val appLocale = LocalAppLocale.current
+    val routeStrings = remember(context) { RouteControlStrings.fromContext(context) }
     val scope = rememberCoroutineScope()
     val computers by hosts.computers.collectAsState()
     val prefs by preferencesStore.preferences.collectAsState()
@@ -140,18 +151,19 @@ fun ComputerDetailScreen(
 
         if (computer == null) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("Computer not found.", color = colors.fg2)
+                Text(stringResource(R.string.computers_not_found), color = colors.fg2)
             }
             return@Column
         }
 
-        val projection = remember(computer, activeConn, prefs.defaultRoutePriority, isSignedIn, localOrder, hasLanGrant) {
+        val projection = remember(computer, activeConn, prefs.defaultRoutePriority, isSignedIn, localOrder, hasLanGrant, routeStrings) {
             val base = RouteControlProjector.project(
                 computer = computer,
                 activeConnectionState = activeConn,
                 globalDefaultPriority = prefs.defaultRoutePriority,
                 isSignedIn = isSignedIn,
                 hasLanPermission = hasLanGrant,
+                strings = routeStrings,
             )
             val rowsByKind = base.rows.associateBy { it.kind }
             val orderedRows = localOrder.mapNotNull { rowsByKind[it] }
@@ -224,17 +236,27 @@ fun ComputerDetailScreen(
                                     ),
                             )
                             val statusText = when {
-                                computer.isTurnedOff -> "Turned off"
+                                computer.isTurnedOff -> stringResource(R.string.conn_turned_off)
                                 connected != null -> {
-                                    val r = RouteControlProjector.shortLabel(connected.route)
+                                    val r = RouteControlProjector.shortLabel(connected.route, routeStrings)
                                     val rtt = connected.rttMs
-                                    if (rtt != null) "Connected · $r · $rtt ms · encrypted"
-                                    else "Connected · $r · encrypted"
+                                    if (rtt != null) {
+                                        stringResource(R.string.computers_status_connected_rtt, r, rtt)
+                                    } else {
+                                        stringResource(R.string.computers_status_connected, r)
+                                    }
                                 }
-                                activeConn is HostConnectionState.Revoked -> "Access revoked"
-                                activeConn is HostConnectionState.Connecting -> "Connecting…"
-                                computer.online -> "Standby · reachable"
-                                else -> "Offline"
+                                activeConn is HostConnectionState.Revoked -> stringResource(R.string.conn_access_revoked)
+                                activeConn is HostConnectionState.Connecting -> stringResource(R.string.conn_connecting)
+                                computer.online -> stringResource(R.string.conn_standby_reachable)
+                                else -> {
+                                    val age = AppLocale.formatRelativeOfflineAge(computer.lastSeenAt, language = appLocale)
+                                    if (age != null) {
+                                        stringResource(R.string.conn_offline_seen, age)
+                                    } else {
+                                        stringResource(R.string.conn_offline)
+                                    }
+                                }
                             }
                             Text(
                                 text = statusText,
@@ -267,15 +289,23 @@ fun ComputerDetailScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        PathEndpointPill(icon = RunnerIcons.Smartphone, label = "Phone", active = connected != null)
+                        PathEndpointPill(
+                            icon = RunnerIcons.Smartphone,
+                            label = stringResource(R.string.computers_phone_short),
+                            active = connected != null,
+                        )
                         val middleLabel = when {
-                            computer.isTurnedOff -> "Turned off"
+                            computer.isTurnedOff -> stringResource(R.string.conn_turned_off)
                             connected != null -> {
-                                val r = RouteControlProjector.shortLabel(connected.route)
+                                val r = RouteControlProjector.shortLabel(connected.route, routeStrings)
                                 val rtt = connected.rttMs
-                                if (rtt != null) "$r · $rtt ms →" else "$r →"
+                                if (rtt != null) {
+                                    stringResource(R.string.computers_path_rtt, r, rtt)
+                                } else {
+                                    stringResource(R.string.computers_path_route, r)
+                                }
                             }
-                            else -> "Standby"
+                            else -> stringResource(R.string.conn_standby)
                         }
                         Box(
                             modifier = Modifier
@@ -307,11 +337,18 @@ fun ComputerDetailScreen(
                 item(key = "lan_perm_detail_banner") {
                     val settingsFallback = askedLanPermission && !LocalNetworkPermission.shouldShowRationale(context)
                     RunnerStatusBanner(
-                        title = "Local network permission required for LAN",
-                        body = "Grant Local network access on Android to dial or verify ${computer.lanEndpoint?.formatHostPort() ?: "LAN endpoints"}. Tailscale and Relay work without it.",
+                        title = stringResource(R.string.perm_lan_required_detail_title),
+                        body = stringResource(
+                            R.string.perm_lan_required_detail_body,
+                            computer.lanEndpoint?.formatHostPort() ?: stringResource(R.string.perm_lan_endpoints_fallback),
+                        ),
                         tone = BannerTone.Warning,
                         icon = RunnerIcons.WifiOff,
-                        primaryActionLabel = if (settingsFallback) "Open app settings" else "Allow local network",
+                        primaryActionLabel = if (settingsFallback) {
+                            stringResource(R.string.perm_open_app_settings)
+                        } else {
+                            stringResource(R.string.perm_allow_local_network)
+                        },
                         onPrimaryAction = {
                             if (settingsFallback) {
                                 LocalNetworkPermission.openAppSettings(context)
@@ -326,13 +363,15 @@ fun ComputerDetailScreen(
             if (activeConn is HostConnectionState.Revoked) {
                 item(key = "revoked_banner") {
                     RunnerStatusBanner(
-                        title = "Access revoked on ${computer.name}",
-                        body = "Re-pair in place to reconnect without losing saved LAN/Tailscale routes.",
+                        title = stringResource(R.string.computers_revoked_title, computer.name),
+                        body = stringResource(R.string.computers_revoked_body),
                         tone = BannerTone.Warning,
                         icon = RunnerIcons.ShieldAlert,
-                        primaryActionLabel = "Re-pair with QR or link",
+                        primaryActionLabel = stringResource(R.string.computers_repair_qr),
                         onPrimaryAction = onScanQrForComputer,
-                        secondaryActionLabel = if (isSignedIn && computer.relayHostId != null) "Re-pair with PIN" else null,
+                        secondaryActionLabel = if (isSignedIn && computer.relayHostId != null) {
+                            stringResource(R.string.computers_repair_pin)
+                        } else null,
                         onSecondaryAction = if (isSignedIn && computer.relayHostId != null) {
                             { onRepairWithPin(computer.relayHostId, computer.name) }
                         } else null,
@@ -344,10 +383,10 @@ fun ComputerDetailScreen(
             item(key = "routes_card") {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     RunnerSectionLabel(
-                        text = "Routes",
+                        text = stringResource(R.string.computers_routes_section),
                         trailing = {
                             Text(
-                                text = "Reset to default",
+                                text = stringResource(R.string.computers_routes_reset),
                                 style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                                 color = colors.accent,
                                 modifier = Modifier
@@ -370,7 +409,7 @@ fun ComputerDetailScreen(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Text(
-                                text = "Priority",
+                                text = stringResource(R.string.computers_priority_label),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colors.fg2,
                             )
@@ -391,7 +430,7 @@ fun ComputerDetailScreen(
                                         .padding(horizontal = 8.dp, vertical = 4.dp),
                                 ) {
                                     Text(
-                                        text = "${idx + 1} ${RouteControlProjector.shortLabel(kind)}",
+                                        text = "${idx + 1} ${RouteControlProjector.shortLabel(kind, routeStrings)}",
                                         style = MaterialTheme.typography.labelMedium,
                                         color = if (isActiveRoute) colors.accent else colors.fg2,
                                     )
@@ -490,12 +529,12 @@ fun ComputerDetailScreen(
                             }
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "Turned off",
+                                    text = stringResource(R.string.conn_turned_off),
                                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                                     color = colors.fg,
                                 )
                                 Text(
-                                    text = "Pause all outgoing connections to this computer",
+                                    text = stringResource(R.string.computers_turned_off_subtitle),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = colors.fg2,
                                 )
@@ -510,7 +549,7 @@ fun ComputerDetailScreen(
                     }
 
                     Text(
-                        text = "Drag handles to reorder. Tap LAN or Tailscale to edit and verify its address.",
+                        text = stringResource(R.string.computers_routes_drag_hint),
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.fg3,
                         modifier = Modifier.padding(horizontal = 4.dp),
@@ -531,7 +570,7 @@ fun ComputerDetailScreen(
                     ) {
                         Icon(RunnerIcons.QrCode, null, tint = colors.accent, modifier = Modifier.size(18.dp))
                         Text(
-                            text = "Scan QR or paste link",
+                            text = stringResource(R.string.computers_scan_or_paste),
                             style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                             color = colors.accent,
                             modifier = Modifier.weight(1f),
@@ -544,13 +583,41 @@ fun ComputerDetailScreen(
             // Pairing info & Forget
             item(key = "pairing_section") {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    RunnerSectionLabel(text = "Pairing")
+                    RunnerSectionLabel(text = stringResource(R.string.computers_pairing_section))
                     RunnerCard {
+                        val pairedDateLabel = remember(computer.pairedAt, appLocale) {
+                            AppLocale.formatPairedDate(computer.pairedAt, language = appLocale)
+                        }
+                        if (pairedDateLabel != null) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.computers_paired_date),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = colors.fg2,
+                                )
+                                Text(
+                                    text = pairedDateLabel,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.fg,
+                                )
+                            }
+                            RunnerDivider()
+                        }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clickable {
-                                    ExternalLinks.copyToClipboard(context, "Computer fingerprint", computer.fingerprint)
+                                    ExternalLinks.copyToClipboard(
+                                        context,
+                                        resources.getString(R.string.common_clipboard_fingerprint_label),
+                                        computer.fingerprint,
+                                    )
                                     copiedFingerprint = true
                                 }
                                 .padding(horizontal = 16.dp, vertical = 14.dp),
@@ -558,7 +625,11 @@ fun ComputerDetailScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
-                                text = if (copiedFingerprint) "Fingerprint (copied)" else "Fingerprint",
+                                text = if (copiedFingerprint) {
+                                    stringResource(R.string.computers_fingerprint_copied)
+                                } else {
+                                    stringResource(R.string.confirm_pair_fingerprint)
+                                },
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = colors.fg2,
                             )
@@ -579,7 +650,7 @@ fun ComputerDetailScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
                                 Text(
-                                    text = "Re-pair with 6-digit PIN",
+                                    text = stringResource(R.string.computers_repair_six_digit_pin),
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = colors.fg,
                                 )
@@ -597,7 +668,7 @@ fun ComputerDetailScreen(
                         ) {
                             Icon(RunnerIcons.MinusCircle, null, tint = colors.danger, modifier = Modifier.size(18.dp))
                             Text(
-                                text = "Forget ${computer.name}",
+                                text = stringResource(R.string.computers_forget_action, computer.name),
                                 style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                                 color = colors.danger,
                             )
@@ -641,9 +712,9 @@ fun ComputerDetailScreen(
                 containerColor = colors.panel,
                 titleContentColor = colors.fg,
                 textContentColor = colors.fg2,
-                title = { Text("Forget ${computer.name}?") },
+                title = { Text(stringResource(R.string.computers_forget_title, computer.name)) },
                 text = {
-                    Text("This removes saved pairing keys and direct routes for ${computer.name} on this phone. You can pair it again later.")
+                    Text(stringResource(R.string.computers_forget_body, computer.name))
                 },
                 confirmButton = {
                     TextButton(
@@ -654,17 +725,19 @@ fun ComputerDetailScreen(
                                 val res = hosts.forgetComputer(fingerprint)
                                 res.fold(
                                     onSuccess = { onForgotten() },
-                                    onFailure = { forgetError = it.message ?: "Failed to forget computer." },
+                                    onFailure = {
+                                        forgetError = it.message ?: resources.getString(R.string.computers_forget_failed)
+                                    },
                                 )
                             }
                         },
                     ) {
-                        Text("Forget", color = colors.danger)
+                        Text(stringResource(R.string.computers_forget_confirm), color = colors.danger)
                     }
                 },
                 dismissButton = {
                     TextButton(onClick = { confirmForget = false }) {
-                        Text("Cancel", color = colors.fg2)
+                        Text(stringResource(R.string.common_cancel), color = colors.fg2)
                     }
                 },
             )
@@ -729,7 +802,7 @@ private fun RouteRowItem(
         ) {
             Icon(
                 imageVector = RunnerIcons.GripVertical,
-                contentDescription = "Reorder ${row.title}",
+                contentDescription = stringResource(R.string.computers_reorder_cd, row.title),
                 tint = colors.fg3,
                 modifier = Modifier.size(16.dp),
             )
@@ -817,11 +890,16 @@ private fun ManualEndpointEditorSheet(
 ) {
     val colors = RunnerThemeTokens.colors
     val context = LocalContext.current
+    val resources = LocalResources.current
+    val validationStrings = remember(resources) { LocalValidationStrings.fromResources(resources) }
+    val appLocale = LocalAppLocale.current
+    val routeStrings = remember(context) { RouteControlStrings.fromContext(context) }
     val scope = rememberCoroutineScope()
     var address by remember { mutableStateOf(initialEndpoint?.address ?: "") }
     var portText by remember { mutableStateOf((initialEndpoint?.port ?: DEFAULT_DIRECT_PORT).toString()) }
     var testing by remember { mutableStateOf(false) }
     var feedbackError by remember { mutableStateOf<String?>(null) }
+    var feedbackValidationError by remember { mutableStateOf<DirectEndpointValidationError?>(null) }
     var feedbackSuccess by remember { mutableStateOf<String?>(null) }
     var askedLanPerm by remember { mutableStateOf(false) }
     var lanDenied by remember { mutableStateOf(false) }
@@ -830,17 +908,23 @@ private fun ManualEndpointEditorSheet(
         val port = portText.toIntOrNull() ?: return
         testing = true
         feedbackError = null
+        feedbackValidationError = null
         feedbackSuccess = null
         scope.launch {
             val result = onTestAndSave(address.trim(), port)
             testing = false
             when (result) {
                 is DirectEndpointTestResult.Reachable -> {
-                    feedbackSuccess = "Authenticated (${result.rttMs} ms RTT)."
+                    feedbackSuccess = resources.getString(R.string.computers_editor_verified_rtt, result.rttMs)
                     onDismiss()
                 }
                 is DirectEndpointTestResult.Failed -> {
-                    feedbackError = result.message
+                    feedbackValidationError = result.validationError
+                    feedbackError = LocalValidationMessages.formatDirectEndpointError(
+                        validationError = result.validationError,
+                        rawMessage = result.message,
+                        strings = validationStrings,
+                    )
                 }
             }
         }
@@ -859,7 +943,11 @@ private fun ManualEndpointEditorSheet(
         }
     }
 
-    val routeTitle = if (route == RouteKind.Lan) "Local network address" else "Tailscale address"
+    val routeTitle = if (route == RouteKind.Lan) {
+        stringResource(R.string.computers_editor_lan_title)
+    } else {
+        stringResource(R.string.computers_editor_ts_title)
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -879,7 +967,7 @@ private fun ManualEndpointEditorSheet(
                 color = colors.fg,
             )
             Text(
-                text = "Runner verifies the host's encrypted Noise identity and Companion v1 handshake before saving.",
+                text = stringResource(R.string.computers_editor_desc),
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.fg2,
             )
@@ -890,7 +978,15 @@ private fun ManualEndpointEditorSheet(
                     feedbackError = null
                     feedbackSuccess = null
                 },
-                label = { Text(if (route == RouteKind.Lan) "IP address" else "Tailscale IP or MagicDNS") },
+                label = {
+                    Text(
+                        if (route == RouteKind.Lan) {
+                            stringResource(R.string.computers_editor_lan_label)
+                        } else {
+                            stringResource(R.string.computers_editor_ts_label)
+                        },
+                    )
+                },
                 placeholder = { Text(if (route == RouteKind.Lan) "192.168.1.42" else "mac-studio.tail1a2b.ts.net") },
                 singleLine = true,
                 textStyle = MaterialTheme.typography.bodyMedium.copy(
@@ -910,7 +1006,7 @@ private fun ManualEndpointEditorSheet(
                     portText = it.filter { ch -> ch.isDigit() }.take(5)
                     feedbackError = null
                 },
-                label = { Text("Port") },
+                label = { Text(stringResource(R.string.computers_editor_port_label)) },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 textStyle = MaterialTheme.typography.bodyMedium.copy(
@@ -928,11 +1024,15 @@ private fun ManualEndpointEditorSheet(
             if (route == RouteKind.Lan && !hasLanGrant && lanDenied) {
                 val settingsFallback = askedLanPerm && !LocalNetworkPermission.shouldShowRationale(context)
                 RunnerStatusBanner(
-                    title = "Local network access denied",
-                    body = "Allow Local network permission on Android to verify and save a LAN endpoint.",
+                    title = stringResource(R.string.confirm_pair_lan_denied_title),
+                    body = stringResource(R.string.perm_lan_denied_editor_body),
                     tone = BannerTone.Warning,
                     icon = RunnerIcons.WifiOff,
-                    primaryActionLabel = if (settingsFallback) "Open app settings" else "Allow local network",
+                    primaryActionLabel = if (settingsFallback) {
+                        stringResource(R.string.perm_open_app_settings)
+                    } else {
+                        stringResource(R.string.perm_allow_local_network)
+                    },
                     onPrimaryAction = {
                         if (settingsFallback) {
                             LocalNetworkPermission.openAppSettings(context)
@@ -943,17 +1043,24 @@ private fun ManualEndpointEditorSheet(
                 )
             }
 
-            if (feedbackError != null) {
+            val resolvedFeedbackError = feedbackError?.let { raw ->
+                LocalValidationMessages.formatDirectEndpointError(
+                    validationError = feedbackValidationError,
+                    rawMessage = raw,
+                    strings = validationStrings,
+                )
+            }
+            if (resolvedFeedbackError != null) {
                 RunnerStatusBanner(
-                    title = "Verification failed — not saved",
-                    body = feedbackError!!,
+                    title = stringResource(R.string.computers_editor_verify_failed_title),
+                    body = resolvedFeedbackError,
                     tone = BannerTone.Warning,
                     icon = RunnerIcons.WifiOff,
                 )
             }
             if (feedbackSuccess != null) {
                 RunnerStatusBanner(
-                    title = "Verified & saved",
+                    title = stringResource(R.string.computers_editor_verified_title),
                     body = feedbackSuccess!!,
                     tone = BannerTone.Neutral,
                     icon = RunnerIcons.ShieldCheck,
@@ -961,7 +1068,11 @@ private fun ManualEndpointEditorSheet(
             }
 
             RunnerPrimaryButton(
-                text = if (testing) "Verifying…" else "Test & Save",
+                text = if (testing) {
+                    stringResource(R.string.computers_editor_verifying)
+                } else {
+                    stringResource(R.string.computers_editor_test_save)
+                },
                 icon = RunnerIcons.ShieldCheck,
                 enabled = !testing && address.isNotBlank() && portText.toIntOrNull() in 1..65535,
                 onClick = {
