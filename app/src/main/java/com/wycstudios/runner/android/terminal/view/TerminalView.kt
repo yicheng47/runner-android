@@ -33,6 +33,25 @@ import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.roundToInt
 
+internal enum class TerminalCanvasTapAction {
+    DismissSelection,
+    OpenLink,
+    SendMouseClick,
+    None,
+}
+
+internal fun resolveTerminalCanvasTap(
+    hasSelectionActions: Boolean,
+    hasEligibleLink: Boolean,
+    interactive: Boolean,
+    capturesMouse: Boolean,
+): TerminalCanvasTapAction = when {
+    hasSelectionActions -> TerminalCanvasTapAction.DismissSelection
+    hasEligibleLink -> TerminalCanvasTapAction.OpenLink
+    interactive && capturesMouse -> TerminalCanvasTapAction.SendMouseClick
+    else -> TerminalCanvasTapAction.None
+}
+
 // Constructed by AndroidView with its retained session, never inflated from XML.
 @SuppressLint("ViewConstructor")
 internal class TerminalView(context: Context, private val controller: TerminalController) : View(context) {
@@ -85,7 +104,6 @@ internal class TerminalView(context: Context, private val controller: TerminalCo
     var pasteLabel: String = "Paste"
     var onText: (String, Int) -> Unit = { _, _ -> }
     var onKey: (TerminalKey, Int) -> Unit = { _, _ -> }
-    var onTap: () -> Unit = {}
 
     init {
         isFocusableInTouchMode = true
@@ -331,19 +349,36 @@ internal class TerminalView(context: Context, private val controller: TerminalCo
         }
 
         override fun onSingleTapUp(e: MotionEvent): Boolean {
-            if (actions != null) {
-                actions?.finish()
-                return true
-            }
             val x = e.col().toInt()
             val y = e.row().toInt()
-            val uri = (engine.link(x, y) ?: rows.linkAt(x, y))?.let(Uri::parse)
-            if (uri != null && uri.scheme?.lowercase() in setOf("https", "http") && !uri.host.isNullOrEmpty()) {
-                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
-                return true
+            val uri = if (actions == null) {
+                (engine.link(x, y) ?: rows.linkAt(x, y))?.let(Uri::parse)
+                    ?.takeIf { it.scheme?.lowercase() in setOf("https", "http") && !it.host.isNullOrEmpty() }
+            } else {
+                null
             }
-            if (controller.interactive && engine.capturesMouse()) controller.send(engine.click(e.col(), e.row()))
-            return this@TerminalView.performClick()
+            return when (
+                resolveTerminalCanvasTap(
+                    hasSelectionActions = actions != null,
+                    hasEligibleLink = uri != null,
+                    interactive = controller.interactive,
+                    capturesMouse = engine.capturesMouse(),
+                )
+            ) {
+                TerminalCanvasTapAction.DismissSelection -> {
+                    actions?.finish()
+                    true
+                }
+                TerminalCanvasTapAction.OpenLink -> {
+                    if (uri != null) runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
+                    true
+                }
+                TerminalCanvasTapAction.SendMouseClick -> {
+                    controller.send(engine.click(e.col(), e.row()))
+                    this@TerminalView.performClick()
+                }
+                TerminalCanvasTapAction.None -> this@TerminalView.performClick()
+            }
         }
 
         override fun onScroll(e1: MotionEvent?, e2: MotionEvent, distanceX: Float, distanceY: Float): Boolean {
@@ -374,7 +409,6 @@ internal class TerminalView(context: Context, private val controller: TerminalCo
 
     override fun performClick(): Boolean {
         super.performClick()
-        if (live) onTap()
         return true
     }
 

@@ -118,4 +118,62 @@ class TerminalInputTest {
         assertEquals(0, clamped.terminalDeletes)
         assertFalse(clamped.hasBufferSelection)
     }
+
+    @Test
+    fun resolveTerminalCanvasTapPrioritizesSelectionLinkAndMouseClickWithoutKeyboardTrigger() {
+        assertEquals(
+            listOf(
+                TerminalCanvasTapAction.DismissSelection,
+                TerminalCanvasTapAction.OpenLink,
+                TerminalCanvasTapAction.SendMouseClick,
+                TerminalCanvasTapAction.None,
+            ),
+            TerminalCanvasTapAction.entries,
+        )
+        assertEquals(
+            TerminalCanvasTapAction.DismissSelection,
+            resolveTerminalCanvasTap(
+                hasSelectionActions = true,
+                hasEligibleLink = true,
+                interactive = true,
+                capturesMouse = true,
+            ),
+        )
+        assertEquals(
+            TerminalCanvasTapAction.OpenLink,
+            resolveTerminalCanvasTap(
+                hasSelectionActions = false,
+                hasEligibleLink = true,
+                interactive = true,
+                capturesMouse = true,
+            ),
+        )
+        assertEquals(
+            TerminalCanvasTapAction.SendMouseClick,
+            resolveTerminalCanvasTap(
+                hasSelectionActions = false,
+                hasEligibleLink = false,
+                interactive = true,
+                capturesMouse = true,
+            ),
+        )
+        assertEquals(
+            TerminalCanvasTapAction.None,
+            resolveTerminalCanvasTap(
+                hasSelectionActions = false,
+                hasEligibleLink = false,
+                interactive = false,
+                capturesMouse = true,
+            ),
+        )
+        assertEquals(
+            TerminalCanvasTapAction.None,
+            resolveTerminalCanvasTap(
+                hasSelectionActions = false,
+                hasEligibleLink = false,
+                interactive = true,
+                capturesMouse = false,
+            ),
+        )
+    }
 }
