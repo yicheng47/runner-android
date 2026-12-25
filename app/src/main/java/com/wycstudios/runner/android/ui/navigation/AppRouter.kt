@@ -147,6 +147,7 @@ class AppRouter(
     private val consumedIntentKeys = LinkedHashSet<String>()
     private val nextPairingRequestId = AtomicLong(1L)
     private val nextDeepLinkRequestId = AtomicLong(1L)
+    private var observedHostFingerprint: String? = null
 
     val current: Destination
         get() = _state.value.current
@@ -435,6 +436,34 @@ class AppRouter(
         _state.update { cur ->
             val existing = cur.activeCreateSheet ?: return@update cur
             if (existing.hostFingerprint == hostFingerprint) cur else cur.copy(activeCreateSheet = null)
+        }
+    }
+
+    /**
+     * Synchronizes per-host transient Sessions UI state (`searchActive`, `searchQuery`,
+     * `teamFilterQuery`, and non-owned Create sheet drafts) when the active host fingerprint
+     * changes, while preserving search/filter across Activity recreation on the same host.
+     */
+    fun syncActiveHost(hostFingerprint: String?) {
+        val prev = observedHostFingerprint
+        observedHostFingerprint = hostFingerprint
+        val hostChanged = prev != null && prev != hostFingerprint
+        _state.update { cur ->
+            val retainedDraft = if (hostFingerprint != null) {
+                cur.activeCreateSheet?.takeIf { it.hostFingerprint == hostFingerprint }
+            } else {
+                null
+            }
+            when {
+                hostChanged -> cur.copy(
+                    searchActive = false,
+                    searchQuery = "",
+                    teamFilterQuery = "",
+                    activeCreateSheet = retainedDraft,
+                )
+                retainedDraft != cur.activeCreateSheet -> cur.copy(activeCreateSheet = retainedDraft)
+                else -> cur
+            }
         }
     }
 

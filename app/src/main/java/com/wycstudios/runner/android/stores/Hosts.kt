@@ -38,10 +38,11 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -123,11 +124,20 @@ class Hosts(
     private val autoReconnectMaxDelayMs: Long = DEFAULT_AUTO_RECONNECT_MAX_DELAY_MS,
     private val autoReconnectMaxAttempts: Int = DEFAULT_AUTO_RECONNECT_MAX_ATTEMPTS,
     private val monotonicMs: () -> Long = ::monotonicTimeMs,
+    private val standbyProbeMinIntervalMs: Long = DEFAULT_STANDBY_PROBE_MIN_INTERVAL_MS,
+    private val directHeadStartMs: Long = HostClient.DEFAULT_DIRECT_HEAD_START_MS,
 ) {
     private val reconcileMutex = Mutex()
     private val standbyProbeSemaphore = Semaphore(STANDBY_PROBE_CONCURRENCY)
+    private val standbyProbeLock = Any()
+    private val inFlightStandbyProbes = HashMap<String, MutableSet<Job>>()
+    private val standbyNetworkGeneration = AtomicLong(0L)
+    private var lastCompletedStandbySweepAtMs: Long? = null
+    private var lastCompletedStandbySweepNetGen: Long = -1L
+    private var activeOpportunisticSweepJob: Job? = null
     private val storesLock = Any()
     private val hostStores = LinkedHashMap<String, HostStore>()
+    private val selectionFlushChannel = Channel<Unit>(capacity = Channel.CONFLATED)
 
     private sealed class HostIntent {
         val done: CompletableDeferred<Unit> = CompletableDeferred()
@@ -140,7 +150,10 @@ class Hosts(
         data class ResetPolicy(val fingerprint: String) : HostIntent()
         class OnLanPermissionGranted : HostIntent()
         class DisconnectActive : HostIntent()
-        data class NetworkTransition(val forceReconnect: Boolean) : HostIntent()
+        data class NetworkTransition(
+            val forceReconnect: Boolean,
+            val probeStandbyAfter: Boolean = false,
+        ) : HostIntent()
         data class AutoReconnect(val fingerprint: String, val epoch: Long) : HostIntent()
     }
 
@@ -199,6 +212,16 @@ class Hosts(
         }
         scope.launch(ioDispatcher ?: EmptyCoroutineContext) {
             processPolicyWrites()
+        }
+        scope.launch(ioDispatcher ?: EmptyCoroutineContext) {
+            for (signal in selectionFlushChannel) {
+                try {
+                    localStore.flushPendingWrites()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                }
+            }
         }
         scope.launch {
             processIntentQueue()
@@ -326,7 +349,7 @@ class Hosts(
             foregroundGeneration.get()
         }
         cancelAutoReconnect(resetAttempts = true)
-        cancelInFlightDial()
+        val suspendOpenGen = cancelInFlightDial()
         val job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             withTimeoutOrNull(backgroundSuspendTimeoutMs) {
                 reconcileMutex.withLock {
@@ -336,7 +359,36 @@ class Hosts(
                     val currentFp = current?.fingerprint
                     val st = current?.state?.value
                     if (current != null && (st is HostConnectionState.Connected || st is HostConnectionState.Connecting)) {
-                        closeActiveClientLocked(detachTerminals = false)
+                        val switchingPending = openFp != null && currentFp != openFp
+                        closeActiveClientLocked(
+                            detachTerminals = switchingPending,
+                            settleClose = true,
+                            retireStore = switchingPending,
+                            preserveActiveConnection = switchingPending,
+                        )
+                    }
+                    // Also clear a cancelled pending switch selection (when A was open and B had not
+                    // created a client yet) guarded against any newer explicit open.
+                    val pendingToClear = synchronized(dialLock) {
+                        if (appInForeground ||
+                            foregroundGeneration.get() != gen ||
+                            latestOpenGeneration != suspendOpenGen
+                        ) {
+                            null
+                        } else {
+                            val curOpen = _openSessionsHost.value
+                            if (curOpen != null && _activeConnection.value == (curOpen to HostConnectionState.Connecting)) {
+                                _activeConnection.value = null to HostConnectionState.Disconnected
+                                curOpen
+                            } else {
+                                null
+                            }
+                        }
+                    }
+                    pendingToClear?.let { fp ->
+                        synchronized(storesLock) {
+                            hostStores[fp]?.unbindClient(preserveState = true)
+                        }
                     }
                     // Clear held-control tracking strictly AFTER closing and unbinding the old socket
                     // so a late in-flight Resized(You) cannot re-arm ControlMode.Take before reconnect.
@@ -385,9 +437,18 @@ class Hosts(
         synchronized(suspendLock) { backgroundSuspended = false }
         if (fingerprint != null) _connectAttemptGeneration.update { it + 1L }
         cancelAutoReconnect(resetAttempts = true)
-        cancelInFlightAutoReconnectDial()
+        val gen = synchronized(dialLock) {
+            if (inFlightDialIsAutoReconnect) {
+                inFlightDialJob?.cancel()
+            }
+            ++latestOpenGeneration
+        }
         return reconcileMutex.withLock {
-            openHostLocked(fingerprint)
+            openHostLocked(
+                fingerprint = fingerprint,
+                showLoadingSkeleton = true,
+                expectedGeneration = gen,
+            )
         }
     }
 
@@ -407,6 +468,13 @@ class Hosts(
                 inFlightDialJob?.cancel()
             }
             ++latestOpenGeneration
+        }
+        if (fingerprint != null) {
+            applyImmediateSelectionForOpen(
+                fingerprint = fingerprint,
+                showLoadingSkeleton = true,
+                expectedGeneration = gen,
+            )
         }
         return enqueuePolicyWrite(HostIntent.OpenHost(fingerprint, gen)) {}
     }
@@ -435,7 +503,7 @@ class Hosts(
         enqueuePolicyWrite(HostIntent.ReconcileTurnedOff(fingerprint, turnedOff)) {
             localStore.setTurnedOff(fingerprint, turnedOff)
             if (turnedOff) {
-                _standbyProbes.update { it - fingerprint }
+                cancelStandbyProbeFor(fingerprint)
                 if (_openSessionsHost.value == fingerprint) {
                     cancelAutoReconnect(resetAttempts = true)
                 }
@@ -463,44 +531,84 @@ class Hosts(
         return enqueuePolicyWrite(HostIntent.DisconnectActive()) {}
     }
 
-    fun requestHandleNetworkTransition(forceReconnect: Boolean = false): Job =
-        enqueuePolicyWrite(HostIntent.NetworkTransition(forceReconnect)) {}
+    fun requestHandleNetworkTransition(
+        forceReconnect: Boolean = false,
+        probeStandbyAfter: Boolean = false,
+    ): Job = enqueuePolicyWrite(HostIntent.NetworkTransition(forceReconnect, probeStandbyAfter)) {}
 
     suspend fun disconnectActiveHost() {
         disconnectedByCaller = true
         cancelAutoReconnect(resetAttempts = true)
-        cancelInFlightAutoReconnectDial()
+        val disconnectGen = synchronized(dialLock) {
+            if (inFlightDialIsAutoReconnect) {
+                inFlightDialJob?.cancel()
+            }
+            latestOpenGeneration
+        }
         reconcileMutex.withLock {
-            closeActiveClientLocked(detachTerminals = true)
+            val openFp = _openSessionsHost.value
+            val switchingPending = openFp != null && activeClient?.fingerprint != openFp
+            closeActiveClientLocked(
+                detachTerminals = true,
+                settleClose = true,
+                retireStore = switchingPending,
+                preserveActiveConnection = false,
+            )
+            val clearPending = synchronized(dialLock) {
+                if (latestOpenGeneration != disconnectGen) {
+                    null
+                } else {
+                    _activeConnection.value = null to HostConnectionState.Disconnected
+                    openFp
+                }
+            }
+            clearPending?.let { fp ->
+                synchronized(storesLock) {
+                    hostStores[fp]?.unbindClient(preserveState = true)
+                }
+            }
         }
     }
 
-    suspend fun handleNetworkTransition(forceReconnect: Boolean = false) = reconcileMutex.withLock {
+    suspend fun handleNetworkTransition(forceReconnect: Boolean = false) {
+        handleNetworkTransitionInternal(forceReconnect = forceReconnect, alreadyInvalidatedStandby = false)
+    }
+
+    private suspend fun handleNetworkTransitionInternal(
+        forceReconnect: Boolean,
+        alreadyInvalidatedStandby: Boolean,
+    ) = reconcileMutex.withLock {
+        if (forceReconnect && !alreadyInvalidatedStandby) {
+            invalidateStandbyProbesForNetworkChange()
+        }
         if (!canAutoReconnect() || backgroundSuspended) return@withLock
         disconnectedByCaller = false
         cancelAutoReconnect(resetAttempts = true)
-        val fp = _openSessionsHost.value ?: return@withLock
+        val (fp, gen) = synchronized(dialLock) { _openSessionsHost.value to latestOpenGeneration }
+        if (fp == null) return@withLock
         val local = localStore.get(fp) ?: return@withLock
         if (local.isTurnedOff) return@withLock
         val current = activeClient
         if (current == null || current.fingerprint != fp) {
             val curState = _activeConnection.value.takeIf { it.first == fp }?.second
-            if (curState != null && !isAutoReconnectable(curState)) {
+            val orphanedPendingConnect = curState is HostConnectionState.Connecting
+            if (curState != null && !orphanedPendingConnect && !isAutoReconnectable(curState)) {
                 return@withLock
             }
-            openHostLocked(fp)
+            openHostLocked(fp, showLoadingSkeleton = orphanedPendingConnect, expectedGeneration = gen)
             return@withLock
         }
         when (val st = current.state.value) {
             is HostConnectionState.Connected -> {
                 if (forceReconnect) {
                     closeActiveClientLocked()
-                    openHostLocked(fp)
+                    openHostLocked(fp, showLoadingSkeleton = false, expectedGeneration = gen)
                 } else {
                     val alive = withTimeoutOrNull(networkHandoffPingTimeoutMs) { current.ping() }?.isSuccess == true
                     if (!alive) {
+                        invalidateStandbyProbesForNetworkChange()
                         closeActiveClientLocked()
-                        openHostLocked(fp)
+                        openHostLocked(fp, showLoadingSkeleton = false, expectedGeneration = gen)
                     } else {
                         val keys = runCatching { secretStore.getHostKeys(fp) }.getOrNull()
                         if (keys != null) {
@@ -520,15 +628,36 @@ class Hosts(
             }
             is HostConnectionState.Disconnected, is HostConnectionState.Error -> {
                 if (isAutoReconnectable(st)) {
-                    openHostLocked(fp)
+                    openHostLocked(fp, showLoadingSkeleton = false, expectedGeneration = gen)
                 }
             }
             else -> Unit
         }
     }
 
-    fun requestProbeStandbyHosts(): Job = scope.launch {
-        probeStandbyHosts()
+    fun requestProbeStandbyHosts(force: Boolean = false): Job {
+        synchronized(standbyProbeLock) {
+            if (!force) {
+                val running = activeOpportunisticSweepJob
+                if (running != null && running.isActive) {
+                    return running
+                }
+                val netGen = standbyNetworkGeneration.get()
+                val lastAt = lastCompletedStandbySweepAtMs
+                if (lastAt != null &&
+                    lastCompletedStandbySweepNetGen == netGen &&
+                    (monotonicMs() - lastAt) < standbyProbeMinIntervalMs &&
+                    allDirectStandbyHostsHaveSnapshot()
+                ) {
+                    return CompletableDeferred(Unit)
+                }
+            }
+            val job = scope.launch {
+                probeStandbyHosts()
+            }
+            activeOpportunisticSweepJob = job
+            return job
+        }
     }
 
     fun requestSyncAccountHosts(): Job = scope.launch {
@@ -552,16 +681,19 @@ class Hosts(
         }
     }
 
-    private fun cancelInFlightDial(onlyIfTarget: String? = null) {
+    private fun cancelInFlightDial(onlyIfTarget: String? = null): Long =
         synchronized(dialLock) {
             if (onlyIfTarget == null) {
-                latestOpenGeneration++
+                val nextGen = ++latestOpenGeneration
                 inFlightDialJob?.cancel()
-            } else if (inFlightDialTarget == onlyIfTarget) {
-                inFlightDialJob?.cancel()
+                nextGen
+            } else {
+                if (inFlightDialTarget == onlyIfTarget) {
+                    inFlightDialJob?.cancel()
+                }
+                latestOpenGeneration
             }
         }
-    }
 
     private fun cancelInFlightAutoReconnectDial() {
         synchronized(dialLock) {
@@ -604,7 +736,7 @@ class Hosts(
                         val isLatest = synchronized(dialLock) { intent.generation == latestOpenGeneration }
                         if (isLatest) {
                             runTrackableDial(intent.fingerprint) {
-                                openHost(intent.fingerprint)
+                                openHostForIntent(intent.fingerprint, intent.generation).invoke()
                             }
                         }
                     }
@@ -664,6 +796,7 @@ class Hosts(
                         }
                     }
                     is HostIntent.OnLanPermissionGranted -> {
+                        invalidateStandbyProbesForNetworkChange()
                         val fp = _openSessionsHost.value
                         if (fp != null && !localStore.isTurnedOff(fp)) {
                             runTrackableDial(fp) {
@@ -674,16 +807,25 @@ class Hosts(
                                 }
                             }
                         }
-                        requestProbeStandbyHosts()
+                        requestProbeStandbyHosts(force = true)
                     }
                     is HostIntent.DisconnectActive -> {
                         disconnectActiveHost()
                     }
                     is HostIntent.NetworkTransition -> {
+                        if (intent.forceReconnect) {
+                            invalidateStandbyProbesForNetworkChange()
+                            if (intent.probeStandbyAfter && appInForeground) {
+                                requestProbeStandbyHosts(force = true)
+                            }
+                        }
                         val fp = _openSessionsHost.value
                         if (fp != null && !backgroundSuspended && !localStore.isTurnedOff(fp)) {
                             runTrackableDial(fp) {
-                                handleNetworkTransition(forceReconnect = intent.forceReconnect)
+                                handleNetworkTransitionInternal(
+                                    forceReconnect = intent.forceReconnect,
+                                    alreadyInvalidatedStandby = intent.forceReconnect,
+                                )
                             }
                         }
                     }
@@ -714,8 +856,25 @@ class Hosts(
      * sign-out) are closed immediately and failed over to remaining allowed routes when present.
      */
     suspend fun reconcileActiveHost() = reconcileMutex.withLock {
-        val current = activeClient ?: return@withLock
+        val current = activeClient
+        if (current == null) {
+            val openFp = _openSessionsHost.value ?: return@withLock
+            val local = localStore.get(openFp)
+            if (local == null || local.isTurnedOff) {
+                synchronized(storesLock) { hostStores[openFp]?.markOpenFailed() }
+                synchronized(dialLock) {
+                    if (_openSessionsHost.value == openFp) {
+                        _activeConnection.value = null to HostConnectionState.Disconnected
+                    }
+                }
+            }
+            return@withLock
+        }
         val fp = current.fingerprint
+        val gen = synchronized(dialLock) {
+            if (_openSessionsHost.value != fp) return@withLock
+            latestOpenGeneration
+        }
         val local = localStore.get(fp)
         if (local == null || local.isTurnedOff) {
             closeActiveClientLocked(detachTerminals = true)
@@ -732,52 +891,310 @@ class Hosts(
         }
         if (shouldReset) {
             closeActiveClientLocked(detachTerminals = targets.isEmpty())
+            if (!isLatestOpenGeneration(gen)) {
+                return@withLock
+            }
             if (targets.isNotEmpty()) {
                 val keys = runCatching { secretStore.getHostKeys(fp) }.getOrNull()
-                if (keys != null) {
-                    connectNewClientLocked(fp, targets, keys)
+                if (keys != null && isLatestOpenGeneration(gen)) {
+                    connectNewClientLocked(fp, targets, keys, expectedGeneration = gen)
                 }
             }
         }
     }
 
-    private suspend fun openHostLocked(fingerprint: String?): Result<Unit> {
+    private fun openHostForIntent(fingerprint: String?, expectedGeneration: Long): suspend () -> Result<Unit> = {
+        reconcileMutex.withLock {
+            if (!isLatestOpenGeneration(expectedGeneration)) {
+                Result.success(Unit)
+            } else {
+                openHostLocked(
+                    fingerprint = fingerprint,
+                    showLoadingSkeleton = true,
+                    expectedGeneration = expectedGeneration,
+                    selectionPreApplied = fingerprint != null,
+                )
+            }
+        }
+    }
+
+    private fun isLatestOpenGeneration(expectedGeneration: Long): Boolean =
+        synchronized(dialLock) { expectedGeneration == latestOpenGeneration }
+
+    private fun cancelStandbyProbeFor(fingerprint: String) {
+        val jobs = synchronized(standbyProbeLock) {
+            inFlightStandbyProbes.remove(fingerprint)?.toList().orEmpty()
+        }
+        for (job in jobs) job.cancel()
+        _standbyProbes.update { it - fingerprint }
+    }
+
+    internal fun invalidateStandbyProbesForNetworkChange() {
+        standbyNetworkGeneration.incrementAndGet()
+        val jobs = synchronized(standbyProbeLock) {
+            lastCompletedStandbySweepAtMs = null
+            lastCompletedStandbySweepNetGen = -1L
+            val all = inFlightStandbyProbes.values.flatten()
+            inFlightStandbyProbes.clear()
+            all
+        }
+        for (job in jobs) job.cancel()
+        _standbyProbes.value = emptyMap()
+    }
+
+    private fun seedStandbyReachabilityFromConnected(
+        fingerprint: String,
+        connected: HostConnectionState.Connected,
+    ) {
+        if (connected.route == RouteKind.Relay) return
+        val local = localStore.get(fingerprint) ?: return
+        if (local.isTurnedOff) return
+        val lanAllowed = canUseLan()
+        val allowedDirect = local.effectiveRoutes(
+            globalPriority = preferencesStore.current.defaultRoutePriority,
+            signedIn = false,
+        ).filter { it != RouteKind.Relay && (it != RouteKind.Lan || lanAllowed) }
+        if (connected.route !in allowedDirect) return
+        _standbyProbes.update { current ->
+            if (_openSessionsHost.value == fingerprint) return@update current
+            val prev = current[fingerprint]
+            current + (
+                fingerprint to StandbyProbeSnapshot(
+                    reachableRoute = connected.route,
+                    rttMs = connected.rttMs,
+                    lanDiagnostic = if (connected.route == RouteKind.Lan) null else prev?.lanDiagnostic,
+                    tailscaleDiagnostic = if (connected.route == RouteKind.Tailscale) null else prev?.tailscaleDiagnostic,
+                )
+            )
+        }
+    }
+
+    private fun allDirectStandbyHostsHaveSnapshot(): Boolean {
+        val openFp = _openSessionsHost.value
+        val lanAllowed = canUseLan()
+        val snapshots = _standbyProbes.value
+        val priority = preferencesStore.current.defaultRoutePriority
+        return localStore.current.computers.entries.all { (fp, local) ->
+            if (fp == openFp || local.isTurnedOff) return@all true
+            val hasDirect = local.effectiveRoutes(priority, signedIn = false)
+                .any { it != RouteKind.Relay && (it != RouteKind.Lan || lanAllowed) }
+            !hasDirect || fp in snapshots
+        }
+    }
+
+    private fun applyImmediateSelectionForOpen(
+        fingerprint: String,
+        showLoadingSkeleton: Boolean,
+        expectedGeneration: Long? = null,
+    ): Boolean {
+        val local = localStore.get(fingerprint) ?: return false
+        val targets = if (local.isTurnedOff) emptyList() else buildOrderedTargets(fingerprint, local)
+        val allowedKinds = targets.mapTo(HashSet()) { it.kind }
+
+        var outgoingFpToRetireNow: String? = null
+        var outgoingDirectConnected: Pair<String, HostConnectionState.Connected>? = null
+        var selectionChangedInMemory = false
+
+        val applied = synchronized(dialLock) {
+            if (expectedGeneration != null && expectedGeneration != latestOpenGeneration) {
+                return@synchronized false
+            }
+
+            selectionChangedInMemory = localStore.updateSelectionInMemory(fingerprint)
+            val prevOpenFp = _openSessionsHost.value
+            val prevConn = _activeConnection.value
+            val existing = activeClient
+
+            if (prevOpenFp != null && prevOpenFp != fingerprint) {
+                if (prevConn.first == prevOpenFp && prevConn.second is HostConnectionState.Connected) {
+                    outgoingDirectConnected = prevOpenFp to (prevConn.second as HostConnectionState.Connected)
+                }
+                if (existing?.fingerprint != prevOpenFp) {
+                    outgoingFpToRetireNow = prevOpenFp
+                }
+            }
+
+            val existingConnected = existing?.takeIf { it.fingerprint == fingerprint }
+                ?.state?.value as? HostConnectionState.Connected
+            if (existingConnected != null && existingConnected.route in allowedKinds) {
+                _activeConnection.value = fingerprint to existingConnected
+                _openSessionsHost.value = fingerprint
+                return@synchronized true
+            }
+
+            when {
+                local.isTurnedOff -> {
+                    hostStoreFor(fingerprint).markOpenFailed()
+                    _activeConnection.value = null to HostConnectionState.Disconnected
+                    _openSessionsHost.value = fingerprint
+                }
+                targets.isEmpty() -> {
+                    hostStoreFor(fingerprint).markOpenFailed()
+                    val lanBlockedByPermission = local.lan != null &&
+                        RouteKind.Lan !in local.routeOverride?.disabled.orEmpty() &&
+                        !canUseLan()
+                    _activeConnection.value = if (lanBlockedByPermission) {
+                        fingerprint to HostConnectionState.Error(LOCAL_NETWORK_PERMISSION_ERROR)
+                    } else {
+                        null to HostConnectionState.Disconnected
+                    }
+                    _openSessionsHost.value = fingerprint
+                }
+                else -> {
+                    hostStoreFor(fingerprint).beginConnecting(showLoadingSkeleton = showLoadingSkeleton)
+                    _activeConnection.value = fingerprint to HostConnectionState.Connecting
+                    _openSessionsHost.value = fingerprint
+                }
+            }
+            true
+        }
+
+        if (!applied) return false
+
+        if (selectionChangedInMemory) {
+            if (localStore.hasAsyncPersistence) {
+                localStore.schedulePendingSelectionFlush()
+            } else {
+                selectionFlushChannel.trySend(Unit)
+            }
+        }
+        cancelStandbyProbeFor(fingerprint)
+        outgoingDirectConnected?.let { (outFp, connected) ->
+            seedStandbyReachabilityFromConnected(outFp, connected)
+        }
+        outgoingFpToRetireNow?.let { outFp ->
+            synchronized(storesLock) {
+                hostStores[outFp]?.retire()
+            }
+        }
+        return true
+    }
+
+    private suspend fun openHostLocked(
+        fingerprint: String?,
+        showLoadingSkeleton: Boolean = true,
+        expectedGeneration: Long? = null,
+        selectionPreApplied: Boolean = false,
+    ): Result<Unit> {
+        if (expectedGeneration != null && !isLatestOpenGeneration(expectedGeneration)) {
+            return Result.success(Unit)
+        }
         if (fingerprint == null) {
-            closeActiveClientLocked(detachTerminals = true)
-            _openSessionsHost.value = null
+            val prevOpen = _openSessionsHost.value
+            closeActiveClientLocked(
+                detachTerminals = true,
+                settleClose = true,
+                retireStore = false,
+                preserveActiveConnection = false,
+            )
+            val clearNull = synchronized(dialLock) {
+                if (expectedGeneration != null && expectedGeneration != latestOpenGeneration) {
+                    false
+                } else {
+                    _activeConnection.value = null to HostConnectionState.Disconnected
+                    _openSessionsHost.value = null
+                    true
+                }
+            }
+            if (clearNull) {
+                synchronized(storesLock) {
+                    prevOpen?.let { hostStores[it]?.unbindClient(preserveState = true) }
+                }
+            }
             return Result.success(Unit)
         }
         val local = localStore.get(fingerprint)
             ?: return Result.failure(IllegalStateException("Computer is not paired."))
-        _standbyProbes.update { it - fingerprint }
+        if (expectedGeneration != null && !isLatestOpenGeneration(expectedGeneration)) {
+            return Result.success(Unit)
+        }
+        cancelStandbyProbeFor(fingerprint)
+
+        val existing = activeClient
+        val switchingHost = existing != null && existing.fingerprint != fingerprint
+
         if (local.isTurnedOff) {
-            closeActiveClientLocked(detachTerminals = true)
-            localStore.selectComputer(fingerprint)
-            hostStoreFor(fingerprint).markOpenFailed()
-            _openSessionsHost.value = fingerprint
+            if (!applyImmediateSelectionForOpen(fingerprint, showLoadingSkeleton = false, expectedGeneration = expectedGeneration)) {
+                return Result.success(Unit)
+            }
+            closeActiveClientLocked(
+                detachTerminals = true,
+                settleClose = !switchingHost,
+                retireStore = switchingHost,
+                preserveActiveConnection = true,
+            )
+            synchronized(dialLock) {
+                if (expectedGeneration != null && expectedGeneration != latestOpenGeneration) {
+                    return Result.success(Unit)
+                }
+                hostStoreFor(fingerprint).markOpenFailed()
+                _activeConnection.value = null to HostConnectionState.Disconnected
+                _openSessionsHost.value = fingerprint
+            }
             return Result.failure(IllegalStateException(OUTGOING_TURNED_OFF_ERROR))
         }
         val keys = try {
             secretStore.getHostKeys(fingerprint) ?: throw SecretStoreException("Missing saved keys for computer.")
         } catch (err: SecretStoreException) {
-            if (_openSessionsHost.value == null) {
-                hostStoreFor(fingerprint).markOpenFailed()
-                _activeConnection.value = fingerprint to HostConnectionState.Error("Could not load saved pairing keys.")
-                _openSessionsHost.value = fingerprint
+            val (superseded, targetAlreadySelected) = synchronized(dialLock) {
+                val isStale = expectedGeneration != null && expectedGeneration != latestOpenGeneration
+                isStale to (_openSessionsHost.value == fingerprint)
+            }
+            if (superseded) {
+                return Result.success(Unit)
+            }
+            if (targetAlreadySelected && switchingHost) {
+                closeActiveClientLocked(
+                    detachTerminals = true,
+                    settleClose = false,
+                    retireStore = true,
+                    preserveActiveConnection = true,
+                )
+            }
+            synchronized(dialLock) {
+                if (expectedGeneration != null && expectedGeneration != latestOpenGeneration) {
+                    return Result.success(Unit)
+                }
+                if (_openSessionsHost.value == null || _openSessionsHost.value == fingerprint) {
+                    hostStoreFor(fingerprint).markOpenFailed()
+                    _activeConnection.value = fingerprint to HostConnectionState.Error("Could not load saved pairing keys.")
+                    _openSessionsHost.value = fingerprint
+                }
             }
             return Result.failure(err)
         }
-        localStore.selectComputer(fingerprint)
+
+        if (expectedGeneration != null && !isLatestOpenGeneration(expectedGeneration)) {
+            return Result.success(Unit)
+        }
+
         val targets = buildOrderedTargets(fingerprint, local)
         if (targets.isEmpty()) {
-            closeActiveClientLocked(detachTerminals = true)
-            hostStoreFor(fingerprint).markOpenFailed()
-            _openSessionsHost.value = fingerprint
+            if (!applyImmediateSelectionForOpen(fingerprint, showLoadingSkeleton = false, expectedGeneration = expectedGeneration)) {
+                return Result.success(Unit)
+            }
+            closeActiveClientLocked(
+                detachTerminals = true,
+                settleClose = !switchingHost,
+                retireStore = switchingHost,
+                preserveActiveConnection = true,
+            )
             val lanBlockedByPermission = local.lan != null &&
                 RouteKind.Lan !in local.routeOverride?.disabled.orEmpty() &&
                 !canUseLan()
+            synchronized(dialLock) {
+                if (expectedGeneration != null && expectedGeneration != latestOpenGeneration) {
+                    return Result.success(Unit)
+                }
+                hostStoreFor(fingerprint).markOpenFailed()
+                _openSessionsHost.value = fingerprint
+                _activeConnection.value = if (lanBlockedByPermission) {
+                    fingerprint to HostConnectionState.Error(LOCAL_NETWORK_PERMISSION_ERROR)
+                } else {
+                    null to HostConnectionState.Disconnected
+                }
+            }
             return if (lanBlockedByPermission) {
-                _activeConnection.value = fingerprint to HostConnectionState.Error(LOCAL_NETWORK_PERMISSION_ERROR)
                 Result.failure(LocalNetworkPermissionRequiredException())
             } else {
                 Result.failure(IllegalStateException("No enabled routes available for this computer."))
@@ -785,41 +1202,105 @@ class Hosts(
         }
 
         val allowedKinds = targets.mapTo(HashSet()) { it.kind }
-        val existing = activeClient
         if (existing != null && existing.fingerprint == fingerprint) {
             val st = existing.state.value
             if (st is HostConnectionState.Connected && st.route in allowedKinds) {
+                synchronized(dialLock) {
+                    if (expectedGeneration != null && expectedGeneration != latestOpenGeneration) {
+                        return Result.success(Unit)
+                    }
+                    _activeConnection.value = fingerprint to st
+                    _openSessionsHost.value = fingerprint
+                }
                 return Result.success(Unit)
             }
         }
-        val switchingHost = existing != null && existing.fingerprint != fingerprint
-        closeActiveClientLocked(detachTerminals = switchingHost)
-        _standbyProbes.update { it - fingerprint }
-        return connectNewClientLocked(fingerprint, targets, keys)
+
+        val needsApply = !selectionPreApplied || synchronized(dialLock) {
+            _openSessionsHost.value != fingerprint ||
+                _activeConnection.value != (fingerprint to HostConnectionState.Connecting)
+        }
+        if (needsApply && !applyImmediateSelectionForOpen(
+                fingerprint = fingerprint,
+                showLoadingSkeleton = showLoadingSkeleton,
+                expectedGeneration = expectedGeneration,
+            )
+        ) {
+            return Result.success(Unit)
+        }
+        if (expectedGeneration != null && !isLatestOpenGeneration(expectedGeneration)) {
+            return Result.success(Unit)
+        }
+        closeActiveClientLocked(
+            detachTerminals = switchingHost,
+            settleClose = !switchingHost,
+            retireStore = switchingHost,
+            preserveActiveConnection = true,
+        )
+        if (expectedGeneration != null && !isLatestOpenGeneration(expectedGeneration)) {
+            return Result.success(Unit)
+        }
+        cancelStandbyProbeFor(fingerprint)
+        return connectNewClientLocked(
+            fingerprint = fingerprint,
+            targets = targets,
+            keys = keys,
+            showLoadingSkeleton = showLoadingSkeleton,
+            expectedGeneration = expectedGeneration,
+        )
     }
 
     private suspend fun connectNewClientLocked(
         fingerprint: String,
         targets: List<RouteTarget>,
         keys: PairedHostKeys,
+        showLoadingSkeleton: Boolean = true,
+        expectedGeneration: Long? = null,
     ): Result<Unit> {
+        if (expectedGeneration != null && !isLatestOpenGeneration(expectedGeneration)) {
+            return Result.success(Unit)
+        }
         val client = createClient(fingerprint)
         val store = hostStoreFor(fingerprint)
-        store.bindClient(client)
-        _openSessionsHost.value = fingerprint
-        attachActiveClientLocked(client, autoReconnectArmed = AtomicBoolean(true))
+        store.bindClient(client, showLoadingSkeleton = showLoadingSkeleton)
+        val abortedBeforeAttach = synchronized(dialLock) {
+            if (expectedGeneration != null && expectedGeneration != latestOpenGeneration) {
+                true
+            } else {
+                _openSessionsHost.value = fingerprint
+                _activeConnection.value = fingerprint to HostConnectionState.Connecting
+                attachActiveClientLocked(client, autoReconnectArmed = AtomicBoolean(true))
+                false
+            }
+        }
+        if (abortedBeforeAttach) {
+            store.unbindClient(preserveState = true)
+            client.close()
+            return Result.success(Unit)
+        }
 
         val result = try {
             client.connect(targets, keys)
         } catch (ce: CancellationException) {
             withContext(NonCancellable) {
                 if (activeClient === client) {
-                    closeActiveClientLocked()
+                    val hostSwitched = _openSessionsHost.value != client.fingerprint
+                    closeActiveClientLocked(
+                        detachTerminals = hostSwitched,
+                        settleClose = !hostSwitched,
+                        retireStore = hostSwitched,
+                        preserveActiveConnection = hostSwitched,
+                    )
                 }
             }
             throw ce
         }
         result.onSuccess { welcome ->
+            synchronized(dialLock) {
+                if (activeClient === client && _openSessionsHost.value == fingerprint) {
+                    _activeConnection.value = fingerprint to client.state.value
+                }
+            }
             onActiveHostConnected(fingerprint)
             localStore.recordWelcomeMetadata(
                 fingerprint = fingerprint,
@@ -837,6 +1318,11 @@ class Hosts(
                 maybeScheduleAutoReconnect(client, fingerprint, latest)
             }
         }.onFailure {
+            synchronized(dialLock) {
+                if (activeClient === client && _openSessionsHost.value == fingerprint) {
+                    _activeConnection.value = fingerprint to client.state.value
+                }
+            }
             if (activeClient === client) {
                 maybeScheduleAutoReconnect(client, fingerprint, client.state.value)
             }
@@ -881,14 +1367,19 @@ class Hosts(
             val (clientKeys, previousPairedAt) = loadPairingIdentity(link.fingerprint).getOrElse { err ->
                 return@withLock Result.failure(err)
             }
-            closeActiveClientLocked(detachTerminals = previousOpenFp != null && previousOpenFp != link.fingerprint)
+            val switchingPair = previousOpenFp != null && previousOpenFp != link.fingerprint
+            cancelStandbyProbeFor(link.fingerprint)
+            closeActiveClientLocked(detachTerminals = switchingPair, settleClose = true, retireStore = switchingPair)
 
             val client = createClient(link.fingerprint)
             val store = hostStoreFor(link.fingerprint)
-            store.bindClient(client)
+            store.bindClient(client, showLoadingSkeleton = true)
             val autoReconnectArmed = AtomicBoolean(false)
-            attachActiveClientLocked(client, autoReconnectArmed)
-            _openSessionsHost.value = link.fingerprint
+            synchronized(dialLock) {
+                _openSessionsHost.value = link.fingerprint
+                _activeConnection.value = link.fingerprint to HostConnectionState.Connecting
+                attachActiveClientLocked(client, autoReconnectArmed)
+            }
 
             val deviceName = preferencesStore.current.deviceName
             val pairResult = try {
@@ -1012,14 +1503,19 @@ class Hosts(
             val (clientKeys, previousPairedAt) = loadPairingIdentity(fingerprint).getOrElse { err ->
                 return@withLock Result.failure(err)
             }
-            closeActiveClientLocked(detachTerminals = previousOpenFp != null && previousOpenFp != fingerprint)
+            val switchingPair = previousOpenFp != null && previousOpenFp != fingerprint
+            cancelStandbyProbeFor(fingerprint)
+            closeActiveClientLocked(detachTerminals = switchingPair, settleClose = true, retireStore = switchingPair)
 
             val client = createClient(fingerprint)
             val store = hostStoreFor(fingerprint)
-            store.bindClient(client)
+            store.bindClient(client, showLoadingSkeleton = true)
             val autoReconnectArmed = AtomicBoolean(false)
-            attachActiveClientLocked(client, autoReconnectArmed)
-            _openSessionsHost.value = fingerprint
+            synchronized(dialLock) {
+                _openSessionsHost.value = fingerprint
+                _activeConnection.value = fingerprint to HostConnectionState.Connecting
+                attachActiveClientLocked(client, autoReconnectArmed)
+            }
 
             val target = RouteTarget.Relay(
                 origin = canonicalAccountOrigin,
@@ -1160,6 +1656,7 @@ class Hosts(
      * - Runs 0 Relay probes (only LAN / Tailscale direct routes)
      */
     suspend fun probeStandbyHosts(): Map<String, StandbyProbeSnapshot> = coroutineScope {
+        val sweepNetGen = standbyNetworkGeneration.get()
         val activeFp = _openSessionsHost.value
         val lanAllowed = canUseLan()
         val candidates = localStore.current.computers.entries
@@ -1174,9 +1671,12 @@ class Hosts(
                 Triple(fp, local, directRoutes to keys)
             }
 
-        val results = candidates.map { (fp, local, routeAndKeys) ->
-            async {
+        val deferreds = candidates.mapNotNull { (fp, local, routeAndKeys) ->
+            val job = async(start = CoroutineStart.LAZY) {
                 standbyProbeSemaphore.withPermit {
+                    if (standbyNetworkGeneration.get() != sweepNetGen || _openSessionsHost.value == fp) {
+                        return@withPermit null
+                    }
                     val (routes, keys) = routeAndKeys
                     var reachableRoute: RouteKind? = null
                     var reachableRtt: Int? = null
@@ -1184,6 +1684,9 @@ class Hosts(
                     var tsDiag: DirectRouteDiagnostic? = null
 
                     for (route in routes) {
+                        if (standbyNetworkGeneration.get() != sweepNetGen || _openSessionsHost.value == fp) {
+                            return@withPermit null
+                        }
                         val endpoint = when (route) {
                             RouteKind.Lan -> local.lan?.endpoint
                             RouteKind.Tailscale -> local.tailscale?.endpoint
@@ -1222,18 +1725,85 @@ class Hosts(
                             }
                         }
                     }
-                    fp to StandbyProbeSnapshot(
-                        reachableRoute = reachableRoute,
-                        rttMs = reachableRtt,
-                        lanDiagnostic = lanDiag,
-                        tailscaleDiagnostic = tsDiag,
+
+                    if (standbyNetworkGeneration.get() != sweepNetGen || _openSessionsHost.value == fp) {
+                        return@withPermit null
+                    }
+                    val curLocal = localStore.get(fp) ?: return@withPermit null
+                    if (curLocal.isTurnedOff) return@withPermit null
+                    val allowedNow = curLocal.effectiveRoutes(
+                        globalPriority = preferencesStore.current.defaultRoutePriority,
+                        signedIn = false,
+                    ).filter { it != RouteKind.Relay && (it != RouteKind.Lan || canUseLan()) }.toSet()
+                    val snapshot = StandbyProbeSnapshot(
+                        reachableRoute = reachableRoute?.takeIf { it in allowedNow },
+                        rttMs = if (reachableRoute in allowedNow) reachableRtt else null,
+                        lanDiagnostic = lanDiag?.takeIf { RouteKind.Lan in allowedNow },
+                        tailscaleDiagnostic = tsDiag?.takeIf { RouteKind.Tailscale in allowedNow },
                     )
+                    _standbyProbes.update { current ->
+                        if (standbyNetworkGeneration.get() != sweepNetGen || _openSessionsHost.value == fp) {
+                            current
+                        } else {
+                            current + (fp to snapshot)
+                        }
+                    }
+                    fp to snapshot
                 }
             }
-        }.awaitAll().toMap()
+            val registered = synchronized(standbyProbeLock) {
+                if (standbyNetworkGeneration.get() != sweepNetGen || _openSessionsHost.value == fp) {
+                    false
+                } else {
+                    inFlightStandbyProbes.getOrPut(fp) { LinkedHashSet() }.add(job)
+                    true
+                }
+            }
+            if (!registered) {
+                job.cancel()
+                null
+            } else {
+                job.invokeOnCompletion {
+                    synchronized(standbyProbeLock) {
+                        inFlightStandbyProbes[fp]?.let { set ->
+                            set.remove(job)
+                            if (set.isEmpty()) inFlightStandbyProbes.remove(fp)
+                        }
+                    }
+                }
+                job.start()
+                job
+            }
+        }
 
-        val eligibleFps = candidates.mapTo(HashSet()) { it.first }
-        _standbyProbes.update { current -> current.filterKeys { it in eligibleFps } + results }
+        val results = LinkedHashMap<String, StandbyProbeSnapshot>(deferreds.size)
+        for (deferred in deferreds) {
+            val pair = try {
+                deferred.await()
+            } catch (ce: CancellationException) {
+                currentCoroutineContext().ensureActive()
+                null
+            }
+            if (pair != null && pair.first != _openSessionsHost.value) {
+                results[pair.first] = pair.second
+            }
+        }
+
+        if (standbyNetworkGeneration.get() == sweepNetGen) {
+            val pairedNow = localStore.current.computers
+            val openNow = _openSessionsHost.value
+            _standbyProbes.update { current ->
+                current.filterKeys { fp ->
+                    fp != openNow && pairedNow[fp]?.isTurnedOff == false
+                }
+            }
+            synchronized(standbyProbeLock) {
+                if (standbyNetworkGeneration.get() == sweepNetGen) {
+                    lastCompletedStandbySweepAtMs = monotonicMs()
+                    lastCompletedStandbySweepNetGen = sweepNetGen
+                }
+            }
+        }
         results
     }
 
@@ -1335,7 +1905,7 @@ class Hosts(
     suspend fun setTurnedOff(fingerprint: String, turnedOff: Boolean) {
         localStore.setTurnedOff(fingerprint, turnedOff)
         if (turnedOff) {
-            _standbyProbes.update { it - fingerprint }
+            cancelStandbyProbeFor(fingerprint)
             if (_openSessionsHost.value == fingerprint) {
                 cancelAutoReconnect(resetAttempts = true)
             }
@@ -1414,7 +1984,10 @@ class Hosts(
         return reconcileMutex.withLock {
             if (_openSessionsHost.value == fingerprint) {
                 closeActiveClientLocked(detachTerminals = true)
-                _openSessionsHost.value = null
+                synchronized(dialLock) {
+                    _activeConnection.value = null to HostConnectionState.Disconnected
+                    _openSessionsHost.value = null
+                }
             }
             try {
                 secretStore.deleteHostKeys(fingerprint)
@@ -1425,7 +1998,7 @@ class Hosts(
             synchronized(storesLock) {
                 hostStores.remove(fingerprint)?.unbindClient(preserveState = false)
             }
-            _standbyProbes.update { it - fingerprint }
+            cancelStandbyProbeFor(fingerprint)
             Result.success(Unit)
         }
     }
@@ -1455,6 +2028,7 @@ class Hosts(
         clockMs = clockMs,
         monotonicMs = monotonicMs,
         handshakeTimeoutMs = handshakeTimeoutMs,
+        directHeadStartMs = directHeadStartMs,
         closeSettleTimeoutMs = closeSettleTimeoutMs,
         detachFlushTimeoutMs = detachFlushTimeoutMs,
         helloBuild = helloBuild,
@@ -1478,11 +2052,26 @@ class Hosts(
         activeStateJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             var sawInitial = false
             client.state.collect { st ->
-                _activeConnection.value = client.fingerprint to st
                 if (!sawInitial) {
                     sawInitial = true
+                    if (st != HostConnectionState.Disconnected) {
+                        synchronized(dialLock) {
+                            if (activeClient === client && _openSessionsHost.value == client.fingerprint) {
+                                _activeConnection.value = client.fingerprint to st
+                            }
+                        }
+                    }
                     return@collect
                 }
+                val isCurrentOwner = synchronized(dialLock) {
+                    if (activeClient === client && _openSessionsHost.value == client.fingerprint) {
+                        _activeConnection.value = client.fingerprint to st
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (!isCurrentOwner) return@collect
                 if (!autoReconnectArmed.get()) return@collect
                 when (st) {
                     is HostConnectionState.Connected -> onActiveHostConnected(client.fingerprint)
@@ -1518,7 +2107,11 @@ class Hosts(
             val curState = _activeConnection.value.takeIf { it.first == fingerprint }?.second
             if (curState != null && !isAutoReconnectable(curState)) return@withLock
         }
-        openHostLocked(fingerprint)
+        val gen = synchronized(dialLock) {
+            if (_openSessionsHost.value != fingerprint) return@withLock
+            latestOpenGeneration
+        }
+        openHostLocked(fingerprint, showLoadingSkeleton = false, expectedGeneration = gen)
         val abortedAfterDial = synchronized(autoReconnectLock) {
             !appInForeground || disconnectedByCaller || !canAutoReconnect() || _openSessionsHost.value != fingerprint
         } || localStore.isTurnedOff(fingerprint)
@@ -1632,7 +2225,12 @@ class Hosts(
         }
     }
 
-    private suspend fun closeActiveClientLocked(detachTerminals: Boolean = false) {
+    private suspend fun closeActiveClientLocked(
+        detachTerminals: Boolean = false,
+        settleClose: Boolean = true,
+        retireStore: Boolean = false,
+        preserveActiveConnection: Boolean = false,
+    ) {
         val existing = activeClient ?: return
         withContext(NonCancellable) {
             val detaching = if (detachTerminals) {
@@ -1640,17 +2238,34 @@ class Hosts(
             } else {
                 emptyList()
             }
-            activeClient = null
-            activeStateJob?.cancel()
-            activeStateJob = null
+            synchronized(dialLock) {
+                activeClient = null
+                activeStateJob?.cancel()
+                activeStateJob = null
+            }
             try {
-                existing.disconnect(detaching = detaching, flushPendingDetaches = detachTerminals)
+                existing.disconnect(
+                    detaching = detaching,
+                    flushPendingDetaches = detachTerminals,
+                    settleClose = settleClose,
+                )
             } finally {
                 existing.close()
                 synchronized(storesLock) {
-                    hostStores[existing.fingerprint]?.unbindClient(preserveState = true)
+                    val store = hostStores[existing.fingerprint]
+                    when {
+                        retireStore -> store?.retire()
+                        preserveActiveConnection -> store?.unbindClientForReconnect()
+                        else -> store?.unbindClient(preserveState = true)
+                    }
                 }
-                _activeConnection.value = null to HostConnectionState.Disconnected
+                if (!preserveActiveConnection) {
+                    synchronized(dialLock) {
+                        if (_activeConnection.value.first == existing.fingerprint || _openSessionsHost.value == existing.fingerprint) {
+                            _activeConnection.value = null to HostConnectionState.Disconnected
+                        }
+                    }
+                }
             }
         }
     }
@@ -1829,6 +2444,7 @@ class Hosts(
 
     companion object {
         const val STANDBY_PROBE_CONCURRENCY: Int = 4
+        const val DEFAULT_STANDBY_PROBE_MIN_INTERVAL_MS: Long = 10_000L
         const val NETWORK_HANDOFF_PING_TIMEOUT_MS: Long = 2_500L
         const val DEFAULT_BACKGROUND_SUSPEND_TIMEOUT_MS: Long = 2_000L
         const val DEFAULT_AUTO_RECONNECT_BASE_DELAY_MS: Long = 2_000L

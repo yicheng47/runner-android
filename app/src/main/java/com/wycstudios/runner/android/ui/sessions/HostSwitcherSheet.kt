@@ -21,6 +21,11 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -37,6 +42,18 @@ import com.wycstudios.runner.android.ui.components.platformIcon
 import com.wycstudios.runner.android.ui.i18n.AppLocale
 import com.wycstudios.runner.android.ui.i18n.LocalAppLocale
 import com.wycstudios.runner.android.ui.theme.RunnerThemeTokens
+import kotlinx.coroutines.launch
+import java.util.Locale
+
+internal fun stablePairedHostOrder(computers: List<Computer>): List<Computer> =
+    computers
+        .filter { it.paired }
+        .sortedWith(
+            compareBy<Computer>(
+                { it.name.lowercase(Locale.ROOT) },
+                { it.fingerprint },
+            ),
+        )
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -50,14 +67,36 @@ fun HostSwitcherSheet(
     onScanQr: () -> Unit,
 ) {
     val colors = RunnerThemeTokens.colors
-    val paired = computers.filter { it.paired }
-    val active = paired.firstOrNull { it.fingerprint == openHostFingerprint }
-    val standby = paired.filter { it.fingerprint != openHostFingerprint && !it.isTurnedOff && it.online }
-    val offline = paired.filter { it.fingerprint != openHostFingerprint && (it.isTurnedOff || !it.online) }
+    val scope = rememberCoroutineScope()
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var dismissing by remember { mutableStateOf(false) }
+    val paired = remember(computers) { stablePairedHostOrder(computers) }
+
+    fun dismissAnimated(
+        immediateAction: () -> Unit = {},
+        afterHideAction: () -> Unit = {},
+    ) {
+        if (dismissing) return
+        dismissing = true
+        immediateAction()
+        scope.launch {
+            try {
+                sheetState.hide()
+            } finally {
+                onDismiss()
+                afterHideAction()
+            }
+        }
+    }
 
     ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        onDismissRequest = {
+            if (!dismissing) {
+                dismissing = true
+                onDismiss()
+            }
+        },
+        sheetState = sheetState,
         containerColor = colors.panel,
         contentColor = colors.fg,
     ) {
@@ -82,33 +121,22 @@ fun HostSwitcherSheet(
                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                     color = colors.accent,
                     modifier = Modifier
-                        .clickable(onClick = onOpenRoutesAndPairing)
+                        .clickable(enabled = !dismissing) {
+                            dismissAnimated(afterHideAction = onOpenRoutesAndPairing)
+                        }
                         .padding(vertical = 4.dp, horizontal = 6.dp),
                 )
             }
 
-            if (active != null) {
-                HostSwitcherRow(
-                    computer = active,
-                    isActive = true,
-                    activeConnectionState = activeConnectionState,
-                    onClick = { onSelectComputer(active.fingerprint) },
-                )
-            }
-            for (comp in standby) {
+            for (comp in paired) {
+                val isActive = comp.fingerprint == openHostFingerprint
                 HostSwitcherRow(
                     computer = comp,
-                    isActive = false,
-                    activeConnectionState = null,
-                    onClick = { onSelectComputer(comp.fingerprint) },
-                )
-            }
-            for (comp in offline) {
-                HostSwitcherRow(
-                    computer = comp,
-                    isActive = false,
-                    activeConnectionState = null,
-                    onClick = { onSelectComputer(comp.fingerprint) },
+                    isActive = isActive,
+                    activeConnectionState = if (isActive) activeConnectionState else null,
+                    onClick = {
+                        dismissAnimated(immediateAction = { onSelectComputer(comp.fingerprint) })
+                    },
                 )
             }
 
@@ -117,7 +145,9 @@ fun HostSwitcherSheet(
                 text = stringResource(R.string.pair_pin_scan_instead),
                 icon = RunnerIcons.QrCode,
                 iconTint = colors.accent,
-                onClick = onScanQr,
+                onClick = {
+                    dismissAnimated(afterHideAction = onScanQr)
+                },
             )
             Spacer(modifier = Modifier.height(20.dp))
         }

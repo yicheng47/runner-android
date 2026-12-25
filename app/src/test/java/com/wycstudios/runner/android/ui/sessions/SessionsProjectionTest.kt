@@ -1,6 +1,12 @@
 package com.wycstudios.runner.android.ui.sessions
 
+import com.wycstudios.runner.android.models.Computer
+import com.wycstudios.runner.android.models.ComputerRoutePolicy
+import com.wycstudios.runner.android.models.DirectProbeFailureKind
+import com.wycstudios.runner.android.models.RouteKind
+import com.wycstudios.runner.android.services.connection.HostConnectionState
 import com.wycstudios.runner.android.ui.missions.MissionPresentation
+import com.wycstudios.runner.android.ui.navigation.SessionsView
 import com.wycstudios.runner.android.ui.terminal.TerminalPresentation
 import com.wycstudios.runner.android.models.companion.Ask
 import com.wycstudios.runner.android.models.companion.Catalog
@@ -25,6 +31,7 @@ import com.wycstudios.runner.android.models.companion.SidebarNodeKind
 import com.wycstudios.runner.android.models.companion.Status
 import com.wycstudios.runner.android.models.companion.Tab
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -503,5 +510,167 @@ class SessionsProjectionTest {
         assertEquals("ended", removedMission.stateLabel)
         assertTrue(removedMission.isEnded)
         assertEquals(false, removedMission.canToggleRunning)
+    }
+
+    @Test
+    fun hostSwitcherOrderIsDeterministicAndStableAcrossActiveAndOnlineChanges() {
+        val alphaLow = Computer(id = "fp-b", fingerprint = "fp-b", name = "alpha", paired = true, online = false)
+        val alphaHigh = Computer(id = "fp-a", fingerprint = "fp-a", name = "Alpha", paired = true, online = true)
+        val studio = Computer(id = "fp-s", fingerprint = "fp-s", name = "Mac Studio", paired = true, online = true)
+        val work = Computer(id = "fp-w", fingerprint = "fp-w", name = "Workstation", paired = true, online = false)
+        val unpaired = Computer(id = "fp-u", fingerprint = "fp-u", name = "Aardvark", paired = false, online = true)
+
+        val initial = stablePairedHostOrder(listOf(work, unpaired, alphaLow, studio, alphaHigh))
+        assertEquals(listOf("fp-a", "fp-b", "fp-s", "fp-w"), initial.map { it.fingerprint })
+
+        // Flipping online status and list input order never shifts row positions.
+        val afterProbes = stablePairedHostOrder(
+            listOf(
+                studio.copy(online = false),
+                work.copy(online = true),
+                alphaLow.copy(online = true),
+                alphaHigh.copy(online = false),
+            ),
+        )
+        assertEquals(listOf("fp-a", "fp-b", "fp-s", "fp-w"), afterProbes.map { it.fingerprint })
+    }
+
+    @Test
+    fun reconnectingBannerIsReservedForAlreadyLoadedViewsWhileErrorBannersStayIntact() {
+        val comp = Computer(
+            id = "fp-1",
+            fingerprint = "fp-1",
+            name = "Mac Studio",
+            paired = true,
+            availableRoutes = listOf(RouteKind.Lan),
+        )
+        val emptyOverview = Overview(emptyList(), emptyList(), emptyList(), emptyMap())
+        val emptyCatalog = Catalog(emptyList(), emptyList(), emptyList(), "", emptyList(), emptyList(), emptyList())
+
+        assertFalse(hasLoadedViewContent(SessionsView.Projects, overview = null, catalog = emptyCatalog))
+        assertTrue(hasLoadedViewContent(SessionsView.Projects, overview = emptyOverview, catalog = null))
+        assertFalse(hasLoadedViewContent(SessionsView.Crews, overview = emptyOverview, catalog = null))
+        assertTrue(hasLoadedViewContent(SessionsView.Roles, overview = null, catalog = emptyCatalog))
+
+        // Connecting without loaded view content during explicit switch/open shows no banner (skeleton / team loader handles it).
+        assertEquals(
+            ConnectionBannerKind.None,
+            classifyConnectionBanner(
+                computer = comp,
+                state = HostConnectionState.Connecting,
+                overviewUnavailable = false,
+                hasLoadedContent = false,
+                isLoadingSessions = true,
+                hideLanPermissionError = false,
+            ),
+        )
+        assertFalse(
+            shouldShowConnectionBanner(
+                computer = comp,
+                state = HostConnectionState.Connecting,
+                overviewUnavailable = false,
+                hasLoadedContent = false,
+                isLoadingSessions = true,
+                hideLanPermissionError = false,
+            ),
+        )
+        // Silent background auto-retry on a failed-first-dial offline host (Connecting + no content + loading=false)
+        // keeps Retry and Edit routes available instead of rendering a blank screen.
+        assertEquals(
+            ConnectionBannerKind.Offline,
+            classifyConnectionBanner(
+                computer = comp,
+                state = HostConnectionState.Connecting,
+                overviewUnavailable = false,
+                hasLoadedContent = false,
+                isLoadingSessions = false,
+                hideLanPermissionError = false,
+            ),
+        )
+        // Connecting with already-loaded view content shows Reconnecting banner.
+        assertEquals(
+            ConnectionBannerKind.Reconnecting,
+            classifyConnectionBanner(
+                computer = comp,
+                state = HostConnectionState.Connecting,
+                overviewUnavailable = false,
+                hasLoadedContent = true,
+                isLoadingSessions = false,
+                hideLanPermissionError = false,
+            ),
+        )
+        // Explicit failure / action banners remain visible even before content loads.
+        for (state in listOf(
+            HostConnectionState.Revoked(),
+            HostConnectionState.RelaySignedOut(),
+            HostConnectionState.RouteDisabled(RouteKind.Lan),
+            HostConnectionState.Error("Unreachable"),
+            HostConnectionState.Disconnected,
+        )) {
+            assertTrue(
+                "Expected banner for $state",
+                shouldShowConnectionBanner(
+                    computer = comp,
+                    state = state,
+                    overviewUnavailable = false,
+                    hasLoadedContent = false,
+                    isLoadingSessions = false,
+                    hideLanPermissionError = false,
+                ),
+            )
+        }
+        assertTrue(
+            shouldShowConnectionBanner(
+                computer = comp.copy(routeOverride = ComputerRoutePolicy(turnedOff = true)),
+                state = HostConnectionState.Disconnected,
+                overviewUnavailable = false,
+                hasLoadedContent = false,
+                isLoadingSessions = false,
+                hideLanPermissionError = false,
+            ),
+        )
+        // Saved-host cold start before openHostFp initializes uses sessionsLoadingFallback so there is no false Offline frame.
+        assertTrue(
+            computeSessionsLoading(
+                activeComputer = comp,
+                openHostFingerprint = null,
+                sessionsLoadingFallback = true,
+                storeLoadingOverview = false,
+                overview = null,
+            ),
+        )
+        assertFalse(
+            computeSessionsLoading(
+                activeComputer = comp,
+                openHostFingerprint = comp.fingerprint,
+                sessionsLoadingFallback = true,
+                storeLoadingOverview = false,
+                overview = null,
+            ),
+        )
+        assertTrue(
+            computeSessionsLoading(
+                activeComputer = comp,
+                openHostFingerprint = comp.fingerprint,
+                sessionsLoadingFallback = false,
+                storeLoadingOverview = true,
+                overview = null,
+            ),
+        )
+        // Direct timeout errors map to the localized resource string rather than an English literal.
+        assertEquals(
+            "超时",
+            resolveConnectionErrorMessage(
+                state = HostConnectionState.Error("Connection timed out.", directFailureKind = DirectProbeFailureKind.TimedOut),
+                timedOutLabel = "超时",
+            ),
+        )
+        assertEquals(
+            "Connection refused",
+            resolveConnectionErrorMessage(
+                state = HostConnectionState.Error("Connection refused", directFailureKind = DirectProbeFailureKind.ConnectionRefused),
+                timedOutLabel = "超时",
+            ),
+        )
     }
 }

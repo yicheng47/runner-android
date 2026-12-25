@@ -293,4 +293,41 @@ class AppRouterTest {
         assertTrue(router.handleNotificationDeepLink(NotificationDeepLink.Sessions, intentKey = "notif-4"))
         assertEquals(missionFeedDest, router.current)
     }
+
+    @Test
+    fun syncActiveHostResetsTransientSearchAndFiltersOnlyWhenHostChanges() {
+        val fpA = "2f4b 9d01 38ac 1232 931f"
+        val fpB = "91a4 7b0e 44cd 8821 0f3a"
+        val router = AppRouter(hasPairedComputers = true, hasSkippedOnboarding = false)
+
+        // Initial bind on Host A.
+        router.syncActiveHost(fpA)
+        router.openSearch()
+        router.setSearchQuery("runner")
+        router.setTeamFilterQuery("coder")
+        router.openCreateSheet(CreateSheetDraft.NewChat(hostFingerprint = fpA))
+
+        // Activity recreation / recomposition on the same host preserves search, filter, and owned draft.
+        router.syncActiveHost(fpA)
+        assertTrue(router.state.value.searchActive)
+        assertEquals("runner", router.state.value.searchQuery)
+        assertEquals("coder", router.state.value.teamFilterQuery)
+        assertNotNull(router.state.value.activeCreateSheet)
+
+        // Switching to Host B resets search, team filter, and clears A's create draft.
+        router.syncActiveHost(fpB)
+        assertFalse(router.state.value.searchActive)
+        assertEquals("", router.state.value.searchQuery)
+        assertEquals("", router.state.value.teamFilterQuery)
+        assertNull(router.state.value.activeCreateSheet)
+
+        // Switching to null (all computers forgotten) also clears transient search/filters.
+        router.openSearch()
+        router.setSearchQuery("temp")
+        router.setTeamFilterQuery("ops")
+        router.syncActiveHost(null)
+        assertFalse(router.state.value.searchActive)
+        assertEquals("", router.state.value.searchQuery)
+        assertEquals("", router.state.value.teamFilterQuery)
+    }
 }

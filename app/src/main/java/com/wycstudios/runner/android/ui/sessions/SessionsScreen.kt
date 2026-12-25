@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -49,6 +50,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -74,6 +76,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import com.wycstudios.runner.android.R
 import com.wycstudios.runner.android.models.Computer
+import com.wycstudios.runner.android.models.DirectProbeFailureKind
 import com.wycstudios.runner.android.models.RouteKind
 import com.wycstudios.runner.android.models.companion.Catalog
 import com.wycstudios.runner.android.models.companion.CatalogCrew
@@ -132,21 +135,43 @@ fun SessionsScreen(
     val activeConnPair by hosts.activeConnectionState.collectAsState()
 
     val sessions by hosts.sessions.collectAsState()
-    val activeComputer = sessions.computer
+    val activeComputer = remember(openHostFp, computers, sessions.computer) {
+        openHostFp?.let { fp -> computers.firstOrNull { it.paired && it.fingerprint == fp } }
+            ?: sessions.computer
+    }
     val activeStore: HostStore? = remember(activeComputer?.fingerprint) {
         activeComputer?.fingerprint?.let { hosts.hostStoreFor(it) }
     }
-    val overview by activeStore?.overview?.collectAsState() ?: remember { mutableStateOf<Overview?>(null) }
-    val overviewLoadFailed = activeStore?.overviewLoadFailed?.collectAsState()?.value == true
-    val catalog by activeStore?.catalog?.collectAsState() ?: remember { mutableStateOf<Catalog?>(null) }
+    val overview: Overview? by key(activeComputer?.fingerprint) {
+        activeStore?.overview?.collectAsState() ?: remember { mutableStateOf<Overview?>(null) }
+    }
+    val storeLoadingOverview: Boolean by key(activeComputer?.fingerprint) {
+        activeStore?.isLoadingOverview?.collectAsState() ?: remember { mutableStateOf(false) }
+    }
+    val overviewLoadFailed: Boolean by key(activeComputer?.fingerprint) {
+        activeStore?.overviewLoadFailed?.collectAsState() ?: remember { mutableStateOf(false) }
+    }
+    val catalog: Catalog? by key(activeComputer?.fingerprint) {
+        activeStore?.catalog?.collectAsState() ?: remember { mutableStateOf<Catalog?>(null) }
+    }
     val connectionState = if (activeConnPair.first == activeComputer?.fingerprint) {
         activeConnPair.second
     } else {
         HostConnectionState.Disconnected
     }
+    val isLoadingSessions = computeSessionsLoading(
+        activeComputer = activeComputer,
+        openHostFingerprint = openHostFp,
+        sessionsLoadingFallback = sessions.isLoadingSessions,
+        storeLoadingOverview = storeLoadingOverview,
+        overview = overview,
+    )
 
     val sessionsView = navState.sessionsView == SessionsView.Projects || navState.sessionsView == SessionsView.Active
-    val showLoading = sessions.isLoadingSessions && overview == null && (sessionsView || activeComputer == null)
+    val isTeamView = navState.sessionsView == SessionsView.Crews || navState.sessionsView == SessionsView.Roles
+    val showLoading = isLoadingSessions && overview == null && (sessionsView || activeComputer == null)
+    val hasLoadedCurrentView = hasLoadedViewContent(navState.sessionsView, overview, catalog)
+    val listState = remember(activeComputer?.fingerprint) { LazyListState() }
     var viewMenuOpen by remember(showLoading) { mutableStateOf(false) }
     var newMenuOpen by remember(showLoading) { mutableStateOf(false) }
     var hostSwitcherOpen by remember { mutableStateOf(false) }
@@ -182,11 +207,19 @@ fun SessionsScreen(
     }
 
     LaunchedEffect(activeComputer?.fingerprint) {
-        val fp = activeComputer?.fingerprint
-        if (fp == null) {
-            router.closeCreateSheet()
-        } else {
-            router.clearCreateSheetIfNotOwnedBy(fp)
+        teamFilterFocused = false
+        router.syncActiveHost(activeComputer?.fingerprint)
+    }
+
+    LaunchedEffect(activeStore, connectionState is HostConnectionState.Connected, isTeamView, catalog == null) {
+        if (isTeamView && connectionState is HostConnectionState.Connected && catalog == null) {
+            activeStore?.refreshCatalogIfNeeded()
+        }
+    }
+
+    LaunchedEffect(activeStore, connectionState is HostConnectionState.Connected, viewMenuOpen, catalog == null) {
+        if (viewMenuOpen && connectionState is HostConnectionState.Connected && catalog == null) {
+            activeStore?.refreshCatalogIfNeeded()
         }
     }
 
@@ -284,6 +317,7 @@ fun SessionsScreen(
 
                 val contentBottomPad = 92.dp
                 LazyColumn(
+                    state = listState,
                     modifier = Modifier.weight(1f),
                     contentPadding = PaddingValues(
                         start = 16.dp,
@@ -358,40 +392,54 @@ fun SessionsScreen(
                             }
                         }
 
-                        item(key = "conn_banner") {
-                            HostConnectionBanner(
+                        val overviewUnavailable = sessionsView && overview == null && overviewLoadFailed
+                        val hideLanPermissionError = !hasLanGrant && LocalNetworkPermission.isLanEnabledFor(activeComputer)
+                        if (shouldShowConnectionBanner(
                                 computer = activeComputer,
                                 state = connectionState,
-                                overviewUnavailable = sessionsView && overview == null && overviewLoadFailed,
-                                isSignedIn = isSignedIn,
-                                hideLanPermissionError = !hasLanGrant && LocalNetworkPermission.isLanEnabledFor(activeComputer),
-                                onRepairQr = {
-                                    router.navigate(Destination.QrScanner(expectedFingerprint = activeComputer.fingerprint))
-                                },
-                                onRepairPin = {
-                                    val relayId = activeComputer.relayHostId
-                                    if (relayId != null) {
-                                        router.navigate(
-                                            Destination.PairWithPin(
-                                                fingerprint = activeComputer.fingerprint,
-                                                relayHostId = relayId,
-                                                computerName = activeComputer.name,
-                                            ),
-                                        )
-                                    }
-                                },
-                                onRetry = {
-                                    if (connectionState is HostConnectionState.Connected) {
-                                        scope.launch { activeStore?.refreshOverview() }
-                                    } else {
-                                        hosts.requestOpenHost(activeComputer.fingerprint)
-                                    }
-                                },
-                                onEditRoutes = {
-                                    router.navigate(Destination.ComputerDetail(activeComputer.fingerprint))
-                                },
-                                onSignIn = { router.navigate(Destination.HubSignIn) },
+                                overviewUnavailable = overviewUnavailable,
+                                hasLoadedContent = hasLoadedCurrentView,
+                                isLoadingSessions = isLoadingSessions,
+                                hideLanPermissionError = hideLanPermissionError,
                             )
+                        ) {
+                            item(key = "conn_banner") {
+                                HostConnectionBanner(
+                                    computer = activeComputer,
+                                    state = connectionState,
+                                    overviewUnavailable = overviewUnavailable,
+                                    hasLoadedContent = hasLoadedCurrentView,
+                                    isLoadingSessions = isLoadingSessions,
+                                    isSignedIn = isSignedIn,
+                                    hideLanPermissionError = hideLanPermissionError,
+                                    onRepairQr = {
+                                        router.navigate(Destination.QrScanner(expectedFingerprint = activeComputer.fingerprint))
+                                    },
+                                    onRepairPin = {
+                                        val relayId = activeComputer.relayHostId
+                                        if (relayId != null) {
+                                            router.navigate(
+                                                Destination.PairWithPin(
+                                                    fingerprint = activeComputer.fingerprint,
+                                                    relayHostId = relayId,
+                                                    computerName = activeComputer.name,
+                                                ),
+                                            )
+                                        }
+                                    },
+                                    onRetry = {
+                                        if (connectionState is HostConnectionState.Connected) {
+                                            activeStore?.requestRefreshOverview(showLoadingSkeleton = true)
+                                        } else {
+                                            hosts.requestOpenHost(activeComputer.fingerprint)
+                                        }
+                                    },
+                                    onEditRoutes = {
+                                        router.navigate(Destination.ComputerDetail(activeComputer.fingerprint))
+                                    },
+                                    onSignIn = { router.navigate(Destination.HubSignIn) },
+                                )
+                            }
                         }
                     }
 
@@ -668,7 +716,7 @@ fun SessionsScreen(
 
         // Floating bottom controls — hidden during search/filter input and on pushed screens.
         if (!navState.searchActive && !teamFilterFocused) {
-            val localizedComputerName = activeComputer?.name ?: if (sessions.isLoadingSessions) {
+            val localizedComputerName = activeComputer?.name ?: if (isLoadingSessions) {
                 stringResource(R.string.sessions_finding_computers)
             } else {
                 stringResource(R.string.sessions_no_computer)
@@ -676,7 +724,7 @@ fun SessionsScreen(
             FloatingSessionsBottomBar(
                 activeComputer = activeComputer,
                 computerName = localizedComputerName,
-                loading = sessions.isLoadingSessions,
+                loading = isLoadingSessions,
                 connectionState = connectionState,
                 showUpdateDot = showUpdateDot,
                 onOpenHostSwitcher = {
@@ -702,16 +750,13 @@ fun SessionsScreen(
             activeConnectionState = connectionState,
             onDismiss = { hostSwitcherOpen = false },
             onSelectComputer = { fp ->
-                hostSwitcherOpen = false
-                router.clearCreateSheetIfNotOwnedBy(fp)
+                router.syncActiveHost(fp)
                 hosts.requestOpenHost(fp)
             },
             onOpenRoutesAndPairing = {
-                hostSwitcherOpen = false
                 router.navigate(Destination.Computers)
             },
             onScanQr = {
-                hostSwitcherOpen = false
                 router.navigate(Destination.QrScanner())
             },
         )
@@ -725,6 +770,11 @@ fun SessionsScreen(
     ) {
         val draftHostFp = activeDraft.hostFingerprint
         val draftStore = hosts.hostStoreFor(draftHostFp)
+        LaunchedEffect(draftHostFp, draftStore, connectionState is HostConnectionState.Connected, catalog == null) {
+            if (connectionState is HostConnectionState.Connected && catalog == null) {
+                draftStore.refreshCatalogIfNeeded()
+            }
+        }
         when (activeDraft) {
             is CreateSheetDraft.NewChat -> NewChatSheet(
                 hostName = activeComputer.name,
@@ -1947,11 +1997,102 @@ private fun RoleRow(
     }
 }
 
+internal fun computeSessionsLoading(
+    activeComputer: Computer?,
+    openHostFingerprint: String?,
+    sessionsLoadingFallback: Boolean,
+    storeLoadingOverview: Boolean,
+    overview: Overview?,
+): Boolean {
+    if (activeComputer == null || openHostFingerprint == null) {
+        return sessionsLoadingFallback
+    }
+    val enabled = !activeComputer.isTurnedOff && activeComputer.availableRoutes.any {
+        it !in activeComputer.routeOverride?.disabled.orEmpty()
+    }
+    return storeLoadingOverview && enabled && overview == null
+}
+
+internal fun hasLoadedViewContent(
+    sessionsView: SessionsView,
+    overview: Overview?,
+    catalog: Catalog?,
+): Boolean = when (sessionsView) {
+    SessionsView.Projects, SessionsView.Active -> overview != null
+    SessionsView.Crews, SessionsView.Roles -> catalog != null
+}
+
+internal enum class ConnectionBannerKind {
+    None,
+    TurnedOff,
+    Revoked,
+    RelaySignedOut,
+    Error,
+    RouteDisabled,
+    Offline,
+    Reconnecting,
+    OverviewUnavailable,
+}
+
+internal fun classifyConnectionBanner(
+    computer: Computer,
+    state: HostConnectionState,
+    overviewUnavailable: Boolean,
+    hasLoadedContent: Boolean,
+    isLoadingSessions: Boolean,
+    hideLanPermissionError: Boolean,
+): ConnectionBannerKind = when {
+    computer.isTurnedOff -> ConnectionBannerKind.TurnedOff
+    state is HostConnectionState.Revoked -> ConnectionBannerKind.Revoked
+    state is HostConnectionState.RelaySignedOut -> ConnectionBannerKind.RelaySignedOut
+    state is HostConnectionState.Error &&
+        !(hideLanPermissionError && state.message == com.wycstudios.runner.android.stores.LOCAL_NETWORK_PERMISSION_ERROR) ->
+        ConnectionBannerKind.Error
+    state is HostConnectionState.RouteDisabled ||
+        computer.availableRoutes.none { it !in computer.routeOverride?.disabled.orEmpty() } ->
+        ConnectionBannerKind.RouteDisabled
+    state is HostConnectionState.Disconnected || state is HostConnectionState.Paused ->
+        ConnectionBannerKind.Offline
+    state is HostConnectionState.Connecting && hasLoadedContent ->
+        ConnectionBannerKind.Reconnecting
+    state is HostConnectionState.Connecting && !isLoadingSessions ->
+        ConnectionBannerKind.Offline
+    state is HostConnectionState.Connected && overviewUnavailable ->
+        ConnectionBannerKind.OverviewUnavailable
+    else -> ConnectionBannerKind.None
+}
+
+internal fun shouldShowConnectionBanner(
+    computer: Computer,
+    state: HostConnectionState,
+    overviewUnavailable: Boolean,
+    hasLoadedContent: Boolean,
+    isLoadingSessions: Boolean,
+    hideLanPermissionError: Boolean,
+): Boolean = classifyConnectionBanner(
+    computer = computer,
+    state = state,
+    overviewUnavailable = overviewUnavailable,
+    hasLoadedContent = hasLoadedContent,
+    isLoadingSessions = isLoadingSessions,
+    hideLanPermissionError = hideLanPermissionError,
+) != ConnectionBannerKind.None
+
+internal fun resolveConnectionErrorMessage(
+    state: HostConnectionState.Error,
+    timedOutLabel: String,
+): String = when (state.directFailureKind) {
+    DirectProbeFailureKind.TimedOut -> timedOutLabel
+    else -> state.message
+}
+
 @Composable
 private fun HostConnectionBanner(
     computer: Computer,
     state: HostConnectionState,
     overviewUnavailable: Boolean,
+    hasLoadedContent: Boolean,
+    isLoadingSessions: Boolean,
     isSignedIn: Boolean,
     hideLanPermissionError: Boolean,
     onRepairQr: () -> Unit,
@@ -1960,8 +2101,17 @@ private fun HostConnectionBanner(
     onEditRoutes: () -> Unit,
     onSignIn: () -> Unit,
 ) {
-    when {
-        computer.isTurnedOff -> {
+    when (
+        classifyConnectionBanner(
+            computer = computer,
+            state = state,
+            overviewUnavailable = overviewUnavailable,
+            hasLoadedContent = hasLoadedContent,
+            isLoadingSessions = isLoadingSessions,
+            hideLanPermissionError = hideLanPermissionError,
+        )
+    ) {
+        ConnectionBannerKind.TurnedOff -> {
             RunnerStatusBanner(
                 title = stringResource(R.string.sessions_banner_turned_off_title, computer.name),
                 body = stringResource(R.string.sessions_banner_turned_off_body),
@@ -1971,7 +2121,7 @@ private fun HostConnectionBanner(
                 onPrimaryAction = onEditRoutes,
             )
         }
-        state is HostConnectionState.Revoked -> {
+        ConnectionBannerKind.Revoked -> {
             RunnerStatusBanner(
                 title = stringResource(R.string.computers_revoked_title, computer.name),
                 body = stringResource(R.string.sessions_banner_revoked_body),
@@ -1987,7 +2137,7 @@ private fun HostConnectionBanner(
                 onSecondaryAction = if (isSignedIn && computer.relayHostId != null) onRepairPin else null,
             )
         }
-        state is HostConnectionState.RelaySignedOut -> {
+        ConnectionBannerKind.RelaySignedOut -> {
             RunnerStatusBanner(
                 title = stringResource(R.string.sessions_banner_relay_expired_title),
                 body = stringResource(R.string.sessions_banner_relay_expired_body),
@@ -1999,11 +2149,15 @@ private fun HostConnectionBanner(
                 onSecondaryAction = onEditRoutes,
             )
         }
-        state is HostConnectionState.Error &&
-            !(hideLanPermissionError && state.message == com.wycstudios.runner.android.stores.LOCAL_NETWORK_PERMISSION_ERROR) -> {
+        ConnectionBannerKind.Error -> {
+            val errorState = state as HostConnectionState.Error
+            val errorBody = resolveConnectionErrorMessage(
+                state = errorState,
+                timedOutLabel = stringResource(R.string.route_diag_timed_out),
+            )
             RunnerStatusBanner(
                 title = stringResource(R.string.sessions_banner_cant_reach_title, computer.name),
-                body = state.message,
+                body = errorBody,
                 tone = BannerTone.Warning,
                 icon = RunnerIcons.WifiOff,
                 primaryActionLabel = stringResource(R.string.common_retry),
@@ -2012,8 +2166,7 @@ private fun HostConnectionBanner(
                 onSecondaryAction = onEditRoutes,
             )
         }
-        state is HostConnectionState.RouteDisabled ||
-            computer.availableRoutes.none { it !in computer.routeOverride?.disabled.orEmpty() } -> {
+        ConnectionBannerKind.RouteDisabled -> {
             RunnerStatusBanner(
                 title = stringResource(R.string.sessions_banner_route_disabled_title),
                 body = stringResource(R.string.sessions_banner_route_disabled_body, computer.name),
@@ -2023,7 +2176,7 @@ private fun HostConnectionBanner(
                 onPrimaryAction = onEditRoutes,
             )
         }
-        state is HostConnectionState.Disconnected || state is HostConnectionState.Paused -> {
+        ConnectionBannerKind.Offline -> {
             RunnerStatusBanner(
                 title = stringResource(R.string.sessions_banner_offline_title, computer.name),
                 body = stringResource(R.string.sessions_banner_offline_body),
@@ -2035,7 +2188,7 @@ private fun HostConnectionBanner(
                 onSecondaryAction = onEditRoutes,
             )
         }
-        state is HostConnectionState.Connecting -> {
+        ConnectionBannerKind.Reconnecting -> {
             RunnerStatusBanner(
                 title = stringResource(R.string.sessions_banner_reconnecting_title, computer.name),
                 body = stringResource(R.string.sessions_banner_reconnecting_body),
@@ -2043,7 +2196,7 @@ private fun HostConnectionBanner(
                 icon = RunnerIcons.WifiOff,
             )
         }
-        state is HostConnectionState.Connected && overviewUnavailable -> {
+        ConnectionBannerKind.OverviewUnavailable -> {
             RunnerStatusBanner(
                 title = stringResource(R.string.sessions_banner_unavailable_title),
                 body = stringResource(R.string.sessions_banner_unavailable_body, computer.name),
@@ -2053,7 +2206,7 @@ private fun HostConnectionBanner(
                 onPrimaryAction = onRetry,
             )
         }
-        else -> Unit
+        ConnectionBannerKind.None -> Unit
     }
 }
 

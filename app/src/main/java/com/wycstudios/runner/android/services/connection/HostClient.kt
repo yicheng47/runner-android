@@ -37,6 +37,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ReceiveChannel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -128,6 +129,7 @@ sealed class HostConnectionState {
         val message: String,
         val retryAfterSeconds: Long? = null,
         val relayCloseCode: RelayCloseCode? = null,
+        val directFailureKind: DirectProbeFailureKind? = null,
     ) : HostConnectionState()
 }
 
@@ -188,7 +190,10 @@ class HostClient(
     private val dialer: WebSocketDialer,
     parentScope: CoroutineScope,
     private val clockMs: () -> Long = System::currentTimeMillis,
-    private val handshakeTimeoutMs: Long = 10_000L,
+    private val handshakeTimeoutMs: Long = DEFAULT_RELAY_CONNECT_TIMEOUT_MS,
+    private val lanConnectTimeoutMs: Long = minOf(handshakeTimeoutMs, DEFAULT_LAN_CONNECT_TIMEOUT_MS),
+    private val tailscaleConnectTimeoutMs: Long = minOf(handshakeTimeoutMs, DEFAULT_TAILSCALE_CONNECT_TIMEOUT_MS),
+    private val directHeadStartMs: Long = DEFAULT_DIRECT_HEAD_START_MS,
     private val closeSettleTimeoutMs: Long = 250L,
     private val detachFlushTimeoutMs: Long = 250L,
     private val helloBuild: String = BuildConfig.VERSION_NAME,
@@ -236,6 +241,7 @@ class HostClient(
         data class Disconnect(
             val detaching: List<String>,
             val flushPendingDetaches: Boolean,
+            val settleClose: Boolean,
             val ack: CompletableDeferred<Unit>,
         ) : ActorCmd()
     }
@@ -324,8 +330,11 @@ class HostClient(
     }
 
     /**
-     * Reconnects using a concurrent race across all enabled [routes]. The first route to complete
-     * Noise_IK + hello/welcome (v1) wins and all losing dials are cancelled cleanly.
+     * Reconnects across enabled [routes], giving higher-priority direct routes (LAN / Tailscale)
+     * a short [directHeadStartMs] head-start before dialing Relay when direct routes precede Relay
+     * in ordered priority. If all higher-priority direct routes fail earlier, Relay starts
+     * immediately; if Relay is ordered first, it dials immediately with zero head-start. The first
+     * route to complete Noise_IK + hello/welcome (v1) wins and all losing dials are cancelled cleanly.
      */
     @OptIn(ExperimentalCoroutinesApi::class)
     suspend fun connect(
@@ -340,23 +349,58 @@ class HostClient(
         disconnect()
         _state.value = HostConnectionState.Connecting
 
+        val relayIndex = routes.indexOfFirst { it.kind == RouteKind.Relay }
+        val applyDirectHeadStart = directHeadStartMs > 0L &&
+            relayIndex > 0 &&
+            routes.subList(0, relayIndex).any { it.kind != RouteKind.Relay }
+        val immediateTargets = if (applyDirectHeadStart) routes.subList(0, relayIndex) else routes
+        var deferredTargets = if (applyDirectHeadStart) routes.subList(relayIndex, routes.size) else emptyList()
+
         val raceScope = CoroutineScope(scope.coroutineContext + SupervisorJob())
-        val pending = routes.map { target ->
+        val pending = immediateTargets.map { target ->
             target to raceScope.async {
                 dialAndConnectSingle(target, keys)
             }
         }.toMutableList()
+        val headStartGate = if (deferredTargets.isNotEmpty()) {
+            raceScope.async { delay(directHeadStartMs) }
+        } else {
+            null
+        }
+        var headStartArmed = headStartGate != null
+
+        fun startDeferredTargets() {
+            if (deferredTargets.isEmpty()) return
+            headStartArmed = false
+            headStartGate?.cancel()
+            for (target in deferredTargets) {
+                pending.add(target to raceScope.async { dialAndConnectSingle(target, keys) })
+            }
+            deferredTargets = emptyList()
+        }
+
         try {
             var lastFailure: Throwable = IllegalStateException("All routes failed.")
             var rateLimitFailure: Throwable? = null
             var winner: LiveSession? = null
 
-            while (pending.isNotEmpty() && winner == null) {
-                val (completedTarget, result) = select<Pair<RouteTarget, Result<LiveSession>>> {
+            while ((pending.isNotEmpty() || deferredTargets.isNotEmpty()) && winner == null) {
+                if (pending.isEmpty()) {
+                    startDeferredTargets()
+                }
+                val completed = select<Pair<RouteTarget, Result<LiveSession>>?> {
                     for ((target, deferred) in pending) {
                         deferred.onAwait { res -> target to res }
                     }
+                    if (headStartArmed && headStartGate != null) {
+                        headStartGate.onAwait { null }
+                    }
                 }
+                if (completed == null) {
+                    startDeferredTargets()
+                    continue
+                }
+                val (completedTarget, result) = completed
                 pending.removeAll { it.first == completedTarget }
                 result.onSuccess { session ->
                     if (isSessionRelayStillValid(session)) {
@@ -387,6 +431,7 @@ class HostClient(
             updateTerminalErrorState(effectiveFailure)
             return Result.failure(effectiveFailure)
         } finally {
+            headStartGate?.cancel()
             for ((_, deferred) in pending) {
                 deferred.cancel()
                 deferred.invokeOnCompletion {
@@ -483,6 +528,7 @@ class HostClient(
     suspend fun disconnect(
         detaching: Collection<String> = emptyList(),
         flushPendingDetaches: Boolean = detaching.isNotEmpty(),
+        settleClose: Boolean = true,
     ) {
         val handle = synchronized(actorLock) { activeActor } ?: run {
             _state.value = HostConnectionState.Disconnected
@@ -491,10 +537,14 @@ class HostClient(
         if (!handle.job.isCompleted) {
             val sessionsToDetach = detaching.distinct()
             val ack = CompletableDeferred<Unit>()
-            if (handle.commands.trySend(ActorCmd.Disconnect(sessionsToDetach, flushPendingDetaches, ack)).isSuccess) {
+            if (handle.commands.trySend(
+                    ActorCmd.Disconnect(sessionsToDetach, flushPendingDetaches, settleClose, ack),
+                ).isSuccess
+            ) {
                 handle.job.start()
                 val willFlush = flushPendingDetaches || sessionsToDetach.isNotEmpty()
-                val timeoutMs = closeSettleTimeoutMs + (if (willFlush) detachFlushTimeoutMs else 0L) + 500L
+                val timeoutMs = (if (settleClose) closeSettleTimeoutMs else 0L) +
+                    (if (willFlush) detachFlushTimeoutMs else 0L) + 500L
                 withTimeoutOrNull(timeoutMs) { ack.await() }
             }
             handle.job.join()
@@ -812,7 +862,11 @@ class HostClient(
                                             }
                                         }
                                     }
-                                    settleClose(session.connection, session.channel)
+                                    if (cmd.settleClose) {
+                                        settleClose(session.connection, session.channel)
+                                    } else {
+                                        closeSessionQuietly(session)
+                                    }
                                     terminalState = HostConnectionState.Disconnected
                                     cmd.ack.complete(Unit)
                                     running = false
@@ -953,7 +1007,7 @@ class HostClient(
         deviceName: String,
         expectedHostFingerprint: String?,
     ): Result<Pair<LiveSession, ByteArray>> {
-        val dialResult = dialTarget(target)
+        val dialResult = dialTarget(target, handshakeTimeoutMs)
         val conn = when (dialResult) {
             is RouteDialResult.Connected -> dialResult.connection
             is RouteDialResult.Failed -> return Result.failure(RouteDialException(dialResult.failure))
@@ -983,7 +1037,7 @@ class HostClient(
             if (!conn.send(paired.pairFinishFrame)) {
                 throw sendFailureOrRelayClose(conn, target.kind, relayAuth, "Failed to send pair finish.")
             }
-            val welcome = exchangeHelloWelcome(conn, channel, target.kind, relayAuth)
+            val welcome = exchangeHelloWelcome(conn, channel, target.kind, relayAuth, handshakeTimeoutMs)
             Result.success(
                 LiveSession(
                     connectionId = globalNextConnectionId.getAndIncrement(),
@@ -1002,52 +1056,65 @@ class HostClient(
         }
     }
 
+    private fun connectTimeoutFor(routeKind: RouteKind): Long = when (routeKind) {
+        RouteKind.Lan -> lanConnectTimeoutMs
+        RouteKind.Tailscale -> tailscaleConnectTimeoutMs
+        RouteKind.Relay -> handshakeTimeoutMs
+    }
+
     private suspend fun dialAndConnectSingle(
         target: RouteTarget,
         keys: PairedHostKeys,
     ): Result<LiveSession> {
-        val dialResult = dialTarget(target)
-        val conn = when (dialResult) {
-            is RouteDialResult.Connected -> dialResult.connection
-            is RouteDialResult.Failed -> return Result.failure(RouteDialException(dialResult.failure))
-        }
-        val clientPair = keys.clientKeyPair()
-        val (channel, connectFrame) = SecureChannel.startConnect(
-            keys = NoiseKeys(clientPair.privateKeyCopy()),
-            hostPublicKey = keys.hostPublicKey(),
-        )
-        clientPair.zeroize()
-        val relayAuth = (target as? RouteTarget.Relay)?.let { it.origin to it.credential }
-        return try {
-            if (!conn.send(connectFrame)) {
-                throw sendFailureOrRelayClose(conn, target.kind, relayAuth, "Failed to send connect frame.")
+        val timeoutMs = connectTimeoutFor(target.kind)
+        return withTimeoutOrNull(timeoutMs) {
+            val dialResult = dialTarget(target, timeoutMs)
+            val conn = when (dialResult) {
+                is RouteDialResult.Connected -> dialResult.connection
+                is RouteDialResult.Failed -> return@withTimeoutOrNull Result.failure(RouteDialException(dialResult.failure))
             }
-            val acceptBytes = receiveBinaryFrame(conn, target.kind, relayAuth, handshakeTimeoutMs)
-            when (val event = channel.onFrame(acceptBytes)) {
-                ChannelEvent.Connected -> Unit
-                is ChannelEvent.Rejected -> throw ChannelException(
-                    reject = event.reject ?: ChannelReject.BadHandshake,
-                    rawReason = event.rawReason,
-                )
-                else -> throw ChannelException(ChannelReject.BadHandshake)
-            }
-            val welcome = exchangeHelloWelcome(conn, channel, target.kind, relayAuth)
-            Result.success(
-                LiveSession(
-                    connectionId = globalNextConnectionId.getAndIncrement(),
-                    route = target.kind,
-                    connection = conn,
-                    channel = channel,
-                    welcome = welcome,
-                    relayAuth = relayAuth,
-                ),
+            val clientPair = keys.clientKeyPair()
+            val (channel, connectFrame) = SecureChannel.startConnect(
+                keys = NoiseKeys(clientPair.privateKeyCopy()),
+                hostPublicKey = keys.hostPublicKey(),
             )
-        } catch (err: Throwable) {
-            conn.cancel()
-            channel.close()
-            if (err is CancellationException) throw err
-            Result.failure(err)
-        }
+            clientPair.zeroize()
+            val relayAuth = (target as? RouteTarget.Relay)?.let { it.origin to it.credential }
+            try {
+                if (!conn.send(connectFrame)) {
+                    throw sendFailureOrRelayClose(conn, target.kind, relayAuth, "Failed to send connect frame.")
+                }
+                val acceptBytes = receiveBinaryFrame(conn, target.kind, relayAuth, timeoutMs)
+                when (val event = channel.onFrame(acceptBytes)) {
+                    ChannelEvent.Connected -> Unit
+                    is ChannelEvent.Rejected -> throw ChannelException(
+                        reject = event.reject ?: ChannelReject.BadHandshake,
+                        rawReason = event.rawReason,
+                    )
+                    else -> throw ChannelException(ChannelReject.BadHandshake)
+                }
+                val welcome = exchangeHelloWelcome(conn, channel, target.kind, relayAuth, timeoutMs)
+                Result.success(
+                    LiveSession(
+                        connectionId = globalNextConnectionId.getAndIncrement(),
+                        route = target.kind,
+                        connection = conn,
+                        channel = channel,
+                        welcome = welcome,
+                        relayAuth = relayAuth,
+                    ),
+                )
+            } catch (err: Throwable) {
+                conn.cancel()
+                channel.close()
+                if (err is CancellationException) throw err
+                Result.failure(err)
+            }
+        } ?: Result.failure(
+            RouteDialException(
+                RouteDialFailure.DirectFailure(DirectProbeFailureKind.TimedOut, "Connection timed out."),
+            ),
+        )
     }
 
     private suspend fun exchangeHelloWelcome(
@@ -1055,6 +1122,7 @@ class HostClient(
         channel: SecureChannel,
         routeKind: RouteKind,
         relayAuth: Pair<String, Secret>?,
+        timeoutMs: Long,
     ): Welcome {
         val hello = ClientMessage.HelloMessage(androidHello(helloBuild))
         channel.queueMessage(ClientMessage.encodeToBytes(hello))
@@ -1062,7 +1130,7 @@ class HostClient(
             if (!conn.send(frame)) throw sendFailureOrRelayClose(conn, routeKind, relayAuth, "Failed to send hello.")
         }
         while (true) {
-            val frameBytes = receiveBinaryFrame(conn, routeKind, relayAuth, handshakeTimeoutMs)
+            val frameBytes = receiveBinaryFrame(conn, routeKind, relayAuth, timeoutMs)
             when (val event = channel.onFrame(frameBytes)) {
                 null -> {
                     for (out in channel.drainOutgoingFrames(clockMs())) conn.send(out)
@@ -1098,8 +1166,8 @@ class HostClient(
         return isRelayCredentialValid?.invoke(auth.first, auth.second) != false
     }
 
-    private suspend fun dialTarget(target: RouteTarget): RouteDialResult = when (target) {
-        is RouteTarget.Direct -> DirectRoute.dial(dialer, target.kind, target.endpoint, handshakeTimeoutMs)
+    private suspend fun dialTarget(target: RouteTarget, timeoutMs: Long): RouteDialResult = when (target) {
+        is RouteTarget.Direct -> DirectRoute.dial(dialer, target.kind, target.endpoint, timeoutMs)
         is RouteTarget.Relay -> {
             if (isRelayCredentialValid != null && !isRelayCredentialValid.invoke(target.origin, target.credential)) {
                 RouteDialResult.Failed(
@@ -1122,7 +1190,7 @@ class HostClient(
                         ),
                     )
                 } else {
-                    val res = RelayRoute.dial(dialer, target.origin, target.relayHostId, target.credential, handshakeTimeoutMs)
+                    val res = RelayRoute.dial(dialer, target.origin, target.relayHostId, target.credential, timeoutMs)
                     if (res is RouteDialResult.Failed && res.failure is RouteDialFailure.RelayHttpRefused) {
                         if (res.failure.statusCode == 429) {
                             relayCooldown.recordRateLimit(target.origin, res.failure.retryAfterSeconds ?: 60L)
@@ -1205,13 +1273,21 @@ class HostClient(
                     }
                 }
                 is RouteDialFailure.RelayClosed -> classifyRelayCloseToState(f.closeCode.code)
-                is RouteDialFailure.DirectFailure -> HostConnectionState.Error(f.detail)
+                is RouteDialFailure.DirectFailure -> HostConnectionState.Error(
+                    message = f.detail,
+                    directFailureKind = f.kind,
+                )
             }
             else -> HostConnectionState.Error(err.message ?: "Connection failed.")
         }
     }
 
     companion object {
+        const val DEFAULT_DIRECT_HEAD_START_MS: Long = 500L
+        const val DEFAULT_LAN_CONNECT_TIMEOUT_MS: Long = 2_000L
+        const val DEFAULT_TAILSCALE_CONNECT_TIMEOUT_MS: Long = 3_000L
+        const val DEFAULT_RELAY_CONNECT_TIMEOUT_MS: Long = 10_000L
+
         private val globalNextConnectionId = AtomicLong(1L)
         private val globalNextFrameId = AtomicLong(1L)
 
