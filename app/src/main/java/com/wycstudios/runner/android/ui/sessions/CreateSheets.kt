@@ -85,12 +85,8 @@ fun NewChatSheet(
         }.orEmpty()
     }
 
-    LaunchedEffect(catalog == null) {
-        if (catalog == null) hostStore.refreshCatalog()
-    }
-
-    LaunchedEffect(availableRuntimes, projectOptions, draft.initializedFromCatalog) {
-        if (!draft.initializedFromCatalog && (availableRuntimes.isNotEmpty() || projectOptions.isNotEmpty())) {
+    LaunchedEffect(catalog, availableRuntimes, projectOptions, draft.initializedFromCatalog) {
+        if (!draft.initializedFromCatalog && catalog != null && (availableRuntimes.isNotEmpty() || projectOptions.isNotEmpty())) {
             val initialRole = draft.roleId?.let { id -> catalog?.roles?.firstOrNull { it.id == id } }
             val resolved = if (initialRole != null) {
                 CreateChatSelectionResolver.applyRole(
@@ -429,12 +425,8 @@ fun NewMissionSheet(
         }.orEmpty()
     }
 
-    LaunchedEffect(catalog == null) {
-        if (catalog == null) hostStore.refreshCatalog()
-    }
-
-    LaunchedEffect(crews, projectOptions, draft.initializedFromCatalog) {
-        if (!draft.initializedFromCatalog && (crews.isNotEmpty() || projectOptions.isNotEmpty())) {
+    LaunchedEffect(catalog, crews, projectOptions, draft.initializedFromCatalog) {
+        if (!draft.initializedFromCatalog && catalog != null && (crews.isNotEmpty() || projectOptions.isNotEmpty())) {
             val crewId = draft.crewId ?: crews.firstOrNull()?.id
             val proj = draft.projectId?.let { id -> projectOptions.firstOrNull { it.id == id } }
                 ?: projectOptions.firstOrNull()
@@ -642,8 +634,8 @@ fun NewTerminalSheet(
         }.orEmpty()
     }
 
-    LaunchedEffect(projectOptions, draft.initializedFromCatalog) {
-        if (!draft.initializedFromCatalog && projectOptions.isNotEmpty()) {
+    LaunchedEffect(catalog, projectOptions, draft.initializedFromCatalog) {
+        if (!draft.initializedFromCatalog && catalog != null && (projectOptions.isNotEmpty() || catalog.recentFolders.isNotEmpty())) {
             val proj = draft.projectId?.let { id -> projectOptions.firstOrNull { it.id == id } }
                 ?: projectOptions.firstOrNull()
             val folder = draft.folder.ifBlank {

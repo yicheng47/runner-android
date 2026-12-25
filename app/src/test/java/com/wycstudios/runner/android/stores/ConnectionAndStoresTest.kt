@@ -363,7 +363,7 @@ class ConnectionAndStoresTest {
         cold.requestSetTurnedOff(host.fingerprint, false).join()
         runCurrent()
         assertTrue(cold.activeConnectionState.value.second is HostConnectionState.Connected)
-        assertFalse(cold.sessions.value.isLoadingSessions)
+        assertTrue(cold.sessions.value.isLoadingSessions)
         assertFalse(cold.hostStoreFor(host.fingerprint).overviewLoadFailed.value)
     }
 
@@ -384,7 +384,7 @@ class ConnectionAndStoresTest {
         assertFalse(store.overviewLoadFailed.value)
         hosts.openHost(host.fingerprint).getOrThrow()
         runCurrent()
-        assertFalse(hosts.sessions.value.isLoadingSessions)
+        assertTrue(hosts.sessions.value.isLoadingSessions)
         assertFalse(store.overviewLoadFailed.value)
 
         val empty = Overview(emptyList(), emptyList(), emptyList(), emptyMap())
@@ -749,6 +749,7 @@ class ConnectionAndStoresTest {
                 fingerprint = host.fingerprint,
                 dialer = raceDialer,
                 parentScope = scope,
+                directHeadStartMs = 50L,
                 monotonicMs = { clock.get() },
                 closeSettleTimeoutMs = 50L,
             )
@@ -1175,18 +1176,25 @@ class ConnectionAndStoresTest {
         keepAlive.onForegroundChanged(true)
         runCurrent()
         hosts.openHost(fp).getOrThrow()
-        advanceTimeBy(900)
+        // Overview and initial ping run concurrently immediately without waiting for catalog or a 500 ms delay.
+        advanceTimeBy(10)
         assertEquals(overview, store.overview.value)
-        assertEquals(catalog, store.catalog.value)
-        assertEquals(0, pings)
-        advanceTimeBy(500)
+        assertNull("Catalog must load lazily rather than on every host connect", store.catalog.value)
         assertEquals(1, pings)
+        assertEquals(5, (store.connectionState.value as HostConnectionState.Connected).rttMs)
+
+        // Lazy catalog request still loads cleanly when requested explicitly.
+        val catalogDeferred = async { store.refreshCatalogIfNeeded() }
+        advanceTimeBy(850)
+        assertEquals(catalog, catalogDeferred.await().getOrThrow())
+        assertEquals(catalog, store.catalog.value)
 
         lanAvailable = true
         nextRtt = 150L
         assertEquals(RouteKind.Lan, hosts.probeHigherRouteForActiveHost())
-        advanceTimeBy(1_500)
+        advanceTimeBy(200)
         assertEquals(150, (store.connectionState.value as HostConnectionState.Connected).rttMs)
+        assertEquals(2, pings)
         advanceTimeBy(1_100)
         assertEquals(5, (store.connectionState.value as HostConnectionState.Connected).rttMs)
         assertEquals(3, pings)

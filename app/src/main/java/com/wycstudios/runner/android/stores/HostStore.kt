@@ -47,10 +47,13 @@ import com.wycstudios.runner.android.services.connection.HostConnectionState
 import com.wycstudios.runner.android.services.connection.HostEvent
 import com.wycstudios.runner.android.services.connection.ReceiptToken
 import com.wycstudios.runner.android.terminal.TerminalController
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -241,7 +244,6 @@ class HostStore(
     val isLoadingOverview: StateFlow<Boolean> = _isLoadingOverview.asStateFlow()
     private val _overviewLoadFailed = MutableStateFlow(false)
     val overviewLoadFailed: StateFlow<Boolean> = _overviewLoadFailed.asStateFlow()
-    private var initialOpenAttempted = false
 
     private val _catalog = MutableStateFlow<Catalog?>(null)
     val catalog: StateFlow<Catalog?> = _catalog.asStateFlow()
@@ -288,6 +290,10 @@ class HostStore(
 
     private val clipboardLock = Any()
     private val clipboardBuffers = LinkedHashMap<String, PartialClipboard>()
+
+    private val catalogLock = Any()
+    private var inFlightCatalogClient: HostClient? = null
+    private var inFlightCatalogJob: Deferred<Result<Catalog>>? = null
 
     private val controllers = mutableMapOf<String, TerminalController>()
 
@@ -529,16 +535,63 @@ class HostStore(
         text
     }
 
+    internal fun beginConnecting(showLoadingSkeleton: Boolean = true) {
+        _overviewLoadFailed.value = false
+        _isLoadingOverview.value = showLoadingSkeleton && _overview.value == null
+        _connectionState.value = HostConnectionState.Connecting
+    }
+
     internal fun markOpenFailed() {
-        initialOpenAttempted = true
         _isLoadingOverview.value = false
     }
 
-    fun bindClient(client: HostClient) {
-        unbindClient(preserveState = true)
+    /**
+     * Releases transient cached sessions state (`overview`, `catalog`, `feeds`), mission follows,
+     * and retired terminal attachment/control intent when switching away to a different host while
+     * retaining unsent terminal and mission drafts.
+     */
+    fun retire() {
+        unbindClientInternal(preserveState = true, resetLoadingAndConnection = true)
+        synchronized(controllers) {
+            val controllerIds = controllers.keys.toList()
+            for (id in controllerIds) {
+                controllers.remove(id)?.dispose()
+                setManualReceiptMode(id, false)
+            }
+            synchronized(subscriptionLock) {
+                desiredFollows.clear()
+                desiredAttachments.clear()
+                backgroundSuspendedAttachments.clear()
+                sessionAttachmentTokens.clear()
+                terminalControlStates.clear()
+                lastRestoredConnectionId = 0L
+            }
+            _terminals.update { map ->
+                val retainedDrafts = LinkedHashMap<String, TerminalSessionState>()
+                for ((id, term) in map) {
+                    if (term.draftText.isNotEmpty()) {
+                        retainedDrafts[id] = TerminalSessionState(sessionId = id, draftText = term.draftText)
+                    }
+                }
+                retainedDrafts
+            }
+        }
+        _overview.value = null
+        _catalog.value = null
+        _feeds.value = emptyMap()
+        _overviewLoadFailed.value = false
+        _isLoadingOverview.value = false
+    }
+
+    fun bindClient(client: HostClient, showLoadingSkeleton: Boolean = true) {
+        val hadBoundClient = boundClient != null
+        unbindClientInternal(preserveState = true, resetLoadingAndConnection = false)
         boundClient = client
-        _isLoadingOverview.value = !initialOpenAttempted && _overview.value == null
-        initialOpenAttempted = true
+        _overviewLoadFailed.value = false
+        _isLoadingOverview.value = showLoadingSkeleton && _overview.value == null
+        if (hadBoundClient) {
+            _connectionState.value = client.state.value
+        }
         stateCollectorJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             // A newly bound client starts Disconnected before its first dial.
             client.state.dropWhile { it == HostConnectionState.Disconnected }.collect { state ->
@@ -568,6 +621,14 @@ class HostStore(
     }
 
     fun unbindClient(preserveState: Boolean = true) {
+        unbindClientInternal(preserveState = preserveState, resetLoadingAndConnection = true)
+    }
+
+    internal fun unbindClientForReconnect() {
+        unbindClientInternal(preserveState = true, resetLoadingAndConnection = false)
+    }
+
+    private fun unbindClientInternal(preserveState: Boolean, resetLoadingAndConnection: Boolean) {
         resubscribeJob?.cancel()
         resubscribeJob = null
         stateCollectorJob?.cancel()
@@ -575,8 +636,15 @@ class HostStore(
         stateCollectorJob = null
         eventCollectorJob = null
         boundClient = null
-        _isLoadingOverview.value = false
-        _overviewLoadFailed.value = false
+        synchronized(catalogLock) {
+            inFlightCatalogJob?.cancel()
+            inFlightCatalogClient = null
+            inFlightCatalogJob = null
+        }
+        if (resetLoadingAndConnection) {
+            _isLoadingOverview.value = false
+            _overviewLoadFailed.value = false
+        }
         clearTransientTransportState()
         synchronized(subscriptionLock) {
             activeConnectionId = 0L
@@ -605,7 +673,9 @@ class HostStore(
         } else {
             resetTransportAttachmentsOnDisconnect()
         }
-        _connectionState.value = HostConnectionState.Disconnected
+        if (resetLoadingAndConnection) {
+            _connectionState.value = HostConnectionState.Disconnected
+        }
     }
 
     fun setManualReceiptMode(sessionId: String, enabled: Boolean) {
@@ -719,11 +789,32 @@ class HostStore(
         _questionReplyDrafts.update { it - (missionId to questionId) }
     }
 
-    suspend fun refreshOverview(): Result<Overview> {
+    fun requestRefreshOverview(showLoadingSkeleton: Boolean = false): Job = scope.launch {
+        refreshOverview(showLoadingSkeleton = showLoadingSkeleton)
+    }
+
+    suspend fun refreshOverview(showLoadingSkeleton: Boolean = false): Result<Overview> {
         val client = boundClient ?: return Result.failure(IllegalStateException("Host is not connected."))
+        val priorOverviewLoadFailed = _overviewLoadFailed.value
         _overviewLoadFailed.value = false
-        val result = client.request { id -> ClientMessage.Overview(OverviewRequest(id)) }
-            .mapCatching { element -> CompanionJson.decodeFromJsonElement<Overview>(element) }
+        val startedSkeleton = showLoadingSkeleton && _overview.value == null
+        if (startedSkeleton) {
+            _isLoadingOverview.value = true
+        }
+        val result = try {
+            client.request { id -> ClientMessage.Overview(OverviewRequest(id)) }
+                .mapCatching { element -> CompanionJson.decodeFromJsonElement<Overview>(element) }
+        } catch (ce: CancellationException) {
+            if (boundClient === client && _overview.value == null) {
+                if (startedSkeleton) {
+                    _isLoadingOverview.value = false
+                }
+                if (priorOverviewLoadFailed) {
+                    _overviewLoadFailed.value = true
+                }
+            }
+            throw ce
+        }
         if (boundClient === client) {
             result.onSuccess { _overview.value = it }
             _overviewLoadFailed.value = result.isFailure && _overview.value == null
@@ -734,10 +825,46 @@ class HostStore(
 
     suspend fun refreshCatalog(): Result<Catalog> {
         val client = boundClient ?: return Result.failure(IllegalStateException("Host is not connected."))
-        return client.request { id -> ClientMessage.Action(ActionRequest.Catalog(id)) }
-            .mapCatching { element ->
-                CompanionJson.decodeFromJsonElement<Catalog>(element).also { _catalog.value = it }
+        return refreshCatalogForClient(client)
+    }
+
+    suspend fun refreshCatalogIfNeeded(): Result<Catalog> {
+        _catalog.value?.let { return Result.success(it) }
+        val client = boundClient ?: return Result.failure(IllegalStateException("Host is not connected."))
+        val job = synchronized(catalogLock) {
+            _catalog.value?.let { return Result.success(it) }
+            val existing = inFlightCatalogJob
+            if (inFlightCatalogClient === client && existing != null && existing.isActive) {
+                existing
+            } else {
+                var started: Deferred<Result<Catalog>>? = null
+                started = scope.async {
+                    try {
+                        refreshCatalogForClient(client)
+                    } finally {
+                        synchronized(catalogLock) {
+                            if (inFlightCatalogJob === started) {
+                                inFlightCatalogClient = null
+                                inFlightCatalogJob = null
+                            }
+                        }
+                    }
+                }
+                inFlightCatalogClient = client
+                inFlightCatalogJob = started
+                started
             }
+        }
+        return job.await()
+    }
+
+    private suspend fun refreshCatalogForClient(client: HostClient): Result<Catalog> {
+        val result = client.request { id -> ClientMessage.Action(ActionRequest.Catalog(id)) }
+            .mapCatching { element -> CompanionJson.decodeFromJsonElement<Catalog>(element) }
+        if (boundClient === client) {
+            result.onSuccess { _catalog.value = it }
+        }
+        return result
     }
 
     suspend fun ping(): Result<Int> {

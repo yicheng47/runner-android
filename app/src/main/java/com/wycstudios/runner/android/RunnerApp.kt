@@ -84,7 +84,11 @@ class RunnerApp : Application() {
         val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val dataDir = File(filesDir, "runner")
         val secretStore = AndroidKeystoreSecretStore(this)
-        val localComputerStore = LocalComputerStore(dataDir)
+        val localComputerStore = LocalComputerStore(
+            rootDir = dataDir,
+            persistScope = appScope,
+            persistDispatcher = Dispatchers.IO,
+        )
         val defaultDeviceName = Build.MODEL?.trim()?.ifEmpty { "Android" } ?: "Android"
         val preferencesStore = PreferencesStore(dataDir, defaultDeviceName = defaultDeviceName)
         val accountService = AccountService(OkHttpJsonHttpClient())
@@ -120,7 +124,12 @@ class RunnerApp : Application() {
             scope = appScope,
             onReconnectNeeded = { forceReconnect ->
                 if (keepAliveController.allowNetworkAutoReconnect) {
-                    hosts.requestHandleNetworkTransition(forceReconnect = forceReconnect)
+                    hosts.requestHandleNetworkTransition(
+                        forceReconnect = forceReconnect,
+                        probeStandbyAfter = forceReconnect && keepAliveController.appInForeground.value,
+                    )
+                } else if (forceReconnect) {
+                    hosts.invalidateStandbyProbesForNetworkChange()
                 }
             },
         )
@@ -178,7 +187,7 @@ class RunnerApp : Application() {
             ),
         )
 
-        registerForegroundTracker(keepAliveController, notificationDispatcher, updateStore)
+        registerForegroundTracker(keepAliveController, notificationDispatcher, updateStore, hosts)
         keepAliveController.start()
         notificationDispatcher.start()
         networkMonitor.start()
@@ -189,11 +198,15 @@ class RunnerApp : Application() {
         keepAliveController: KeepAliveController,
         notificationDispatcher: NotificationDispatcher,
         updateStore: UpdateStore,
+        hosts: Hosts,
     ) {
         val foregroundTracker = ForegroundLifecycleTracker(
             onEnterForeground = {
                 keepAliveController.onForegroundChanged(true)
                 updateStore.maybeCheckOnForeground()
+                if (keepAliveController.allowForegroundAutoReconnect) {
+                    hosts.requestProbeStandbyHosts()
+                }
             },
             onEnterBackground = {
                 keepAliveController.onForegroundChanged(false)
@@ -281,19 +294,24 @@ internal suspend fun observeActiveHost(hosts: Hosts, appInForeground: StateFlow<
             val store = hosts.hostStoreFor(fp)
             coroutineScope {
                 launch { store.refreshOverview() }
-                launch { store.refreshCatalog() }
-            }
-            appInForeground.collectLatest foreground@{ visible ->
-                if (!visible) return@foreground
-                // Let foreground recovery's health ping and overview refresh settle first.
-                delay(500L)
-                while (currentCoroutineContext().isActive) {
-                    val rtt = withTimeoutOrNull(5_000L) { store.ping().getOrNull() }
-                    if (route == RouteKind.Lan && rtt != null && rtt > 100) {
-                        delay(1_000L)
-                        withTimeoutOrNull(5_000L) { store.ping() }
+                var firstPass = true
+                appInForeground.collectLatest foreground@{ visible ->
+                    val isInitialForeground = firstPass
+                    firstPass = false
+                    if (!visible) return@foreground
+                    // On subsequent background -> foreground returns of an already-connected keep-alive host,
+                    // let foreground recovery's health ping settle before starting the periodic ping loop.
+                    if (!isInitialForeground) {
+                        delay(500L)
                     }
-                    delay(30_000L)
+                    while (currentCoroutineContext().isActive) {
+                        val rtt = withTimeoutOrNull(5_000L) { store.ping().getOrNull() }
+                        if (route == RouteKind.Lan && rtt != null && rtt > 100) {
+                            delay(1_000L)
+                            withTimeoutOrNull(5_000L) { store.ping() }
+                        }
+                        delay(30_000L)
+                    }
                 }
             }
         }

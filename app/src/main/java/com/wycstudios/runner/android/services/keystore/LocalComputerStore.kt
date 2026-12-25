@@ -7,9 +7,15 @@ import com.wycstudios.runner.android.models.Fingerprint
 import com.wycstudios.runner.android.models.HostInfo
 import com.wycstudios.runner.android.models.OriginValidator
 import com.wycstudios.runner.android.models.RouteKind
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.io.File
@@ -108,10 +114,29 @@ data class ImportEndpointsOutcome(
  * Atomic JSON directory for paired computers (`paired-computers.json`) keyed by 20-hex fingerprint.
  * Corrupt or schema-invalid files are preserved as `paired-computers.json.bad`.
  */
-class LocalComputerStore(
+class LocalComputerStore internal constructor(
     private val rootDir: File,
+    private val persistScope: CoroutineScope?,
+    private val persistDispatcher: CoroutineDispatcher,
+    private val saveOverride: ((LocalDirectory) -> Unit)?,
 ) {
-    private val lock = Any()
+    constructor(
+        rootDir: File,
+        persistScope: CoroutineScope? = null,
+        persistDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    ) : this(
+        rootDir = rootDir,
+        persistScope = persistScope,
+        persistDispatcher = persistDispatcher,
+        saveOverride = null,
+    )
+
+    // Lock hierarchy: always acquire diskLock before stateLock (never stateLock before diskLock).
+    private val diskLock = Any()
+    private val stateLock = Any()
+    private var stateVersion: Long = 0L
+    private var persistedVersion: Long = 0L
+
     private val file = File(rootDir, FILE_NAME)
     private val badFile = File(rootDir, BAD_FILE_NAME)
     private val json = Json {
@@ -123,12 +148,41 @@ class LocalComputerStore(
     private val _directory = MutableStateFlow(loadInternal())
     val directory: StateFlow<LocalDirectory> = _directory.asStateFlow()
 
+    private val selectionFlushChannel: Channel<Unit>? = if (persistScope != null) {
+        Channel<Unit>(capacity = Channel.CONFLATED)
+    } else {
+        null
+    }
+
+    internal val hasAsyncPersistence: Boolean
+        get() = selectionFlushChannel != null
+
+    init {
+        if (persistScope != null && selectionFlushChannel != null) {
+            persistScope.launch(persistDispatcher) {
+                for (signal in selectionFlushChannel) {
+                    try {
+                        flushPendingWrites()
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        // Keep persistedVersion behind stateVersion so a later write retries.
+                    }
+                }
+            }
+        }
+    }
+
     val current: LocalDirectory
         get() = _directory.value
 
-    fun reload(): LocalDirectory = synchronized(lock) {
+    fun reload(): LocalDirectory = synchronized(diskLock) {
         val loaded = loadInternal()
-        _directory.value = loaded
+        synchronized(stateLock) {
+            _directory.value = loaded
+            val nextVersion = ++stateVersion
+            persistedVersion = nextVersion
+        }
         loaded
     }
 
@@ -145,7 +199,7 @@ class LocalComputerStore(
         lan: DirectEndpoint? = null,
         tailscale: DirectEndpoint? = null,
         lastSeenAt: String? = null,
-    ): LocalComputer = synchronized(lock) {
+    ): LocalComputer = synchronized(diskLock) {
         require(Fingerprint.isValid(fingerprint)) { "Invalid fingerprint: $fingerprint" }
         val normalizedRelay = relay?.let {
             val canonical = OriginValidator.canonicalOrigin(it.origin).getOrElse { err ->
@@ -184,12 +238,52 @@ class LocalComputerStore(
         entry
     }
 
-    fun selectComputer(fingerprint: String) = synchronized(lock) {
-        if (current.selectedFingerprint == fingerprint || fingerprint !in current.computers) return
-        mutateAndSave { it.copy(selectedFingerprint = fingerprint) }
+    /**
+     * Updates [LocalDirectory.selectedFingerprint] in memory immediately. When constructed with a
+     * [persistScope], disk persistence runs asynchronously on [persistDispatcher] serialized with
+     * synchronous mutations so a delayed flush never clobbers newer directory updates.
+     */
+    fun selectComputer(fingerprint: String) {
+        if (!updateSelectionInMemory(fingerprint)) return
+        val channel = selectionFlushChannel
+        if (channel != null) {
+            channel.trySend(Unit)
+        } else {
+            flushPendingWrites()
+        }
     }
 
-    fun remove(fingerprint: String): Boolean = synchronized(lock) {
+    internal fun updateSelectionInMemory(fingerprint: String): Boolean = synchronized(stateLock) {
+        val cur = _directory.value
+        if (cur.selectedFingerprint == fingerprint || fingerprint !in cur.computers) return@synchronized false
+        _directory.value = cur.copy(selectedFingerprint = fingerprint)
+        stateVersion++
+        true
+    }
+
+    internal fun schedulePendingSelectionFlush() {
+        selectionFlushChannel?.trySend(Unit)
+    }
+
+    internal fun flushPendingWrites() {
+        synchronized(diskLock) {
+            while (true) {
+                val (snapshot, version) = synchronized(stateLock) {
+                    if (persistedVersion >= stateVersion) return
+                    _directory.value to stateVersion
+                }
+                persistSnapshot(snapshot)
+                synchronized(stateLock) {
+                    if (version > persistedVersion) {
+                        persistedVersion = version
+                    }
+                    if (persistedVersion >= stateVersion) return
+                }
+            }
+        }
+    }
+
+    fun remove(fingerprint: String): Boolean = synchronized(diskLock) {
         if (fingerprint !in _directory.value.computers) return false
         mutateAndSave {
             it.copy(
@@ -208,7 +302,7 @@ class LocalComputerStore(
         lan: DirectEndpoint? = null,
         tailscale: DirectEndpoint? = null,
         lastSeenAt: String? = null,
-    ): Boolean = synchronized(lock) {
+    ): Boolean = synchronized(diskLock) {
         val current = _directory.value.computers[fingerprint] ?: return false
         var updated = current
         val trimmedName = name.trim()
@@ -247,7 +341,7 @@ class LocalComputerStore(
         fingerprint: String,
         route: RouteKind,
         endpoint: DirectEndpoint,
-    ): Result<LocalComputer> = synchronized(lock) {
+    ): Result<LocalComputer> = synchronized(diskLock) {
         if (route == RouteKind.Relay) {
             return Result.failure(IllegalArgumentException("Only direct routes can have a manual address."))
         }
@@ -268,7 +362,7 @@ class LocalComputerStore(
         fingerprint: String,
         lan: DirectEndpoint?,
         tailscale: DirectEndpoint?,
-    ): Result<ImportEndpointsOutcome> = synchronized(lock) {
+    ): Result<ImportEndpointsOutcome> = synchronized(diskLock) {
         val current = _directory.value.computers[fingerprint]
             ?: return Result.failure(IllegalStateException("Computer is not paired."))
         var updated = current
@@ -294,7 +388,7 @@ class LocalComputerStore(
         Result.success(ImportEndpointsOutcome(lanChanged = lanChanged, tailscaleChanged = tsChanged))
     }
 
-    fun setRoutePolicy(fingerprint: String, policy: ComputerRoutePolicy?): Boolean = synchronized(lock) {
+    fun setRoutePolicy(fingerprint: String, policy: ComputerRoutePolicy?): Boolean = synchronized(diskLock) {
         val current = _directory.value.computers[fingerprint] ?: return false
         val normalized = policy?.takeUnless { it.isDefault }
         if (current.routeOverride == normalized) return false
@@ -303,7 +397,7 @@ class LocalComputerStore(
         true
     }
 
-    fun setRouteEnabled(fingerprint: String, route: RouteKind, enabled: Boolean): Boolean = synchronized(lock) {
+    fun setRouteEnabled(fingerprint: String, route: RouteKind, enabled: Boolean): Boolean = synchronized(diskLock) {
         val current = _directory.value.computers[fingerprint] ?: return false
         val policy = current.routeOverride ?: ComputerRoutePolicy()
         val nextDisabled = if (enabled) {
@@ -316,13 +410,13 @@ class LocalComputerStore(
         setRoutePolicy(fingerprint, next)
     }
 
-    fun setTurnedOff(fingerprint: String, turnedOff: Boolean): Boolean = synchronized(lock) {
+    fun setTurnedOff(fingerprint: String, turnedOff: Boolean): Boolean = synchronized(diskLock) {
         val current = _directory.value.computers[fingerprint] ?: return false
         val policy = current.routeOverride ?: ComputerRoutePolicy()
         setRoutePolicy(fingerprint, policy.copy(turnedOff = turnedOff))
     }
 
-    fun setRouteOrder(fingerprint: String, order: List<RouteKind>): Boolean = synchronized(lock) {
+    fun setRouteOrder(fingerprint: String, order: List<RouteKind>): Boolean = synchronized(diskLock) {
         val current = _directory.value.computers[fingerprint] ?: return false
         val normalizedOrder = RouteKind.normalizePriority(order)
         val policy = current.routeOverride ?: ComputerRoutePolicy()
@@ -342,7 +436,7 @@ class LocalComputerStore(
         relayHosts: List<Computer>,
         pairedKeyFingerprints: Set<String>,
         pairedAtLookup: (String) -> String,
-    ): Boolean = synchronized(lock) {
+    ): Boolean = synchronized(diskLock) {
         val canonicalOrigin = OriginValidator.canonicalOrigin(origin).getOrNull() ?: return false
         val next = _directory.value.computers.toMutableMap()
         var changed = false
@@ -422,12 +516,35 @@ class LocalComputerStore(
     }
 
     private fun mutateAndSave(transform: (LocalDirectory) -> LocalDirectory) {
-        val next = transform(_directory.value)
-        saveAtomic(next)
-        _directory.value = next
+        while (true) {
+            val (next, snapshotVersion) = synchronized(stateLock) {
+                transform(_directory.value) to stateVersion
+            }
+            persistSnapshot(next)
+            val committed = synchronized(stateLock) {
+                if (stateVersion == snapshotVersion) {
+                    val nextVersion = ++stateVersion
+                    _directory.value = next
+                    persistedVersion = nextVersion
+                    true
+                } else {
+                    false
+                }
+            }
+            if (committed) return
+        }
     }
 
-    private fun saveAtomic(directory: LocalDirectory) {
+    private fun persistSnapshot(directory: LocalDirectory) {
+        val custom = saveOverride
+        if (custom != null) {
+            custom(directory)
+        } else {
+            saveAtomic(directory)
+        }
+    }
+
+    internal fun saveAtomic(directory: LocalDirectory) {
         if (!rootDir.exists()) {
             rootDir.mkdirs()
         }
