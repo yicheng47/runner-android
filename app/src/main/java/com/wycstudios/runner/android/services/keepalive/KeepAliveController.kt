@@ -56,7 +56,8 @@ class KeepAliveController(
     private var idleTimerJob: Job? = null
 
     val allowNetworkAutoReconnect: Boolean
-        get() = allowForegroundAutoReconnect && !sleptByIdle
+        get() = allowForegroundAutoReconnect && !sleptByIdle &&
+            (_appInForeground.value || preferencesStore.current.keepAliveEnabled)
 
     val allowForegroundAutoReconnect: Boolean
         get() = synchronized(stateLock) {

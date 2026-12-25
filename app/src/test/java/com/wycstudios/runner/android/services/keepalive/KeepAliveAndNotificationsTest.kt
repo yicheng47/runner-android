@@ -1310,6 +1310,261 @@ class KeepAliveAndNotificationsTest {
         }
     }
 
+    @Test
+    fun keepAliveOffBlocksNetworkTransitionWhileBackgroundSuspendedAndResetsControlAfterClose(): Unit = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val host = FakeRunnerHost()
+            val keys = pairKeysFor(host)
+            val secrets = InMemorySecretStore().apply { putHostKeys(keys) }
+            val dir = tempFolder.newFolder("ka-off-net-gate")
+            val localStore = LocalComputerStore(dir).apply {
+                upsertPaired(host.fingerprint, "Mac Studio", "2026-12-20T00:00:00Z", lan = DirectEndpoint("192.168.1.42", 41920))
+            }
+            val prefs = PreferencesStore(dir) // keepAliveEnabled = false
+            val account = AccountStore(secrets, AccountService(unusedHttp))
+            val dialCount = AtomicInteger(0)
+            val closeDelayRelease = CompletableDeferred<Unit>()
+            val firstCloseStarted = CompletableDeferred<Unit>()
+            val dialer = object : WebSocketDialer {
+                override suspend fun connect(request: WebSocketDialRequest): WebSocketDialResult {
+                    val n = dialCount.incrementAndGet()
+                    val raw = host.acceptConnection(scope)
+                    if (n == 1) {
+                        val gatedIncoming = Channel<TransportFrame>(Channel.UNLIMITED)
+                        scope.launch {
+                            for (frame in raw.incoming) {
+                                if (frame is TransportFrame.Closed) {
+                                    closeDelayRelease.await()
+                                }
+                                gatedIncoming.trySend(frame)
+                            }
+                            closeDelayRelease.await()
+                            gatedIncoming.close()
+                        }
+                        val wrapped = object : WebSocketConnection by raw {
+                            override val incoming: ReceiveChannel<TransportFrame> = gatedIncoming
+                            override fun close(code: Int, reason: String) {
+                                firstCloseStarted.complete(Unit)
+                                raw.close(code, reason)
+                            }
+                        }
+                        return WebSocketDialResult.Connected(wrapped)
+                    }
+                    return WebSocketDialResult.Connected(raw)
+                }
+            }
+            var keepAliveRef: KeepAliveController? = null
+            val hosts = Hosts(
+                secretStore = secrets,
+                localStore = localStore,
+                accountStore = account,
+                preferencesStore = prefs,
+                dialer = dialer,
+                scope = scope,
+                closeSettleTimeoutMs = 400L,
+                canAutoReconnect = { keepAliveRef?.allowForegroundAutoReconnect ?: true },
+            )
+            val keepAlive = KeepAliveController(null, scope, hosts, prefs).also { keepAliveRef = it }
+
+            keepAlive.onForegroundChanged(true)
+            assertTrue(keepAlive.allowNetworkAutoReconnect)
+            hosts.openHost(host.fingerprint).getOrThrow()
+            val store = hosts.hostStoreFor(host.fingerprint)
+            waitUntil { store.connectionState.value is HostConnectionState.Connected }
+            val ctrl = store.openTerminal("s1")
+            ctrl.viewport(Grid(44, 28, 9, 18))
+            ctrl.attach()
+            waitUntil { store.terminals.value["s1"]?.attached == true }
+            val server1 = host.activeServerSessions.single()
+            server1.sendMessage(
+                HostMessage.SnapshotPush(Snapshot("s1", seq = 5L, cols = 44, rows = 28, data = TerminalBytes("ok".toByteArray()), more = false)),
+            )
+            server1.sendMessage(
+                HostMessage.ResizedPush(Resized("s1", seq = 5L, cols = 44, rows = 28, cellWidth = 9, cellHeight = 18, controller = Controller.You)),
+            )
+            waitUntil { store.terminals.value["s1"]?.controller == Controller.You }
+
+            // Background with Keep-alive OFF: while old socket close settles, host delivers a late Resized(You)!
+            host.receivedClientMessages.clear()
+            keepAlive.onForegroundChanged(false)
+            assertFalse("Keep-alive OFF background must disable network auto-reconnect", keepAlive.allowNetworkAutoReconnect)
+            firstCloseStarted.await()
+            server1.sendMessage(
+                HostMessage.ResizedPush(Resized("s1", seq = 6L, cols = 44, rows = 28, cellWidth = 9, cellHeight = 18, controller = Controller.You)),
+            )
+            delay(30)
+            closeDelayRelease.complete(Unit)
+            waitUntil { hosts.activeConnectionState.value.second is HostConnectionState.Disconnected }
+            val dialsAfterBgClose = dialCount.get()
+
+            // Force a queued NetworkTransition while background-suspended and wait for the intent to complete!
+            hosts.requestHandleNetworkTransition(forceReconnect = true).join()
+            delay(80)
+            assertEquals("Background-suspended OFF must perform ZERO dials on network transition", dialsAfterBgClose, dialCount.get())
+            assertTrue("Background-suspended OFF must send ZERO attaches on network transition", host.receivedClientMessages.none { it is ClientMessage.Attach })
+
+            // Foreground return reconnects once and MUST still reattach with ControlMode.IfFree (late Resized(You) did NOT re-arm Take)!
+            keepAlive.onForegroundChanged(true)
+            assertTrue(keepAlive.allowNetworkAutoReconnect)
+            waitUntil { host.receivedClientMessages.any { it is ClientMessage.Attach && it.request.session == "s1" } }
+            assertEquals(dialsAfterBgClose + 1, dialCount.get())
+            val reattach = host.receivedClientMessages.filterIsInstance<ClientMessage.Attach>().single()
+            assertEquals(ControlMode.IfFree, reattach.request.control)
+
+            store.releaseTerminal("s1")
+            hosts.disconnectActiveHost()
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun keepAliveOnIgnoresLateInFlightTerminalFramesAroundDetachOnSameSocketWhileKeepingStatusAndFeedFlowing(): Unit = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val detachReceived = CompletableDeferred<Unit>()
+            val releaseDetachReply = CompletableDeferred<Unit>()
+            val host = FakeRunnerHost(
+                onClientMessage = { msg, reply ->
+                    when (msg) {
+                        is ClientMessage.Detach -> {
+                            detachReceived.complete(Unit)
+                            scope.launch {
+                                releaseDetachReply.await()
+                                reply(HostMessage.Result(ResultMessage(msg.request.id, JsonNull)))
+                            }
+                        }
+                        is ClientMessage.Attach -> reply(
+                            HostMessage.Result(
+                                ResultMessage(msg.request.id, CompanionJson.parseToJsonElement("""{"resumed":false}""")),
+                            ),
+                        )
+                        is ClientMessage.Ping -> reply(HostMessage.PongMessage(Pong(msg.request.id)))
+                        else -> msg.requestId()?.let { id -> reply(HostMessage.Result(ResultMessage(id, JsonNull))) }
+                    }
+                },
+            )
+            val keys = pairKeysFor(host)
+            val secrets = InMemorySecretStore().apply { putHostKeys(keys) }
+            val dir = tempFolder.newFolder("ka-on-late-frames")
+            val localStore = LocalComputerStore(dir).apply {
+                upsertPaired(host.fingerprint, "Mac Studio", "2026-12-20T00:00:00Z", lan = DirectEndpoint("192.168.1.42", 41920))
+            }
+            val prefs = PreferencesStore(dir).apply { setKeepAliveEnabled(true) }
+            val account = AccountStore(secrets, AccountService(unusedHttp))
+            val dialCount = AtomicInteger(0)
+            val dialer = object : WebSocketDialer {
+                override suspend fun connect(request: WebSocketDialRequest): WebSocketDialResult {
+                    dialCount.incrementAndGet()
+                    return WebSocketDialResult.Connected(host.acceptConnection(scope))
+                }
+            }
+            var keepAliveRef: KeepAliveController? = null
+            val hosts = Hosts(
+                secretStore = secrets,
+                localStore = localStore,
+                accountStore = account,
+                preferencesStore = prefs,
+                dialer = dialer,
+                scope = scope,
+                closeSettleTimeoutMs = 50L,
+                canAutoReconnect = { keepAliveRef?.allowForegroundAutoReconnect ?: true },
+            )
+            val keepAlive = KeepAliveController(null, scope, hosts, prefs).also { keepAliveRef = it }
+
+            keepAlive.onForegroundChanged(true)
+            hosts.openHost(host.fingerprint).getOrThrow()
+            val store = hosts.hostStoreFor(host.fingerprint)
+            waitUntil { store.connectionState.value is HostConnectionState.Connected }
+            val ctrl = store.openTerminal("s1")
+            ctrl.viewport(Grid(44, 28, 9, 18))
+            ctrl.attach()
+            waitUntil { store.terminals.value["s1"]?.attached == true }
+
+            val server = host.activeServerSessions.single()
+            server.sendMessage(
+                HostMessage.OverviewPush(
+                    Overview(
+                        emptyList(),
+                        emptyList(),
+                        emptyList(),
+                        mapOf("s1" to Session(SessionKind.Chat, "Chat", status = SessionStatus(status = Status.Working, unread = false))),
+                    ),
+                ),
+            )
+            server.sendMessage(
+                HostMessage.ResizedPush(Resized("s1", seq = 1L, cols = 44, rows = 28, cellWidth = 9, cellHeight = 18, controller = Controller.You)),
+            )
+            waitUntil { store.terminals.value["s1"]?.controller == Controller.You }
+
+            // Background with Keep-alive ON (same socket, Detach reply held).
+            host.receivedClientMessages.clear()
+            keepAlive.onForegroundChanged(false)
+            assertTrue("Keep-alive ON keeps network auto-reconnect enabled", keepAlive.allowNetworkAutoReconnect)
+            detachReceived.await()
+
+            // Late in-flight Output + Resized(You) arrive BEFORE Detach reply, followed by Status + Feed!
+            server.sendMessage(HostMessage.OutputPush(Output("s1", seq = 2L, data = TerminalBytes("late-bg".toByteArray()))))
+            server.sendMessage(
+                HostMessage.ResizedPush(Resized("s1", seq = 3L, cols = 44, rows = 28, cellWidth = 9, cellHeight = 18, controller = Controller.You)),
+            )
+            server.sendMessage(
+                HostMessage.Status(StatusPush("s1", SessionStatus(status = Status.NeedsYou, reason = NeedsYouReason.Approval, unread = true))),
+            )
+            server.sendMessage(
+                HostMessage.Feed(
+                    FeedAppended(
+                        "m1",
+                        listOf(FeedEntry("e-bg", "2026-10-20T09:00:00Z", "coder", emptyList(), FeedContent.Message("bg feed"))),
+                    ),
+                ),
+            )
+            // Status & Feed MUST keep flowing (receipts settled even though Output was ignored)!
+            waitUntil {
+                store.overview.value?.sessions?.get("s1")?.status?.status == Status.NeedsYou &&
+                    store.feeds.value["m1"]?.entries?.any { it.id == "e-bg" } == true
+            }
+            // Late Output + Resized(You) MUST NOT restore attached or Controller.You while suspended!
+            assertFalse(store.terminals.value["s1"]!!.attached)
+            assertEquals(Controller.None, store.terminals.value["s1"]!!.controller)
+            assertFalse(ctrl.interactive)
+
+            // Return to foreground ON THE SAME SOCKET (no forced reconnect!) while Detach reply is STILL pending!
+            // Send another late pre-Detach Resized(You), then release Detach reply!
+            keepAlive.onForegroundChanged(true)
+            server.sendMessage(HostMessage.OutputPush(Output("s1", seq = 4L, data = TerminalBytes("pre-detach".toByteArray()))))
+            server.sendMessage(
+                HostMessage.ResizedPush(Resized("s1", seq = 5L, cols = 44, rows = 28, cellWidth = 9, cellHeight = 18, controller = Controller.You)),
+            )
+            delay(40)
+            assertEquals("Pre-detach Resized(You) must never leak into resumed controller", Controller.None, store.terminals.value["s1"]!!.controller)
+            assertFalse(ctrl.interactive)
+
+            // Release Detach reply -> Attach(IfFree) proceeds on the SAME socket (dialCount still 1)!
+            releaseDetachReply.complete(Unit)
+            waitUntil { host.receivedClientMessages.any { it is ClientMessage.Attach && it.request.session == "s1" } }
+            waitUntil { store.terminals.value["s1"]?.attached == true }
+            assertEquals("Must stay on the same socket without replacement", 1, dialCount.get())
+            val resumedAttach = host.receivedClientMessages.filterIsInstance<ClientMessage.Attach>().single()
+            assertEquals(ControlMode.IfFree, resumedAttach.request.control)
+            assertEquals("Controller must stay None until fresh post-Attach Resized confirms ownership", Controller.None, store.terminals.value["s1"]!!.controller)
+            assertFalse(ctrl.interactive)
+
+            // Fresh post-Attach Resized(Desktop) is accepted cleanly.
+            server.sendMessage(
+                HostMessage.ResizedPush(Resized("s1", seq = 6L, cols = 120, rows = 40, cellWidth = 9, cellHeight = 18, controller = Controller.Desktop)),
+            )
+            waitUntil { store.terminals.value["s1"]?.controller == Controller.Desktop }
+            assertFalse(ctrl.interactive)
+
+            store.releaseTerminal("s1")
+            hosts.disconnectActiveHost()
+        } finally {
+            scope.cancel()
+        }
+    }
+
     private suspend fun waitUntil(timeoutMs: Long = 2_000L, predicate: () -> Boolean) {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (!predicate()) {

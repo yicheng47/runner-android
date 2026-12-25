@@ -155,6 +155,8 @@ class Hosts(
     private val foregroundGeneration = AtomicLong(0L)
     private var backgroundSuspendJob: Job? = null
     @Volatile
+    private var backgroundSuspended: Boolean = false
+    @Volatile
     private var appInForeground: Boolean = false
     @Volatile
     private var disconnectedByCaller: Boolean = false
@@ -277,6 +279,7 @@ class Hosts(
         if (inForeground) {
             foregroundGeneration.incrementAndGet()
             synchronized(suspendLock) {
+                backgroundSuspended = false
                 backgroundSuspendJob?.cancel()
                 backgroundSuspendJob = null
             }
@@ -309,13 +312,16 @@ class Hosts(
     /**
      * Keep-alive OFF true-background hook: cancels pending reconnects/dials and cleanly closes the
      * active host channel without sending `ClientMessage.Detach` (preserving 60 s `terminalResume`),
-     * while clearing held-control flags so foreground return reattaches with `ControlMode.IfFree`.
-     * Guarded by [foregroundGeneration] so a rapid background → foreground transition cancels stale
-     * teardown cleanly.
+     * while clearing held-control flags after old event delivery stops so foreground return
+     * reattaches with `ControlMode.IfFree`. Guarded by [foregroundGeneration] so a rapid
+     * background → foreground transition cancels stale teardown cleanly.
      */
     fun beginBackgroundSuspend(): Job {
-        val gen = foregroundGeneration.get()
-        if (appInForeground) return CompletableDeferred(Unit)
+        val gen = synchronized(suspendLock) {
+            if (appInForeground) return CompletableDeferred(Unit)
+            backgroundSuspended = true
+            foregroundGeneration.get()
+        }
         cancelAutoReconnect(resetAttempts = true)
         cancelInFlightDial()
         val job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
@@ -324,15 +330,18 @@ class Hosts(
                     if (appInForeground || foregroundGeneration.get() != gen) return@withLock
                     val openFp = _openSessionsHost.value
                     val current = activeClient
-                    synchronized(storesLock) {
-                        openFp?.let { hostStores[it]?.clearControlForBackgroundSuspend() }
-                        if (current != null && current.fingerprint != openFp) {
-                            hostStores[current.fingerprint]?.clearControlForBackgroundSuspend()
-                        }
-                    }
+                    val currentFp = current?.fingerprint
                     val st = current?.state?.value
                     if (current != null && (st is HostConnectionState.Connected || st is HostConnectionState.Connecting)) {
                         closeActiveClientLocked(detachTerminals = false)
+                    }
+                    // Clear held-control tracking strictly AFTER closing and unbinding the old socket
+                    // so a late in-flight Resized(You) cannot re-arm ControlMode.Take before reconnect.
+                    synchronized(storesLock) {
+                        openFp?.let { hostStores[it]?.clearControlForBackgroundSuspend() }
+                        if (currentFp != null && currentFp != openFp) {
+                            hostStores[currentFp]?.clearControlForBackgroundSuspend()
+                        }
                     }
                 }
             }
@@ -370,6 +379,7 @@ class Hosts(
      */
     suspend fun openHost(fingerprint: String?): Result<Unit> {
         disconnectedByCaller = false
+        synchronized(suspendLock) { backgroundSuspended = false }
         if (fingerprint != null) _connectAttemptGeneration.update { it + 1L }
         cancelAutoReconnect(resetAttempts = true)
         cancelInFlightAutoReconnectDial()
@@ -386,6 +396,7 @@ class Hosts(
      */
     fun requestOpenHost(fingerprint: String?): Job {
         disconnectedByCaller = false
+        synchronized(suspendLock) { backgroundSuspended = false }
         if (fingerprint != null) _connectAttemptGeneration.update { it + 1L }
         cancelAutoReconnect(resetAttempts = true)
         val gen = synchronized(dialLock) {
@@ -462,7 +473,7 @@ class Hosts(
     }
 
     suspend fun handleNetworkTransition(forceReconnect: Boolean = false) = reconcileMutex.withLock {
-        if (!canAutoReconnect()) return@withLock
+        if (!canAutoReconnect() || backgroundSuspended) return@withLock
         disconnectedByCaller = false
         cancelAutoReconnect(resetAttempts = true)
         val fp = _openSessionsHost.value ?: return@withLock
@@ -667,7 +678,7 @@ class Hosts(
                     }
                     is HostIntent.NetworkTransition -> {
                         val fp = _openSessionsHost.value
-                        if (fp != null && !localStore.isTurnedOff(fp)) {
+                        if (fp != null && !backgroundSuspended && !localStore.isTurnedOff(fp)) {
                             runTrackableDial(fp) {
                                 handleNetworkTransition(forceReconnect = intent.forceReconnect)
                             }
@@ -853,6 +864,7 @@ class Hosts(
      */
     suspend fun pairWithLink(link: PairingLink): Result<Computer> {
         disconnectedByCaller = false
+        synchronized(suspendLock) { backgroundSuspended = false }
         _connectAttemptGeneration.update { it + 1L }
         cancelAutoReconnect(resetAttempts = true)
         cancelInFlightDial()
@@ -962,6 +974,7 @@ class Hosts(
         displayName: String? = null,
     ): Result<Computer> {
         disconnectedByCaller = false
+        synchronized(suspendLock) { backgroundSuspended = false }
         _connectAttemptGeneration.update { it + 1L }
         cancelAutoReconnect(resetAttempts = true)
         cancelInFlightDial()
@@ -1626,7 +1639,7 @@ class Hosts(
             activeStateJob?.cancel()
             activeStateJob = null
             try {
-                existing.disconnect(detaching = detaching)
+                existing.disconnect(detaching = detaching, flushPendingDetaches = detachTerminals)
             } finally {
                 existing.close()
                 synchronized(storesLock) {
