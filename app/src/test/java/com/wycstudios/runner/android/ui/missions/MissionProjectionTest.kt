@@ -1,8 +1,10 @@
 package com.wycstudios.runner.android.ui.missions
 
 import com.wycstudios.runner.android.models.companion.Ask
+import com.wycstudios.runner.android.models.companion.FeedAppended
 import com.wycstudios.runner.android.models.companion.FeedContent
 import com.wycstudios.runner.android.models.companion.FeedEntry
+import com.wycstudios.runner.android.models.companion.HostMessage
 import com.wycstudios.runner.android.models.companion.Member
 import com.wycstudios.runner.android.models.companion.Mission
 import com.wycstudios.runner.android.models.companion.MissionPhase
@@ -16,7 +18,10 @@ import com.wycstudios.runner.android.models.companion.SessionStatus
 import com.wycstudios.runner.android.models.companion.Status
 import com.wycstudios.runner.android.stores.HostStore
 import com.wycstudios.runner.android.stores.MissionFeedState
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.serialization.json.buildJsonObject
@@ -588,5 +593,233 @@ class MissionProjectionTest {
         assertTrue(resumedPres.isRunning)
         assertEquals("running", resumedPres.stateLabel)
         assertNotNull(resumedPres.crewName)
+    }
+
+    @Test
+    fun questionActionRunnerSerializesPerQuestionAllowsConcurrentIdsPreservesRawChoiceAndReleasesOnFailure() = runBlocking {
+        val q1Gate = CompletableDeferred<Result<Unit>>()
+        val q2Gate = CompletableDeferred<Result<Unit>>()
+        val sentAnswers = mutableListOf<Pair<String, String>>()
+        val dismissedIds = mutableListOf<String>()
+        val errors = mutableListOf<String>()
+        val clearedDrafts = mutableListOf<String>()
+
+        val feed = MissionFeedState(
+            missionId = "m-1",
+            entries = listOf(
+                FeedEntry("e1", "2026-10-20T09:00:00Z", "coder", emptyList(), FeedContent.Ask("q1", "Ship?", listOf("Go", " Go 继续 "))),
+                FeedEntry("e2", "2026-10-20T09:01:00Z", "qa", emptyList(), FeedContent.Ask("q2", "Merge?", listOf("yes", "no"))),
+            ),
+        )
+        val mission = sampleMission(
+            asks = listOf(
+                Ask("q1", "coder", "Ship?", listOf("Go", " Go 继续 ")),
+                Ask("q2", "qa", "Merge?", listOf("yes", "no")),
+            ),
+        )
+
+        var q1Attempt = 0
+        val runner = MissionQuestionActionRunner(
+            currentServerSignatures = { MissionProjector.serverQuestionSignatures(mission, feed) },
+            answerRpc = { qid, choice ->
+                sentAnswers += qid to choice
+                if (qid == "q1") {
+                    q1Attempt++
+                    if (q1Attempt == 1) q1Gate.await() else Result.success(Unit)
+                } else {
+                    Result.success(Unit)
+                }
+            },
+            dismissRpc = { qid ->
+                dismissedIds += qid
+                q2Gate.await()
+            },
+            reopenRpc = { Result.success(Unit) },
+            clearReplyDraft = { clearedDrafts += it },
+            onError = { errors += it },
+        )
+
+        // Blank-only answer is rejected without entering in-flight or firing RPC.
+        assertFalse(runner.answer("q1", "   "))
+        assertTrue(sentAnswers.isEmpty())
+
+        // Start answering q1 with a mixed-language choice that has intentional leading/trailing spaces.
+        val q1Job = async { runner.answer("q1", " Go 继续 ") }
+        while ("q1" !in runner.state.value.inFlight) kotlinx.coroutines.yield()
+
+        // Duplicate mutation on q1 is blocked while q1 is in-flight.
+        assertFalse(runner.dismiss("q1"))
+        assertFalse(runner.answer("q1", "Go"))
+
+        // Different question q2 can run concurrently while q1 is in-flight!
+        val q2Job = async { runner.dismiss("q2") }
+        while ("q2" !in runner.state.value.inFlight) kotlinx.coroutines.yield()
+        assertEquals(
+            mapOf("q1" to QuestionMutation.Answering, "q2" to QuestionMutation.Dismissing),
+            runner.state.value.inFlight,
+        )
+
+        // Complete q2 successfully -> q2 clears in-flight & becomes optimistically dismissed while q1 stays in-flight.
+        q2Gate.complete(Result.success(Unit))
+        assertTrue(q2Job.await())
+        assertFalse("q2" in runner.state.value.inFlight)
+        assertTrue("q1" in runner.state.value.inFlight)
+        assertEquals(listOf("q2"), dismissedIds)
+
+        // Fail q1 attempt 1 -> releases q1 from in-flight so retry succeeds cleanly.
+        q1Gate.complete(Result.failure(IllegalStateException("conflict")))
+        assertTrue(q1Job.await())
+        assertFalse("q1" in runner.state.value.inFlight)
+        assertEquals(listOf("conflict"), errors)
+
+        // Retry q1 with exact mixed-language choice containing edge spaces -> sent and stored verbatim!
+        assertTrue(runner.answer("q1", " Go 继续 "))
+        assertEquals(listOf("q1" to " Go 继续 ", "q1" to " Go 继续 "), sentAnswers)
+        assertEquals(listOf("q1"), clearedDrafts)
+
+        val projected = MissionProjector.projectFeed(
+            mission = mission,
+            feedState = feed,
+            questionMutationState = runner.state.value,
+            zoneId = ZoneOffset.UTC,
+        )
+        val q1Row = projected.rows.filterIsInstance<MissionFeedRow.ResolvedAskRow>().first { it.questionId == "q1" }
+        val q1Outcome = q1Row.outcome as ResolvedQuestionOutcome.Answered
+        assertEquals(" Go 继续 ", q1Outcome.choice)
+        assertEquals(" Go 继续 ", q1Outcome.formattedText)
+    }
+
+    @Test
+    fun hostStoreFeedAppendedPushBeforeRpcResultDoesNotMaskSubsequentRemoteReversal() = runBlocking {
+        val scope = TestScope(StandardTestDispatcher())
+        val store = HostStore(fingerprint = "fp-1", scope = scope)
+
+        // Seed overview + initial pending Ask via real HostStore.applyHostMessage.
+        val q1Ask = Ask("q1", "coder", "Deploy?", listOf("yes", "no"))
+        val initialMission = sampleMission(asks = listOf(q1Ask))
+        store.applyHostMessage(HostMessage.OverviewPush(sampleOverview(initialMission)))
+        store.applyHostMessage(
+            HostMessage.Feed(
+                FeedAppended(
+                    mission = "m-1",
+                    entries = listOf(
+                        FeedEntry("e1", "2026-10-20T09:00:00Z", "coder", emptyList(), FeedContent.Ask("q1", "Deploy?", listOf("yes", "no"))),
+                    ),
+                ),
+            ),
+        )
+
+        val dismissGate = CompletableDeferred<Result<Unit>>()
+        val reopenGate = CompletableDeferred<Result<Unit>>()
+        val runner = MissionQuestionActionRunner(
+            currentServerSignatures = {
+                val liveMission = store.overview.value?.missions?.firstOrNull { it.id == "m-1" }
+                MissionProjector.serverQuestionSignatures(liveMission, store.feeds.value["m-1"])
+            },
+            answerRpc = { _, _ -> Result.success(Unit) },
+            dismissRpc = { dismissGate.await() },
+            reopenRpc = { reopenGate.await() },
+        )
+
+        // 1. Start local Dismiss(q1). BEFORE RPC returns, server pushes FeedAppended(Dismissed) + updated Overview!
+        val dismissJob = async { runner.dismiss("q1") }
+        while ("q1" !in runner.state.value.inFlight) kotlinx.coroutines.yield()
+
+        store.applyHostMessage(
+            HostMessage.Feed(
+                FeedAppended(
+                    mission = "m-1",
+                    entries = listOf(
+                        FeedEntry("e2", "2026-10-20T09:01:00Z", "human", emptyList(), FeedContent.QuestionUpdate("q1", QuestionUpdateStatus.Dismissed)),
+                    ),
+                ),
+            ),
+        )
+        store.applyHostMessage(HostMessage.OverviewPush(sampleOverview(sampleMission(asks = emptyList()))))
+
+        // Now local Dismiss RPC returns Success AFTER the server push was already observed.
+        dismissGate.complete(Result.success(Unit))
+        assertTrue(dismissJob.await())
+        assertTrue("Push-before-result must not leave a stale optimistic override", runner.state.value.optimisticOverrides.isEmpty())
+
+        // Later desktop sends Reopen(q1) -> MUST immediately become pending (never masked by Dismissed)!
+        store.applyHostMessage(
+            HostMessage.Feed(
+                FeedAppended(
+                    mission = "m-1",
+                    entries = listOf(
+                        FeedEntry("e3", "2026-10-20T09:02:00Z", "human", emptyList(), FeedContent.QuestionUpdate("q1", QuestionUpdateStatus.Reopened)),
+                    ),
+                ),
+            ),
+        )
+        store.applyHostMessage(HostMessage.OverviewPush(sampleOverview(sampleMission(asks = listOf(q1Ask)))))
+        runner.reconcile()
+
+        val afterRemoteReopen = MissionProjector.projectFeed(
+            mission = store.overview.value!!.missions.single(),
+            feedState = store.feeds.value["m-1"],
+            questionMutationState = runner.state.value,
+            zoneId = ZoneOffset.UTC,
+        )
+        assertTrue(afterRemoteReopen.rows.single() is MissionFeedRow.PendingAskRow)
+        assertEquals(listOf("q1"), afterRemoteReopen.pendingAsks.map { it.questionId })
+
+        // 2. Inverse: Dismiss on server, then local Reopen(q1) where FeedAppended(Reopened) arrives BEFORE RPC returns,
+        // followed by desktop Answer(q1, "yes", note = "merged"). MUST show Answered (never kept actionable)!
+        store.applyHostMessage(
+            HostMessage.Feed(
+                FeedAppended(
+                    mission = "m-1",
+                    entries = listOf(
+                        FeedEntry("e4", "2026-10-20T09:03:00Z", "human", emptyList(), FeedContent.QuestionUpdate("q1", QuestionUpdateStatus.Dismissed)),
+                    ),
+                ),
+            ),
+        )
+        store.applyHostMessage(HostMessage.OverviewPush(sampleOverview(sampleMission(asks = emptyList()))))
+
+        val reopenJob = async { runner.reopen("q1") }
+        while ("q1" !in runner.state.value.inFlight) kotlinx.coroutines.yield()
+
+        store.applyHostMessage(
+            HostMessage.Feed(
+                FeedAppended(
+                    mission = "m-1",
+                    entries = listOf(
+                        FeedEntry("e5", "2026-10-20T09:04:00Z", "human", emptyList(), FeedContent.QuestionUpdate("q1", QuestionUpdateStatus.Reopened)),
+                    ),
+                ),
+            ),
+        )
+        store.applyHostMessage(HostMessage.OverviewPush(sampleOverview(sampleMission(asks = listOf(q1Ask)))))
+
+        reopenGate.complete(Result.success(Unit))
+        assertTrue(reopenJob.await())
+        assertTrue("Reopen push-before-result must not leave a stale optimistic override", runner.state.value.optimisticOverrides.isEmpty())
+
+        // Desktop immediately answers q1 with note -> MUST fold into Answered and clear pendingAsks!
+        store.applyHostMessage(
+            HostMessage.Feed(
+                FeedAppended(
+                    mission = "m-1",
+                    entries = listOf(
+                        FeedEntry("e6", "2026-10-20T09:05:00Z", "human", emptyList(), FeedContent.Answer("q1", "yes", note = "merged")),
+                    ),
+                ),
+            ),
+        )
+        store.applyHostMessage(HostMessage.OverviewPush(sampleOverview(sampleMission(asks = emptyList()))))
+        runner.reconcile()
+
+        val afterRemoteAnswer = MissionProjector.projectFeed(
+            mission = store.overview.value!!.missions.single(),
+            feedState = store.feeds.value["m-1"],
+            questionMutationState = runner.state.value,
+            zoneId = ZoneOffset.UTC,
+        )
+        assertTrue(afterRemoteAnswer.pendingAsks.isEmpty())
+        val resolved = afterRemoteAnswer.rows.single() as MissionFeedRow.ResolvedAskRow
+        assertEquals(ResolvedQuestionOutcome.Answered("yes", "merged"), resolved.outcome)
     }
 }

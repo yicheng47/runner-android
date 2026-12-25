@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
@@ -82,6 +83,7 @@ import com.wycstudios.runner.android.ui.terminal.TerminalPresentation
 import com.wycstudios.runner.android.ui.terminal.canReconnectTerminal
 import com.wycstudios.runner.android.ui.theme.RunnerThemeTokens
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -139,11 +141,30 @@ internal fun MissionScreen(
     var actionError by remember(missionId) { mutableStateOf<String?>(null) }
     var loadingOlder by remember(missionId) { mutableStateOf(false) }
     var sendingMessage by remember(missionId) { mutableStateOf(false) }
-    var inFlightQuestionIds by remember(missionId) { mutableStateOf<Map<String, QuestionMutation>>(emptyMap()) }
-    var optimisticOutcomes by remember(missionId) { mutableStateOf<Map<String, ResolvedQuestionOutcome>>(emptyMap()) }
-    var optimisticReopenedIds by remember(missionId) { mutableStateOf<Set<String>>(emptySet()) }
     var switcherOpen by remember(missionId) { mutableStateOf(false) }
     var overflowOpen by remember(missionId) { mutableStateOf(false) }
+
+    fun refreshAfterQuestionMutation() {
+        scope.launch { hostStore.refreshOverview() }
+        scope.launch { hostStore.loadFeedPage(missionId) }
+    }
+
+    val questionActionRunner = remember(hostStore, missionId) {
+        MissionQuestionActionRunner(
+            currentServerSignatures = {
+                val liveMission = hostStore.overview.value?.missions?.firstOrNull { it.id == missionId }
+                val liveFeed = hostStore.feeds.value[missionId]
+                MissionProjector.serverQuestionSignatures(liveMission, liveFeed)
+            },
+            answerRpc = { questionId, choice -> hostStore.answerMission(missionId, questionId, choice) },
+            dismissRpc = { questionId -> hostStore.dismissQuestion(missionId, questionId) },
+            reopenRpc = { questionId -> hostStore.reopenQuestion(missionId, questionId) },
+            clearReplyDraft = { questionId -> hostStore.clearQuestionReplyDraft(missionId, questionId) },
+            onRefresh = { refreshAfterQuestionMutation() },
+            onError = { message -> actionError = message },
+        )
+    }
+    val questionMutationState by questionActionRunner.state.collectAsState()
 
     // Retain selected sub-view and feed scroll flag across recreation; release hidden agent terminals immediately on switch.
     var selectedAgentSessionId by rememberSaveable(missionId) {
@@ -218,31 +239,17 @@ internal fun MissionScreen(
         refreshFailed = refreshFailed,
     )
 
-    val feedProjection = remember(mission, overview?.sessions, feedState, optimisticOutcomes, optimisticReopenedIds) {
+    val feedProjection = remember(mission, overview?.sessions, feedState, questionMutationState) {
         MissionProjector.projectFeed(
             mission = mission,
             feedState = feedState,
             sessions = overview?.sessions,
-            optimisticallyResolvedOutcomes = optimisticOutcomes,
-            optimisticallyReopenedIds = optimisticReopenedIds,
+            questionMutationState = questionMutationState,
         )
     }
 
-    LaunchedEffect(feedProjection.serverResolvedQuestionIds, feedProjection.serverPendingQuestionIds, mission?.asks) {
-        val activeOverviewAskIds = mission?.asks.orEmpty().mapTo(HashSet()) { it.question }
-        val nextOutcomes = optimisticOutcomes.filterKeys { qid ->
-            qid !in feedProjection.serverResolvedQuestionIds &&
-                (qid in feedProjection.serverPendingQuestionIds || qid in activeOverviewAskIds)
-        }
-        if (nextOutcomes.size != optimisticOutcomes.size) {
-            optimisticOutcomes = nextOutcomes
-        }
-        val nextReopened = optimisticReopenedIds.filterTo(HashSet()) { qid ->
-            qid !in feedProjection.serverPendingQuestionIds && qid !in activeOverviewAskIds
-        }
-        if (nextReopened.size != optimisticReopenedIds.size) {
-            optimisticReopenedIds = nextReopened
-        }
+    LaunchedEffect(feedProjection.serverQuestionSignatures, questionMutationState.optimisticOverrides) {
+        questionActionRunner.reconcile(feedProjection.serverQuestionSignatures)
     }
 
     val activeView: MissionViewMode = remember(selectedAgentSessionId) {
@@ -286,77 +293,27 @@ internal fun MissionScreen(
         }
     }
 
-    fun refreshAfterQuestionMutation() {
-        scope.launch { hostStore.refreshOverview() }
-        scope.launch { hostStore.loadFeedPage(missionId) }
-    }
-
     fun handleAnswerQuestion(questionId: String, answerText: String) {
-        if (!canAnswerQuestions || questionId in inFlightQuestionIds) return
-        val trimmed = answerText.trim()
-        if (trimmed.isEmpty()) return
-        inFlightQuestionIds = inFlightQuestionIds + (questionId to QuestionMutation.Answering)
+        if (!canAnswerQuestions || answerText.isBlank()) return
         actionError = null
-        scope.launch {
-            try {
-                hostStore.answerMission(missionId, questionId, trimmed)
-                    .onSuccess {
-                        optimisticReopenedIds = optimisticReopenedIds - questionId
-                        optimisticOutcomes = optimisticOutcomes + (questionId to ResolvedQuestionOutcome.Answered(trimmed))
-                        hostStore.clearQuestionReplyDraft(missionId, questionId)
-                        refreshAfterQuestionMutation()
-                    }
-                    .onFailure { err ->
-                        actionError = err.message ?: "Failed to answer ask."
-                        refreshAfterQuestionMutation()
-                    }
-            } finally {
-                inFlightQuestionIds = inFlightQuestionIds - questionId
-            }
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            questionActionRunner.answer(questionId, answerText, canAnswer = canAnswerQuestions)
         }
     }
 
     fun handleDismissQuestion(questionId: String) {
-        if (!canDismissQuestions || questionId in inFlightQuestionIds) return
-        inFlightQuestionIds = inFlightQuestionIds + (questionId to QuestionMutation.Dismissing)
+        if (!canDismissQuestions) return
         actionError = null
-        scope.launch {
-            try {
-                hostStore.dismissQuestion(missionId, questionId)
-                    .onSuccess {
-                        optimisticReopenedIds = optimisticReopenedIds - questionId
-                        optimisticOutcomes = optimisticOutcomes + (questionId to ResolvedQuestionOutcome.Dismissed)
-                        refreshAfterQuestionMutation()
-                    }
-                    .onFailure { err ->
-                        actionError = err.message ?: "Failed to dismiss question."
-                        refreshAfterQuestionMutation()
-                    }
-            } finally {
-                inFlightQuestionIds = inFlightQuestionIds - questionId
-            }
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            questionActionRunner.dismiss(questionId, canDismiss = canDismissQuestions)
         }
     }
 
     fun handleReopenQuestion(questionId: String) {
-        if (!canReopenQuestions || questionId in inFlightQuestionIds) return
-        inFlightQuestionIds = inFlightQuestionIds + (questionId to QuestionMutation.Reopening)
+        if (!canReopenQuestions) return
         actionError = null
-        scope.launch {
-            try {
-                hostStore.reopenQuestion(missionId, questionId)
-                    .onSuccess {
-                        optimisticOutcomes = optimisticOutcomes - questionId
-                        optimisticReopenedIds = optimisticReopenedIds + questionId
-                        refreshAfterQuestionMutation()
-                    }
-                    .onFailure { err ->
-                        actionError = err.message ?: "Failed to reopen question."
-                        refreshAfterQuestionMutation()
-                    }
-            } finally {
-                inFlightQuestionIds = inFlightQuestionIds - questionId
-            }
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            questionActionRunner.reopen(questionId, canReopen = canReopenQuestions)
         }
     }
 
@@ -438,7 +395,7 @@ internal fun MissionScreen(
                 composeDraft = composeDraft,
                 questionReplyDrafts = questionReplyDrafts,
                 sendingMessage = sendingMessage,
-                inFlightQuestionIds = inFlightQuestionIds,
+                inFlightQuestionIds = questionMutationState.inFlight,
                 onDismissError = { actionError = null },
                 onReconnect = onReconnect,
                 onBack = { router.popBack() },
@@ -1202,20 +1159,28 @@ private fun StickyPendingAskBar(
                     tint = colors.warnText,
                     modifier = Modifier.size(15.dp),
                 )
-                Text(
-                    text = MissionProjector.formatSenderLabel(ask.from),
-                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                    color = senderColor,
-                    maxLines = 1,
-                )
-                Text(
-                    text = preview,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.fg2,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                Row(
                     modifier = Modifier.weight(1f),
-                )
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = MissionProjector.formatSenderLabel(ask.from),
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                        color = senderColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.widthIn(max = 112.dp),
+                    )
+                    Text(
+                        text = preview,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.fg2,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
                 StickyJumpPill(
                     pointsUp = jumpPointsUp,
                     onClick = onJump,
@@ -1233,64 +1198,71 @@ private fun StickyPendingAskBar(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Icon(
-                        imageVector = RunnerIcons.Hand,
-                        contentDescription = null,
-                        tint = colors.warnText,
-                        modifier = Modifier.size(15.dp),
-                    )
-                    Text(
-                        text = "${asks.size} pending",
-                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                        color = colors.warnText,
-                        maxLines = 1,
-                    )
-                    if (asks.size >= 2) {
-                        Row(
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(colors.panel)
-                                .border(1.dp, colors.warnBorder, CircleShape)
-                                .padding(horizontal = 2.dp, vertical = 2.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Box(
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Icon(
+                            imageVector = RunnerIcons.Hand,
+                            contentDescription = null,
+                            tint = colors.warnText,
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Text(
+                            text = "${asks.size} pending",
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = colors.warnText,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        if (asks.size >= 2) {
+                            Row(
                                 modifier = Modifier
                                     .clip(CircleShape)
-                                    .clickable(onClick = onStepPrev)
-                                    .padding(horizontal = 5.dp, vertical = 2.dp),
-                                contentAlignment = Alignment.Center,
+                                    .background(colors.panel)
+                                    .border(1.dp, colors.warnBorder, CircleShape)
+                                    .padding(horizontal = 2.dp, vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Icon(
-                                    imageVector = RunnerIcons.ChevronLeft,
-                                    contentDescription = "Previous pending question",
-                                    tint = colors.warnText,
-                                    modifier = Modifier.size(14.dp),
+                                Box(
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .clickable(onClick = onStepPrev)
+                                        .padding(horizontal = 5.dp, vertical = 2.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = RunnerIcons.ChevronLeft,
+                                        contentDescription = "Previous pending question",
+                                        tint = colors.warnText,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                }
+                                Text(
+                                    text = "${activeIndex + 1}/${asks.size}",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = colors.warnText,
+                                    modifier = Modifier.padding(horizontal = 3.dp),
                                 )
-                            }
-                            Text(
-                                text = "${activeIndex + 1}/${asks.size}",
-                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                color = colors.warnText,
-                                modifier = Modifier.padding(horizontal = 3.dp),
-                            )
-                            Box(
-                                modifier = Modifier
-                                    .clip(CircleShape)
-                                    .clickable(onClick = onStepNext)
-                                    .padding(horizontal = 5.dp, vertical = 2.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(
-                                    imageVector = RunnerIcons.ChevronRight,
-                                    contentDescription = "Next pending question",
-                                    tint = colors.warnText,
-                                    modifier = Modifier.size(14.dp),
-                                )
+                                Box(
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .clickable(onClick = onStepNext)
+                                        .padding(horizontal = 5.dp, vertical = 2.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = RunnerIcons.ChevronRight,
+                                        contentDescription = "Next pending question",
+                                        tint = colors.warnText,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                }
                             }
                         }
                     }
-                    Spacer(modifier = Modifier.weight(1f))
                     if (ask.isOffPage) {
                         Row(
                             modifier = Modifier
@@ -1306,6 +1278,7 @@ private fun StickyPendingAskBar(
                                 text = if (offPageExpanded) "Hide" else "Review",
                                 style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                                 color = colors.warnText,
+                                maxLines = 1,
                             )
                             Icon(
                                 imageVector = if (offPageExpanded) RunnerIcons.ChevronUp else RunnerIcons.ChevronDown,
@@ -1327,12 +1300,28 @@ private fun StickyPendingAskBar(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Text(
-                        text = MissionProjector.formatSenderLabel(ask.from),
-                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                        color = senderColor,
-                        maxLines = 1,
-                    )
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = MissionProjector.formatSenderLabel(ask.from),
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = senderColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.widthIn(max = 112.dp),
+                        )
+                        Text(
+                            text = preview,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.fg2,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
                     if (ask.isOffPage) {
                         Box(
                             modifier = Modifier
@@ -1349,14 +1338,6 @@ private fun StickyPendingAskBar(
                             )
                         }
                     }
-                    Text(
-                        text = preview,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.fg2,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
                 }
             }
         }
@@ -1588,7 +1569,7 @@ private fun FeedPendingAskCard(
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(8.dp))
-                        .background(colors.warnTint)
+                        .background(colors.panel)
                         .border(1.dp, colors.warnBorder, RoundedCornerShape(8.dp))
                         .padding(horizontal = 8.dp, vertical = 2.dp),
                 ) {

@@ -2199,7 +2199,7 @@ class ConnectionAndStoresTest {
                                         Resized("agent-a", seq = baseSeq - 1L, cols = 120, rows = 40, cellWidth = 9, cellHeight = 18, controller = Controller.Desktop),
                                     ),
                                 )
-                                reply(HostMessage.Result(ResultMessage(msg.request.id, JsonNull)))
+                                server.sendMessage(HostMessage.Result(ResultMessage(msg.request.id, JsonNull)))
                                 detachReplySent.complete(Unit)
                             }
                         }
@@ -2227,9 +2227,13 @@ class ConnectionAndStoresTest {
                                             Resized("agent-a", seq = baseSeq + 1L, cols = 44, rows = 28, cellWidth = 9, cellHeight = 18, controller = Controller.You),
                                         ),
                                     )
-                                    reply(HostMessage.Result(ResultMessage(msg.request.id, CompanionJson.parseToJsonElement("""{"resumed":false}"""))))
+                                    server.sendMessage(
+                                        HostMessage.Result(ResultMessage(msg.request.id, CompanionJson.parseToJsonElement("""{"resumed":false}"""))),
+                                    )
                                 } else {
-                                    reply(HostMessage.Result(ResultMessage(msg.request.id, CompanionJson.parseToJsonElement("""{"resumed":false}"""))))
+                                    server.sendMessage(
+                                        HostMessage.Result(ResultMessage(msg.request.id, CompanionJson.parseToJsonElement("""{"resumed":false}"""))),
+                                    )
                                     server.sendMessage(
                                         HostMessage.ResizedPush(
                                             Resized("agent-a", seq = baseSeq + 1L, cols = 44, rows = 28, cellWidth = 9, cellHeight = 18, controller = Controller.You),

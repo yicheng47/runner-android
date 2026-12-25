@@ -393,7 +393,7 @@ class CompanionProtocolTest {
         assertTrue(unknownOutcome is QuestionOutcome.Unknown)
         assertEquals(CompanionJson.parseToJsonElement(unknownOutcomeWire), CompanionJson.encodeToJsonElement(unknownOutcomeEntry))
 
-        // 5. QuestionUpdate variants (reopened, withdrawn with optional fields, dismissed, unrecognized status)
+        // 5. QuestionUpdate variants (reopened, dismissed, withdrawn with optional fields, unrecognized status)
         val reopenedWire = """{"id":"e3","ts":"2026-10-20T09:02:00Z","from":"human","to":[],"kind":"questionUpdate","question":"a","status":"reopened"}"""
         val reopenedEntry = CompanionJson.decodeFromJsonElement<FeedEntry>(CompanionJson.parseToJsonElement(reopenedWire))
         assertEquals(
@@ -401,6 +401,24 @@ class CompanionProtocolTest {
             reopenedEntry.content,
         )
         assertEquals(CompanionJson.parseToJsonElement(reopenedWire), CompanionJson.encodeToJsonElement(reopenedEntry))
+
+        val dismissedWire = """{"id":"e3b","ts":"2026-10-20T09:02:30Z","from":"human","to":[],"kind":"questionUpdate","question":"a","status":"dismissed","asker":"coder","prompt":"Ship?"}"""
+        val dismissedEntry = CompanionJson.decodeFromJsonElement<FeedEntry>(CompanionJson.parseToJsonElement(dismissedWire))
+        assertEquals(
+            FeedContent.QuestionUpdate(
+                question = "a",
+                status = QuestionUpdateStatus.Dismissed,
+                asker = "coder",
+                prompt = "Ship?",
+            ),
+            dismissedEntry.content,
+        )
+        assertEquals(CompanionJson.parseToJsonElement(dismissedWire), CompanionJson.encodeToJsonElement(dismissedEntry))
+
+        val dismissedMinimalWire = """{"id":"e3c","ts":"2026-10-20T09:02:45Z","from":"human","to":[],"kind":"questionUpdate","question":"a","status":"dismissed"}"""
+        val dismissedMinimal = CompanionJson.decodeFromJsonElement<FeedEntry>(CompanionJson.parseToJsonElement(dismissedMinimalWire))
+        assertEquals(FeedContent.QuestionUpdate(question = "a", status = QuestionUpdateStatus.Dismissed), dismissedMinimal.content)
+        assertEquals(CompanionJson.parseToJsonElement(dismissedMinimalWire), CompanionJson.encodeToJsonElement(dismissedMinimal))
 
         val withdrawnWire = """{"id":"e4","ts":"2026-10-20T09:03:00Z","from":"qa","to":[],"kind":"questionUpdate","question":"a","status":"withdrawn","reason":"done","asker":"qa","prompt":"Go?"}"""
         val withdrawnEntry = CompanionJson.decodeFromJsonElement<FeedEntry>(CompanionJson.parseToJsonElement(withdrawnWire))
@@ -422,6 +440,7 @@ class CompanionProtocolTest {
             FeedContent.QuestionUpdate(question = "a", status = QuestionUpdateStatus.Unrecognized("snoozed")),
             unknownUpdateEntry.content,
         )
+        assertEquals(CompanionJson.parseToJsonElement(unknownUpdateWire), CompanionJson.encodeToJsonElement(unknownUpdateEntry))
 
         // 6. Answer with and without note
         val answerWithNoteWire = """{"id":"e6","ts":"2026-10-20T09:05:00Z","from":"human","to":[],"kind":"answer","question":"b","text":"yes","note":"ship after CI"}"""
