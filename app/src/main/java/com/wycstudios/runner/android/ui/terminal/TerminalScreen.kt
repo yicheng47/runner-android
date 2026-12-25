@@ -433,7 +433,6 @@ internal fun TerminalPaneBody(
                         it.copyLabel = copyActionLabel
                         it.pasteLabel = pasteActionLabel
                         it.canAttach = state != null && sessionPresent && online && overlay == null && failure == null
-                        it.onTap = { view.keyboard(true) }
                         it.onKey = { key, mods -> controller.send(controller.engine.key(key, mods or takeModifiers())) }
                         it.onText = { text, mods -> controller.send(controller.engine.text(text, mods or takeModifiers())) }
                         it.live = enabled && !draft
