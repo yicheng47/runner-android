@@ -38,10 +38,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.wycstudios.runner.android.R
 import com.wycstudios.runner.android.models.companion.Catalog
 import com.wycstudios.runner.android.models.companion.CatalogProject
 import com.wycstudios.runner.android.models.companion.FolderPage
@@ -70,6 +73,7 @@ fun NewChatSheet(
     onCreated: (String) -> Unit,
 ) {
     val colors = RunnerThemeTokens.colors
+    val resources = LocalResources.current
     val scope = rememberCoroutineScope()
     val availableRuntimes = remember(catalog) {
         catalog?.runtimes?.filter { it.available && it.enabled }.orEmpty()
@@ -164,9 +168,9 @@ fun NewChatSheet(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 SheetHeaderBar(
-                    title = "New chat",
-                    subtitle = "on $hostName",
-                    actionLabel = if (busy) "Starting…" else "Start",
+                    title = stringResource(R.string.sessions_new_chat),
+                    subtitle = stringResource(R.string.sheet_on_host, hostName),
+                    actionLabel = if (busy) stringResource(R.string.common_starting) else stringResource(R.string.common_start),
                     actionEnabled = !busy && (draft.runtime != null || draft.roleId != null),
                     onCancel = onDismiss,
                     onAction = {
@@ -184,7 +188,7 @@ fun NewChatSheet(
                             busy = false
                             res.fold(
                                 onSuccess = { onCreated(it.session) },
-                                onFailure = { error = it.message ?: "Failed to start chat." },
+                                onFailure = { error = it.message ?: resources.getString(R.string.sheet_start_chat_failed) },
                             )
                         }
                     },
@@ -193,8 +197,8 @@ fun NewChatSheet(
                 RunnerCard(backgroundColor = colors.bg) {
                     Box {
                         SheetFormRow(
-                            label = "Agent",
-                            value = runtimeObj?.label ?: draft.runtime ?: "Default",
+                            label = stringResource(R.string.sheet_agent),
+                            value = runtimeObj?.label ?: draft.runtime ?: stringResource(R.string.common_default),
                             leading = { RuntimeMark(runtime = draft.runtime, size = 18.dp) },
                             onClick = { if (availableRuntimes.isNotEmpty()) runtimeMenu = true },
                         )
@@ -238,8 +242,8 @@ fun NewChatSheet(
                     val roleObj = roles.firstOrNull { it.id == draft.roleId }
                     Box {
                         SheetFormRow(
-                            label = "Role",
-                            value = roleObj?.name ?: "None",
+                            label = stringResource(R.string.sheet_role),
+                            value = roleObj?.name ?: stringResource(R.string.common_none),
                             leading = roleObj?.let { r -> { RoleAvatar(seed = r.handle.ifBlank { r.name }, size = 18.dp) } },
                             onClick = { roleMenu = true },
                         )
@@ -249,7 +253,7 @@ fun NewChatSheet(
                             containerColor = colors.panel,
                         ) {
                             DropdownMenuItem(
-                                text = { Text("None", color = colors.fg2) },
+                                text = { Text(stringResource(R.string.common_none), color = colors.fg2) },
                                 onClick = {
                                     onUpdateDraft(draft.copy(roleId = null))
                                     roleMenu = false
@@ -289,10 +293,10 @@ fun NewChatSheet(
                         RunnerDivider()
                         val modelLabel = runtimeObj!!.models.firstOrNull { it.value == draft.model }?.label
                             ?: draft.model
-                            ?: "Default"
+                            ?: stringResource(R.string.common_default)
                         Box {
                             SheetFormRow(
-                                label = "Model",
+                                label = stringResource(R.string.sheet_model),
                                 value = modelLabel,
                                 onClick = { modelMenu = true },
                             )
@@ -323,10 +327,10 @@ fun NewChatSheet(
                         RunnerDivider()
                         val effortLabel = supportedEfforts.firstOrNull { it.value == draft.effort }?.label
                             ?: draft.effort
-                            ?: "Default"
+                            ?: stringResource(R.string.common_default)
                         Box {
                             SheetFormRow(
-                                label = "Effort",
+                                label = stringResource(R.string.sheet_effort),
                                 value = effortLabel,
                                 onClick = { effortMenu = true },
                             )
@@ -353,8 +357,8 @@ fun NewChatSheet(
                     val projectObj = projectOptions.firstOrNull { it.id == draft.projectId }
                     Box {
                         SheetFormRow(
-                            label = "Project",
-                            value = projectObj?.name ?: "None",
+                            label = stringResource(R.string.sheet_project),
+                            value = projectObj?.name ?: stringResource(R.string.common_none),
                             onClick = { projectMenu = true },
                         )
                         DropdownMenu(
@@ -363,7 +367,7 @@ fun NewChatSheet(
                             containerColor = colors.panel,
                         ) {
                             DropdownMenuItem(
-                                text = { Text("None", color = colors.fg2) },
+                                text = { Text(stringResource(R.string.common_none), color = colors.fg2) },
                                 onClick = {
                                     onUpdateDraft(draft.copy(projectId = null))
                                     projectMenu = false
@@ -387,8 +391,8 @@ fun NewChatSheet(
                     }
                     RunnerDivider()
                     SheetFormRow(
-                        label = "Folder",
-                        value = draft.folder.ifBlank { "Choose folder…" },
+                        label = stringResource(R.string.sheet_folder),
+                        value = draft.folder.ifBlank { stringResource(R.string.sheet_choose_folder_ellipsis) },
                         onClick = { onUpdateDraft(draft.copy(browsingFolders = true)) },
                     )
                 }
@@ -415,6 +419,7 @@ fun NewMissionSheet(
     onCreated: (String) -> Unit,
 ) {
     val colors = RunnerThemeTokens.colors
+    val resources = LocalResources.current
     val scope = rememberCoroutineScope()
     val crews = catalog?.crews.orEmpty()
     val projectOptions = remember(catalog, overview) {
@@ -477,9 +482,9 @@ fun NewMissionSheet(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 SheetHeaderBar(
-                    title = "New mission",
-                    subtitle = "on $hostName",
-                    actionLabel = if (busy) "Starting…" else "Start",
+                    title = stringResource(R.string.sessions_new_mission),
+                    subtitle = stringResource(R.string.sheet_on_host, hostName),
+                    actionLabel = if (busy) stringResource(R.string.common_starting) else stringResource(R.string.common_start),
                     actionEnabled = !busy && draft.crewId != null && draft.title.isNotBlank(),
                     onCancel = onDismiss,
                     onAction = {
@@ -497,7 +502,7 @@ fun NewMissionSheet(
                             busy = false
                             res.fold(
                                 onSuccess = { onCreated(it.mission) },
-                                onFailure = { error = it.message ?: "Failed to start mission." },
+                                onFailure = { error = it.message ?: resources.getString(R.string.sheet_start_mission_failed) },
                             )
                         }
                     },
@@ -507,8 +512,8 @@ fun NewMissionSheet(
                 RunnerCard(backgroundColor = colors.bg) {
                     Box {
                         SheetFormRow(
-                            label = "Crew",
-                            value = crewObj?.name ?: "Select crew",
+                            label = stringResource(R.string.sheet_crew),
+                            value = crewObj?.name ?: stringResource(R.string.sheet_select_crew),
                             leading = crewObj?.let { c ->
                                 { CrewAvatarGrid(seeds = c.slots.map { it.handle.ifBlank { it.role } }, size = 22.dp) }
                             },
@@ -538,7 +543,7 @@ fun NewMissionSheet(
                 OutlinedTextField(
                     value = draft.title,
                     onValueChange = { onUpdateDraft(draft.copy(title = it)) },
-                    label = { Text("Mission title") },
+                    label = { Text(stringResource(R.string.sheet_mission_title_label)) },
                     singleLine = true,
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = colors.accent,
@@ -551,7 +556,7 @@ fun NewMissionSheet(
                 OutlinedTextField(
                     value = draft.goal,
                     onValueChange = { onUpdateDraft(draft.copy(goal = it)) },
-                    label = { Text("Goal (optional)") },
+                    label = { Text(stringResource(R.string.sheet_mission_goal_label)) },
                     minLines = 2,
                     maxLines = 4,
                     colors = OutlinedTextFieldDefaults.colors(
@@ -566,8 +571,8 @@ fun NewMissionSheet(
                     val projectObj = projectOptions.firstOrNull { it.id == draft.projectId }
                     Box {
                         SheetFormRow(
-                            label = "Project",
-                            value = projectObj?.name ?: "None",
+                            label = stringResource(R.string.sheet_project),
+                            value = projectObj?.name ?: stringResource(R.string.common_none),
                             onClick = { projectMenu = true },
                         )
                         DropdownMenu(
@@ -576,7 +581,7 @@ fun NewMissionSheet(
                             containerColor = colors.panel,
                         ) {
                             DropdownMenuItem(
-                                text = { Text("None", color = colors.fg2) },
+                                text = { Text(stringResource(R.string.common_none), color = colors.fg2) },
                                 onClick = {
                                     onUpdateDraft(draft.copy(projectId = null))
                                     projectMenu = false
@@ -600,8 +605,8 @@ fun NewMissionSheet(
                     }
                     RunnerDivider()
                     SheetFormRow(
-                        label = "Folder",
-                        value = draft.folder.ifBlank { "Choose folder…" },
+                        label = stringResource(R.string.sheet_folder),
+                        value = draft.folder.ifBlank { stringResource(R.string.sheet_choose_folder_ellipsis) },
                         onClick = { onUpdateDraft(draft.copy(browsingFolders = true)) },
                     )
                 }
@@ -628,6 +633,7 @@ fun NewTerminalSheet(
     onCreated: (String) -> Unit,
 ) {
     val colors = RunnerThemeTokens.colors
+    val resources = LocalResources.current
     val scope = rememberCoroutineScope()
     val projectOptions = remember(catalog, overview) {
         val fromCat = catalog?.projects.orEmpty()
@@ -681,9 +687,9 @@ fun NewTerminalSheet(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 SheetHeaderBar(
-                    title = "New terminal",
-                    subtitle = "on $hostName",
-                    actionLabel = if (busy) "Starting…" else "Start",
+                    title = stringResource(R.string.sessions_new_terminal),
+                    subtitle = stringResource(R.string.sheet_on_host, hostName),
+                    actionLabel = if (busy) stringResource(R.string.common_starting) else stringResource(R.string.common_start),
                     actionEnabled = !busy,
                     onCancel = onDismiss,
                     onAction = {
@@ -697,7 +703,7 @@ fun NewTerminalSheet(
                             busy = false
                             res.fold(
                                 onSuccess = { onCreated(it.session) },
-                                onFailure = { error = it.message ?: "Failed to start terminal." },
+                                onFailure = { error = it.message ?: resources.getString(R.string.sheet_start_terminal_failed) },
                             )
                         }
                     },
@@ -707,8 +713,8 @@ fun NewTerminalSheet(
                     val projectObj = projectOptions.firstOrNull { it.id == draft.projectId }
                     Box {
                         SheetFormRow(
-                            label = "Project",
-                            value = projectObj?.name ?: "None",
+                            label = stringResource(R.string.sheet_project),
+                            value = projectObj?.name ?: stringResource(R.string.common_none),
                             onClick = { projectMenu = true },
                         )
                         DropdownMenu(
@@ -717,7 +723,7 @@ fun NewTerminalSheet(
                             containerColor = colors.panel,
                         ) {
                             DropdownMenuItem(
-                                text = { Text("None", color = colors.fg2) },
+                                text = { Text(stringResource(R.string.common_none), color = colors.fg2) },
                                 onClick = {
                                     onUpdateDraft(draft.copy(projectId = null))
                                     projectMenu = false
@@ -741,8 +747,8 @@ fun NewTerminalSheet(
                     }
                     RunnerDivider()
                     SheetFormRow(
-                        label = "Folder",
-                        value = draft.folder.ifBlank { "Host default" },
+                        label = stringResource(R.string.sheet_folder),
+                        value = draft.folder.ifBlank { stringResource(R.string.sheet_host_default) },
                         onClick = { onUpdateDraft(draft.copy(browsingFolders = true)) },
                     )
                 }
@@ -768,6 +774,7 @@ fun NewProjectSheet(
     onCreated: (String) -> Unit,
 ) {
     val colors = RunnerThemeTokens.colors
+    val resources = LocalResources.current
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -801,9 +808,9 @@ fun NewProjectSheet(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 SheetHeaderBar(
-                    title = "New project",
-                    subtitle = "on $hostName",
-                    actionLabel = if (busy) "Creating…" else "Create",
+                    title = stringResource(R.string.sheet_new_project_title),
+                    subtitle = stringResource(R.string.sheet_on_host, hostName),
+                    actionLabel = if (busy) stringResource(R.string.common_creating) else stringResource(R.string.common_create),
                     actionEnabled = !busy && draft.name.trim().isNotEmpty(),
                     onCancel = onDismiss,
                     onAction = {
@@ -817,7 +824,7 @@ fun NewProjectSheet(
                             busy = false
                             res.fold(
                                 onSuccess = { onCreated(it.project) },
-                                onFailure = { error = it.message ?: "Failed to create project." },
+                                onFailure = { error = it.message ?: resources.getString(R.string.sheet_create_project_failed) },
                             )
                         }
                     },
@@ -826,7 +833,7 @@ fun NewProjectSheet(
                 OutlinedTextField(
                     value = draft.name,
                     onValueChange = { onUpdateDraft(draft.copy(name = it)) },
-                    label = { Text("Project name") },
+                    label = { Text(stringResource(R.string.sheet_project_name_label)) },
                     singleLine = true,
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = colors.accent,
@@ -838,8 +845,8 @@ fun NewProjectSheet(
 
                 RunnerCard(backgroundColor = colors.bg) {
                     SheetFormRow(
-                        label = "Folder",
-                        value = draft.folder.ifBlank { "Choose host folder…" },
+                        label = stringResource(R.string.sheet_folder),
+                        value = draft.folder.ifBlank { stringResource(R.string.sheet_choose_host_folder_ellipsis) },
                         onClick = { onUpdateDraft(draft.copy(browsingFolders = true)) },
                     )
                 }
@@ -862,6 +869,7 @@ private fun HostFolderPickerPanel(
     onSelect: (String) -> Unit,
 ) {
     val colors = RunnerThemeTokens.colors
+    val resources = LocalResources.current
     val scope = rememberCoroutineScope()
     var page by remember { mutableStateOf<FolderPage?>(null) }
     var loading by remember { mutableStateOf(true) }
@@ -875,7 +883,7 @@ private fun HostFolderPickerPanel(
             loading = false
             res.fold(
                 onSuccess = { page = it },
-                onFailure = { error = it.message ?: "Unable to list host folders." },
+                onFailure = { error = it.message ?: resources.getString(R.string.sheet_list_folders_failed) },
             )
         }
     }
@@ -891,9 +899,9 @@ private fun HostFolderPickerPanel(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         SheetHeaderBar(
-            title = "Choose folder",
-            subtitle = page?.path ?: "Loading…",
-            actionLabel = "Use",
+            title = stringResource(R.string.sheet_choose_folder_title),
+            subtitle = page?.path ?: stringResource(R.string.common_loading),
+            actionLabel = stringResource(R.string.common_use),
             actionEnabled = page != null,
             onCancel = onBack,
             onAction = { page?.path?.let(onSelect) },
@@ -904,7 +912,7 @@ private fun HostFolderPickerPanel(
         }
 
         if (recentFolders.isNotEmpty()) {
-            Text("RECENT", style = MaterialTheme.typography.labelSmall, color = colors.fg3)
+            Text(stringResource(R.string.sheet_recent_header), style = MaterialTheme.typography.labelSmall, color = colors.fg3)
             for (recent in recentFolders.take(3)) {
                 Row(
                     modifier = Modifier
@@ -984,7 +992,7 @@ private fun HostFolderPickerPanel(
                 }
             }
         } else if (loading) {
-            Text("Listing folders…", style = MaterialTheme.typography.bodySmall, color = colors.fg2)
+            Text(stringResource(R.string.sheet_listing_folders), style = MaterialTheme.typography.bodySmall, color = colors.fg2)
         }
         Spacer(modifier = Modifier.height(16.dp))
     }
@@ -1008,7 +1016,7 @@ private fun SheetHeaderBar(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
-            text = "Cancel",
+            text = stringResource(R.string.common_cancel),
             style = MaterialTheme.typography.titleSmall,
             color = colors.fg2,
             maxLines = 1,

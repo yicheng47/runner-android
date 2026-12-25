@@ -24,14 +24,18 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.wycstudios.runner.android.R
 import com.wycstudios.runner.android.models.Computer
 import com.wycstudios.runner.android.models.RouteKind
 import com.wycstudios.runner.android.services.connection.HostConnectionState
 import com.wycstudios.runner.android.ui.components.RunnerIcons
 import com.wycstudios.runner.android.ui.components.RunnerSecondaryButton
 import com.wycstudios.runner.android.ui.components.platformIcon
+import com.wycstudios.runner.android.ui.i18n.AppLocale
+import com.wycstudios.runner.android.ui.i18n.LocalAppLocale
 import com.wycstudios.runner.android.ui.theme.RunnerThemeTokens
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -69,12 +73,12 @@ fun HostSwitcherSheet(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "Computers",
+                    text = stringResource(R.string.computers_title),
                     style = MaterialTheme.typography.titleLarge,
                     color = colors.fg,
                 )
                 Text(
-                    text = "Routes & pairing",
+                    text = stringResource(R.string.host_switcher_routes_pairing),
                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                     color = colors.accent,
                     modifier = Modifier
@@ -110,7 +114,7 @@ fun HostSwitcherSheet(
 
             Spacer(modifier = Modifier.height(6.dp))
             RunnerSecondaryButton(
-                text = "Scan QR code or paste link",
+                text = stringResource(R.string.pair_pin_scan_instead),
                 icon = RunnerIcons.QrCode,
                 iconTint = colors.accent,
                 onClick = onScanQr,
@@ -128,27 +132,42 @@ private fun HostSwitcherRow(
     onClick: () -> Unit,
 ) {
     val colors = RunnerThemeTokens.colors
+    val appLocale = LocalAppLocale.current
     val connected = activeConnectionState as? HostConnectionState.Connected
+    val lanLabel = stringResource(R.string.route_lan)
+    val tailscaleLabel = stringResource(R.string.route_tailscale)
+    val relayLabel = stringResource(R.string.route_relay)
     val routeName: (RouteKind) -> String = { kind ->
         when (kind) {
-            RouteKind.Lan -> "LAN"
-            RouteKind.Tailscale -> "Tailscale"
-            RouteKind.Relay -> "Relay"
+            RouteKind.Lan -> lanLabel
+            RouteKind.Tailscale -> tailscaleLabel
+            RouteKind.Relay -> relayLabel
         }
     }
     val subtitle = when {
-        computer.isTurnedOff -> "Turned off"
+        computer.isTurnedOff -> stringResource(R.string.conn_turned_off)
         isActive && connected != null -> {
             val rtt = connected.rttMs
-            if (rtt != null) "${routeName(connected.route)} · $rtt ms" else routeName(connected.route)
+            if (rtt != null) {
+                stringResource(R.string.conn_route_rtt, routeName(connected.route), rtt)
+            } else {
+                routeName(connected.route)
+            }
         }
-        isActive && activeConnectionState is HostConnectionState.Connecting -> "Connecting…"
-        isActive && activeConnectionState is HostConnectionState.Revoked -> "Access revoked"
+        isActive && activeConnectionState is HostConnectionState.Connecting -> stringResource(R.string.conn_connecting)
+        isActive && activeConnectionState is HostConnectionState.Revoked -> stringResource(R.string.conn_access_revoked)
         computer.online -> {
             val route = com.wycstudios.runner.android.ui.computers.ComputersMapProjector.verifiedStandbyRoute(computer)
-            if (route != null) "${routeName(route)} · Standby" else "Standby"
+            if (route != null) {
+                stringResource(R.string.conn_route_standby, routeName(route))
+            } else {
+                stringResource(R.string.conn_standby)
+            }
         }
-        else -> "Offline"
+        else -> {
+            val age = AppLocale.formatRelativeOfflineAge(computer.lastSeenAt, language = appLocale)
+            if (age != null) stringResource(R.string.conn_offline_seen, age) else stringResource(R.string.conn_offline)
+        }
     }
     val dotColor = when {
         isActive && connected != null -> colors.accent
@@ -215,7 +234,7 @@ private fun HostSwitcherRow(
         if (isActive) {
             Icon(
                 imageVector = RunnerIcons.Check,
-                contentDescription = "Active computer",
+                contentDescription = stringResource(R.string.host_switcher_active_cd),
                 tint = colors.accent,
                 modifier = Modifier.size(18.dp),
             )

@@ -29,18 +29,24 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.wycstudios.runner.android.R
 import com.wycstudios.runner.android.stores.AccountState
 import com.wycstudios.runner.android.stores.AccountStore
+import com.wycstudios.runner.android.stores.AppLanguage
 import com.wycstudios.runner.android.stores.Hosts
 import com.wycstudios.runner.android.stores.PreferencesStore
 import com.wycstudios.runner.android.ui.components.RunnerCard
 import com.wycstudios.runner.android.ui.components.RunnerDivider
 import com.wycstudios.runner.android.ui.components.RunnerIcons
 import com.wycstudios.runner.android.ui.components.RunnerTopBar
+import com.wycstudios.runner.android.ui.i18n.AppLocale
 import com.wycstudios.runner.android.ui.navigation.Destination
 import com.wycstudios.runner.android.ui.theme.AppearanceMode
 import com.wycstudios.runner.android.ui.theme.RunnerThemeTokens
@@ -58,16 +64,20 @@ fun SettingsIndexScreen(
     onNavigate: (Destination) -> Unit,
 ) {
     val colors = RunnerThemeTokens.colors
+    val context = LocalContext.current
     val accountState by accountStore.state.collectAsState()
     val computers by hosts.computers.collectAsState()
     val prefs by preferencesStore.preferences.collectAsState()
     val systemDark = isSystemInDarkTheme()
+    val systemResolvedLanguage = AppLocale.resolveSystemLanguage(context)
 
     val pairedCount = computers.count { it.paired }
     val unpairedCount = computers.count { !it.paired }
     val computersSubtitle = buildList {
-        add("$pairedCount paired")
-        if (unpairedCount > 0) add("$unpairedCount not paired")
+        add(pluralStringResource(R.plurals.settings_computers_paired_count, pairedCount, pairedCount))
+        if (unpairedCount > 0) {
+            add(pluralStringResource(R.plurals.settings_computers_unpaired_count, unpairedCount, unpairedCount))
+        }
     }.joinToString(" · ")
 
     val resolvedTheme = RunnerThemes.resolve(
@@ -77,20 +87,31 @@ fun SettingsIndexScreen(
         lightThemeId = prefs.lightThemeId,
     )
     val modeLabel = when (prefs.appearanceMode) {
-        AppearanceMode.Auto -> "Auto"
-        AppearanceMode.Light -> "Light"
-        AppearanceMode.Dark -> "Dark"
+        AppearanceMode.Auto -> stringResource(R.string.appearance_mode_auto)
+        AppearanceMode.Light -> stringResource(R.string.appearance_mode_light)
+        AppearanceMode.Dark -> stringResource(R.string.appearance_mode_dark)
     }
-    val appearanceSubtitle = "$modeLabel · ${resolvedTheme.label} · ${prefs.uiTextSizeSp} sp"
-    val terminalSubtitle = "${prefs.terminalFontName} · ${prefs.terminalFontSizeSp} sp"
+    val appearanceSubtitle = "$modeLabel · ${resolvedTheme.label} · ${stringResource(R.string.common_sp, prefs.uiTextSizeSp)}"
+    val terminalSubtitle = "${prefs.terminalFontName} · ${stringResource(R.string.common_sp, prefs.terminalFontSizeSp)}"
+    val languageSubtitle = when (prefs.appLanguage) {
+        AppLanguage.System -> stringResource(R.string.language_index_system_subtitle, systemResolvedLanguage.nativeDisplayName)
+        AppLanguage.English -> stringResource(R.string.language_option_en_name)
+        AppLanguage.SimplifiedChinese -> stringResource(R.string.language_option_zh_name)
+    }
     val bgSubtitle = buildString {
-        append(if (prefs.keepAliveEnabled) "Keep-alive on" else "Keep-alive off")
+        append(
+            if (prefs.keepAliveEnabled) stringResource(R.string.settings_bg_keepalive_on)
+            else stringResource(R.string.settings_bg_keepalive_off),
+        )
         append(" · ")
-        append(if (prefs.notifyNeedsYou) "Needs-you alerts" else "Alerts muted")
+        append(
+            if (prefs.notifyNeedsYou) stringResource(R.string.settings_bg_alerts_on)
+            else stringResource(R.string.settings_bg_alerts_muted),
+        )
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        RunnerTopBar(title = "Settings", onBack = onBack)
+        RunnerTopBar(title = stringResource(R.string.settings_title), onBack = onBack)
 
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
@@ -101,9 +122,9 @@ fun SettingsIndexScreen(
                 RunnerCard {
                     val signedIn = accountState as? AccountState.SignedIn
                     val displayName = signedIn?.account?.displayName?.ifBlank { signedIn.account.username }
-                        ?: "Runner Hub account"
+                        ?: stringResource(R.string.settings_hub_account_title)
                     val originSubtitle = signedIn?.origin?.removePrefix("https://")?.removePrefix("http://")
-                        ?: "Account-free mode · Sign in for Relay"
+                        ?: stringResource(R.string.settings_account_free_subtitle)
                     val initial = (signedIn?.account?.displayName?.firstOrNull()
                         ?: signedIn?.account?.username?.firstOrNull()
                         ?: 'R').uppercaseChar().toString()
@@ -154,28 +175,35 @@ fun SettingsIndexScreen(
                 RunnerCard {
                     SettingsNavRow(
                         icon = RunnerIcons.Monitor,
-                        title = "Computers",
+                        title = stringResource(R.string.computers_title),
                         subtitle = computersSubtitle,
                         onClick = { onNavigate(Destination.Computers) },
                     )
                     RunnerDivider()
                     SettingsNavRow(
                         icon = RunnerIcons.Sparkles,
-                        title = "Appearance",
+                        title = stringResource(R.string.settings_appearance_title),
                         subtitle = appearanceSubtitle,
                         onClick = { onNavigate(Destination.SettingsAppearance) },
                     )
                     RunnerDivider()
                     SettingsNavRow(
                         icon = RunnerIcons.Terminal,
-                        title = "Terminal",
+                        title = stringResource(R.string.settings_terminal_title),
                         subtitle = terminalSubtitle,
                         onClick = { onNavigate(Destination.SettingsTerminal) },
                     )
                     RunnerDivider()
                     SettingsNavRow(
+                        icon = RunnerIcons.Globe,
+                        title = stringResource(R.string.settings_language_title),
+                        subtitle = languageSubtitle,
+                        onClick = { onNavigate(Destination.SettingsLanguage) },
+                    )
+                    RunnerDivider()
+                    SettingsNavRow(
                         icon = RunnerIcons.Bell,
-                        title = "Background & Alerts",
+                        title = stringResource(R.string.settings_background_title),
                         subtitle = bgSubtitle,
                         iconBg = colors.accentTint,
                         iconTint = colors.accent,
@@ -188,18 +216,18 @@ fun SettingsIndexScreen(
                 RunnerCard {
                     SettingsNavRow(
                         icon = RunnerIcons.Shield,
-                        title = "Privacy",
+                        title = stringResource(R.string.settings_privacy_title),
                         subtitle = when {
-                            !prefs.telemetryEnabled -> "Anonymous heartbeat off"
-                            isDevBuild -> "Dev build · Heartbeat off"
-                            else -> "Anonymous heartbeat on"
+                            !prefs.telemetryEnabled -> stringResource(R.string.settings_privacy_heartbeat_off)
+                            isDevBuild -> stringResource(R.string.settings_privacy_dev_build)
+                            else -> stringResource(R.string.settings_privacy_heartbeat_on)
                         },
                         onClick = { onNavigate(Destination.SettingsPrivacy) },
                     )
                     RunnerDivider()
                     SettingsNavRow(
                         icon = RunnerIcons.Info,
-                        title = "About",
+                        title = stringResource(R.string.settings_about_title),
                         subtitle = aboutSubtitle,
                         trailingBadge = updateBadgeVersion,
                         onClick = { onNavigate(Destination.SettingsAbout) },
@@ -207,7 +235,7 @@ fun SettingsIndexScreen(
                     RunnerDivider()
                     SettingsNavRow(
                         icon = RunnerIcons.LifeBuoy,
-                        title = "Help & Feedback",
+                        title = stringResource(R.string.settings_help_title),
                         subtitle = null,
                         onClick = { onNavigate(Destination.SettingsHelp) },
                     )

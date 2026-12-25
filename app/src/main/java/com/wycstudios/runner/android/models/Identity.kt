@@ -221,40 +221,46 @@ object PinValidator {
     }
 }
 
+enum class OriginValidationError(val message: String) {
+    InvalidFormat("Enter a valid service origin."),
+    HasDisallowedComponents("Service origin must have no path, user info, query or fragment."),
+    RequiresHttps("Service origin must use HTTPS; explicit HTTP localhost is allowed."),
+    RelayOriginMismatch("Pairing link relay origin does not match the signed-in account."),
+    SavedAccountInvalidOrigin("Saved account has an invalid origin."),
+}
+
+class OriginValidationException(val error: OriginValidationError) : IllegalArgumentException(error.message)
+
 object OriginValidator {
     fun canonicalOrigin(raw: String): Result<String> {
         if (raw.isEmpty() || raw.any { it.code < 0x20 || it.code == 0x7f || it.isWhitespace() }) {
-            return Result.failure(IllegalArgumentException("Enter a valid service origin."))
+            return Result.failure(OriginValidationException(OriginValidationError.InvalidFormat))
         }
         val uri = try {
             URI(raw)
         } catch (_: Exception) {
-            return Result.failure(IllegalArgumentException("Enter a valid service origin."))
+            return Result.failure(OriginValidationException(OriginValidationError.InvalidFormat))
         }
         val scheme = uri.scheme?.lowercase()
-            ?: return Result.failure(IllegalArgumentException("Enter a valid service origin."))
+            ?: return Result.failure(OriginValidationException(OriginValidationError.InvalidFormat))
         val host = uri.host?.lowercase()
-            ?: return Result.failure(IllegalArgumentException("Enter a valid service origin."))
+            ?: return Result.failure(OriginValidationException(OriginValidationError.InvalidFormat))
         val rawPath = uri.rawPath ?: ""
         if (uri.rawUserInfo != null ||
             (rawPath.isNotEmpty() && rawPath != "/") ||
             uri.rawQuery != null ||
             uri.rawFragment != null
         ) {
-            return Result.failure(
-                IllegalArgumentException("Service origin must have no path, user info, query or fragment."),
-            )
+            return Result.failure(OriginValidationException(OriginValidationError.HasDisallowedComponents))
         }
         val allowedHttp = scheme == "http" && (host == "localhost" || host == "127.0.0.1")
         if (scheme != "https" && !allowedHttp) {
-            return Result.failure(
-                IllegalArgumentException("Service origin must use HTTPS; explicit HTTP localhost is allowed."),
-            )
+            return Result.failure(OriginValidationException(OriginValidationError.RequiresHttps))
         }
         val defaultPort = if (scheme == "https") 443 else 80
         val port = uri.port
         if (port == 0 || port > 65535) {
-            return Result.failure(IllegalArgumentException("Enter a valid service origin."))
+            return Result.failure(OriginValidationException(OriginValidationError.InvalidFormat))
         }
         val portSuffix = if (port > 0 && port != defaultPort) ":$port" else ""
         return Result.success("$scheme://$host$portSuffix")
@@ -325,6 +331,16 @@ enum class RouteKind {
     }
 }
 
+enum class DirectEndpointValidationError(val message: String) {
+    InvalidHost("Enter a valid IP address or hostname."),
+    RelayNotManual("Only direct routes can have a manual address."),
+    InvalidPort("Port must be between 1 and 65535."),
+}
+
+class DirectEndpointValidationException(
+    val error: DirectEndpointValidationError,
+) : IllegalArgumentException(error.message)
+
 @Serializable
 data class DirectEndpoint(
     val address: String,
@@ -342,12 +358,12 @@ data class DirectEndpoint(
                 trimmed.contains("://") ||
                 trimmed.any { it.isWhitespace() || it.isISOControl() || it == '/' || it == '?' || it == '#' }
             ) {
-                return Result.failure(IllegalArgumentException("Enter a valid IP address or hostname."))
+                return Result.failure(DirectEndpointValidationException(DirectEndpointValidationError.InvalidHost))
             }
             if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
                 val inner = trimmed.substring(1, trimmed.length - 1)
                 val normalized = IpLiteralParser.normalizeIpv6(inner)
-                    ?: return Result.failure(IllegalArgumentException("Enter a valid IP address or hostname."))
+                    ?: return Result.failure(DirectEndpointValidationException(DirectEndpointValidationError.InvalidHost))
                 return Result.success(normalized)
             }
             IpLiteralParser.normalizeIp(trimmed)?.let { return Result.success(it) }
@@ -357,7 +373,7 @@ data class DirectEndpoint(
                 normalized.contains(':') ||
                 normalized.startsWith('.')
             ) {
-                return Result.failure(IllegalArgumentException("Enter a valid IP address or hostname."))
+                return Result.failure(DirectEndpointValidationException(DirectEndpointValidationError.InvalidHost))
             }
             for (label in normalized.split('.')) {
                 if (label.isEmpty() ||
@@ -366,7 +382,7 @@ data class DirectEndpoint(
                     label.endsWith('-') ||
                     !label.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '-' }
                 ) {
-                    return Result.failure(IllegalArgumentException("Enter a valid IP address or hostname."))
+                    return Result.failure(DirectEndpointValidationException(DirectEndpointValidationError.InvalidHost))
                 }
             }
             return Result.success(normalized)
@@ -374,11 +390,11 @@ data class DirectEndpoint(
 
         fun normalize(route: RouteKind, address: String, port: Int): Result<DirectEndpoint> {
             if (route == RouteKind.Relay) {
-                return Result.failure(IllegalArgumentException("Only direct routes can have a manual address."))
+                return Result.failure(DirectEndpointValidationException(DirectEndpointValidationError.RelayNotManual))
             }
             val host = normalizeHost(address).getOrElse { return Result.failure(it) }
             if (port !in 1..65535) {
-                return Result.failure(IllegalArgumentException("Port must be between 1 and 65535."))
+                return Result.failure(DirectEndpointValidationException(DirectEndpointValidationError.InvalidPort))
             }
             return Result.success(DirectEndpoint(address = host, port = port))
         }
@@ -534,7 +550,12 @@ sealed class DirectEndpointTestResult {
 
     @Serializable
     @SerialName("failed")
-    data class Failed(val kind: DirectProbeFailureKind, val message: String) : DirectEndpointTestResult()
+    data class Failed(
+        val kind: DirectProbeFailureKind,
+        val message: String,
+        @kotlinx.serialization.Transient
+        val validationError: DirectEndpointValidationError? = null,
+    ) : DirectEndpointTestResult()
 }
 
 @OptIn(ExperimentalSerializationApi::class)

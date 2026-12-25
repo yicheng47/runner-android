@@ -15,13 +15,18 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.wycstudios.runner.android.R
 import com.wycstudios.runner.android.RunnerApp
+import com.wycstudios.runner.android.stores.AppLanguage
+import com.wycstudios.runner.android.ui.i18n.AppLocale
 
 class ConnectionForegroundService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        NotificationChannels.ensureCreated(this)
+        val appLanguage = (application as? RunnerApp)?.container?.preferencesStore?.current?.appLanguage
+            ?: AppLanguage.System
+        val localizedCtx = AppLocale.localizedContext(this, appLanguage)
+        NotificationChannels.ensureCreated(localizedCtx)
         when (intent?.action) {
             ACTION_DISCONNECT -> {
                 (application as? RunnerApp)?.container?.keepAliveController?.onNotificationDisconnect()
@@ -34,10 +39,10 @@ class ConnectionForegroundService : Service() {
             }
             else -> {
                 val title = intent?.getStringExtra(EXTRA_TITLE)?.takeIf { it.isNotBlank() }
-                    ?: "Runner keep-alive"
+                    ?: localizedCtx.getString(R.string.notif_keepalive_fallback_title)
                 val body = intent?.getStringExtra(EXTRA_BODY)?.takeIf { it.isNotBlank() }
-                    ?: "Keeping your active computer warm across app switches."
-                val notification = buildKeepAliveNotification(context = this, title = title, body = body)
+                    ?: localizedCtx.getString(R.string.notif_keepalive_fallback_body)
+                val notification = buildKeepAliveNotification(context = localizedCtx, title = title, body = body)
                 val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
                 } else {
@@ -98,7 +103,7 @@ class ConnectionForegroundService : Service() {
 
             return NotificationCompat.Builder(context, NotificationChannels.CHANNEL_KEEPALIVE)
                 .setSmallIcon(R.drawable.ic_stat_runner)
-                .setSubText("Keep-alive (Silent)")
+                .setSubText(context.getString(R.string.notif_keepalive_subtext))
                 .setContentTitle(title)
                 .setContentText(body)
                 .setOngoing(true)
@@ -108,7 +113,7 @@ class ConnectionForegroundService : Service() {
                 .setCategory(NotificationCompat.CATEGORY_SERVICE)
                 .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
                 .setContentIntent(openPending)
-                .addAction(0, "Disconnect", disconnectPending)
+                .addAction(0, context.getString(R.string.notif_action_disconnect), disconnectPending)
                 .build()
         }
 

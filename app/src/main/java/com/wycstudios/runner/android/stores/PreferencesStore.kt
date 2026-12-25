@@ -7,8 +7,14 @@ import com.wycstudios.runner.android.ui.theme.RunnerThemes
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.descriptors.PrimitiveKind
+import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
+import kotlinx.serialization.descriptors.SerialDescriptor
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.io.FileOutputStream
@@ -17,6 +23,33 @@ import java.nio.file.StandardCopyOption
 import java.time.Instant
 import java.util.UUID
 import kotlin.math.roundToInt
+
+@Serializable(with = AppLanguageSerializer::class)
+enum class AppLanguage(val wireValue: String) {
+    System("system"),
+    English("en"),
+    SimplifiedChinese("zh-Hans");
+
+    companion object {
+        fun fromWireValue(raw: String?): AppLanguage = when (raw?.trim()) {
+            "en" -> English
+            "zh-Hans" -> SimplifiedChinese
+            else -> System
+        }
+    }
+}
+
+object AppLanguageSerializer : KSerializer<AppLanguage> {
+    override val descriptor: SerialDescriptor =
+        PrimitiveSerialDescriptor("AppLanguage", PrimitiveKind.STRING)
+
+    override fun serialize(encoder: Encoder, value: AppLanguage) {
+        encoder.encodeString(value.wireValue)
+    }
+
+    override fun deserialize(decoder: Decoder): AppLanguage =
+        AppLanguage.fromWireValue(decoder.decodeString())
+}
 
 @Serializable
 enum class TerminalCursorStyle {
@@ -83,6 +116,7 @@ data class AppPreferences(
     val skippedUpdateVersion: String? = null,
     val skippedUpdateChannel: String? = null,
     val cachedUpdateRelease: CachedUpdateRelease? = null,
+    val appLanguage: AppLanguage = AppLanguage.System,
 ) {
     fun normalized(defaultDeviceName: String = "Android"): AppPreferences {
         val normalizedSkippedVersion = skippedUpdateVersion?.trim()?.takeIf { it.isNotEmpty() }?.take(64)
@@ -375,6 +409,10 @@ class PreferencesStore(
 
     fun clearCachedUpdateRelease() = update {
         it.copy(cachedUpdateRelease = null)
+    }
+
+    fun setAppLanguage(language: AppLanguage) = update {
+        it.copy(appLanguage = language)
     }
 
     private fun update(transform: (AppPreferences) -> AppPreferences) = synchronized(lock) {

@@ -18,12 +18,14 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.getSystemService
+import com.wycstudios.runner.android.R
 import com.wycstudios.runner.android.models.companion.*
 import com.wycstudios.runner.android.services.connection.HostConnectionState
 import com.wycstudios.runner.android.stores.AppPreferences
@@ -37,6 +39,8 @@ import com.wycstudios.runner.android.terminal.TerminalKey
 import com.wycstudios.runner.android.terminal.view.TerminalView
 import com.wycstudios.runner.android.terminal.view.readText
 import com.wycstudios.runner.android.ui.components.*
+import com.wycstudios.runner.android.ui.missions.MissionProjector
+import com.wycstudios.runner.android.ui.missions.MissionStrings
 import com.wycstudios.runner.android.ui.navigation.AppRouter
 import com.wycstudios.runner.android.ui.navigation.Destination
 import com.wycstudios.runner.android.ui.theme.RunnerThemeTokens
@@ -53,6 +57,10 @@ internal fun TerminalScreen(
     prefs: AppPreferences,
 ) {
     val colors = RunnerThemeTokens.colors
+    val context = LocalContext.current
+    val currentContext by rememberUpdatedState(context)
+    val terminalStrings = remember(context) { TerminalStrings.fromContext(context) }
+    val missionStrings = remember(context) { MissionStrings.fromContext(context) }
     val scope = rememberCoroutineScope()
     val id = destination.sessionId
     val controller = remember(host, id) { host.openTerminal(id) }
@@ -93,7 +101,17 @@ internal fun TerminalScreen(
         }
     }
 
-    val presentation = TerminalPresentation.project(overview != null, id, session, tab, lastSession, lastTitle, absent, failed)
+    val presentation = TerminalPresentation.project(
+        overviewLoaded = overview != null,
+        sessionId = id,
+        session = session,
+        tab = tab,
+        lastKnownSession = lastSession,
+        lastKnownTabName = lastTitle,
+        confirmedAbsent = absent,
+        refreshFailed = failed,
+        strings = terminalStrings,
+    )
     val overlay = presentation.overlay(state?.closedReason)
     val online = connection is HostConnectionState.Connected
     val owner = state?.controller
@@ -105,7 +123,7 @@ internal fun TerminalScreen(
         controller.error.value = null
         scope.launch {
             try {
-                block().onFailure { controller.error.value = it.message ?: "Action failed" }
+                block().onFailure { controller.error.value = it.message ?: currentContext.getString(R.string.common_action_failed) }
                     .onSuccess { host.refreshOverview() }
             } finally {
                 busy = false
@@ -123,7 +141,7 @@ internal fun TerminalScreen(
         Row(Modifier.fillMaxWidth().height(50.dp).padding(horizontal = 6.dp),
             verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = { router.popBack() }) {
-                Icon(RunnerIcons.ArrowLeft, "Back", Modifier.size(20.dp), tint = colors.fg)
+                Icon(RunnerIcons.ArrowLeft, stringResource(R.string.common_back), Modifier.size(20.dp), tint = colors.fg)
             }
             Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
                 Row(Modifier.clip(CircleShape).clickable(enabled = tab != null) { panes = true }
@@ -137,7 +155,7 @@ internal fun TerminalScreen(
                     )
                     Text(presentation.title, Modifier.weight(1f, fill = false), color = colors.fg,
                         fontSize = 15.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    if (tab != null) Icon(RunnerIcons.ChevronDown, "Switch pane", Modifier.size(14.dp), tint = colors.fg2)
+                    if (tab != null) Icon(RunnerIcons.ChevronDown, stringResource(R.string.terminal_switch_pane_cd), Modifier.size(14.dp), tint = colors.fg2)
                     StatusGlyph(presentation.status, presentation.unread, size = 16.dp)
                 }
                 DropdownMenu(expanded = panes, onDismissRequest = { panes = false },
@@ -147,10 +165,22 @@ internal fun TerminalScreen(
                         DropdownMenuItem(
                             text = {
                                 Column {
-                                    Text(pane?.title?.ifBlank { null } ?: "Terminal", maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis, color = colors.fg, fontSize = 14.sp)
-                                    Text(listOfNotNull(pane?.runtime, pane?.status?.status?.wireValue).joinToString(" · "),
-                                        color = colors.fg2, fontSize = 12.sp)
+                                    Text(
+                                        pane?.title?.ifBlank { null } ?: stringResource(R.string.terminal_title_default),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        color = colors.fg,
+                                        fontSize = 14.sp,
+                                    )
+                                    val paneMeta = listOfNotNull(
+                                        MissionProjector.formatRuntimeDisplay(pane?.runtime),
+                                        pane?.status?.status?.let { MissionProjector.formatStatusLabel(it, missionStrings) },
+                                    ).joinToString(" · ")
+                                    Text(
+                                        paneMeta,
+                                        color = colors.fg2,
+                                        fontSize = 12.sp,
+                                    )
                                 }
                             },
                             leadingIcon = {
@@ -162,7 +192,7 @@ internal fun TerminalScreen(
                                 )
                             },
                             trailingIcon = {
-                                if (sid == id) Icon(RunnerIcons.Check, "Selected", tint = colors.accent)
+                                if (sid == id) Icon(RunnerIcons.Check, stringResource(R.string.common_selected), tint = colors.accent)
                                 else if (pane != null) StatusGlyph(pane.status.status, pane.status.unread)
                             },
                             modifier = Modifier.background(if (sid == id) colors.raised else Color.Transparent),
@@ -170,27 +200,35 @@ internal fun TerminalScreen(
                         )
                     }
                     HorizontalDivider(color = colors.lineStrong)
-                    DropdownMenuItem(text = { Text("Add pane…") }, enabled = online && !busy,
+                    DropdownMenuItem(text = { Text(stringResource(R.string.terminal_add_pane_ellipsis)) }, enabled = online && !busy,
                         leadingIcon = { Icon(RunnerIcons.Plus, null) }, onClick = { panes = false; adding = true })
                 }
             }
             Box {
                 IconButton(onClick = { menu = true }) {
-                    Icon(RunnerIcons.MoreVert, "Terminal menu", Modifier.size(20.dp), tint = colors.fg)
+                    Icon(RunnerIcons.MoreVert, stringResource(R.string.terminal_menu_cd), Modifier.size(20.dp), tint = colors.fg)
                 }
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }, containerColor = colors.panel) {
-                    if (readOnly) DropdownMenuItem(text = { Text("Take control") },
+                    if (readOnly) DropdownMenuItem(text = { Text(stringResource(R.string.terminal_take_control)) },
                         onClick = { menu = false; action { controller.takeControl() } })
-                    DropdownMenuItem(text = { Text("Rename") }, enabled = online && session != null,
+                    DropdownMenuItem(text = { Text(stringResource(R.string.common_rename)) }, enabled = online && session != null,
                         onClick = { menu = false; rename = presentation.title })
                     if (overlay != TerminalOverlay.Ended) {
-                        DropdownMenuItem(text = { Text(if (overlay == null) "Stop" else "Resume") },
-                            enabled = online && session != null && !busy, onClick = {
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    if (overlay == null) stringResource(R.string.common_stop)
+                                    else stringResource(R.string.common_resume),
+                                )
+                            },
+                            enabled = online && session != null && !busy,
+                            onClick = {
                                 menu = false
                                 action { if (overlay == null) host.stopSession(id) else controller.resume() }
-                            })
+                            },
+                        )
                     }
-                    DropdownMenuItem(text = { Text("Close", color = colors.danger) }, enabled = online && session != null,
+                    DropdownMenuItem(text = { Text(stringResource(R.string.common_close), color = colors.danger) }, enabled = online && session != null,
                         onClick = {
                             menu = false
                             action { host.closeSession(id).onSuccess { router.popBack() } }
@@ -216,7 +254,7 @@ internal fun TerminalScreen(
     }
 
     if (rename != null) {
-        AlertDialog(onDismissRequest = { rename = null }, title = { Text("Rename") },
+        AlertDialog(onDismissRequest = { rename = null }, title = { Text(stringResource(R.string.common_rename)) },
             text = { OutlinedTextField(value = rename.orEmpty(), onValueChange = { rename = it }, singleLine = true) },
             confirmButton = {
                 TextButton(enabled = !rename.isNullOrBlank(), onClick = {
@@ -224,12 +262,12 @@ internal fun TerminalScreen(
                     rename = null
                     val target = if (tab == null) ActionTarget(ActionKind.Session, id) else ActionTarget(ActionKind.Tab, tab.id)
                     action { host.renameTarget(target, name) }
-                }) { Text("Save") }
-            }, dismissButton = { TextButton(onClick = { rename = null }) { Text("Cancel") } })
+                }) { Text(stringResource(R.string.common_save)) }
+            }, dismissButton = { TextButton(onClick = { rename = null }) { Text(stringResource(R.string.common_cancel)) } })
     }
     if (adding && tab != null) {
-        AlertDialog(onDismissRequest = { adding = false }, title = { Text("Add pane") },
-            text = { Text("Open a new shell alongside this pane in ${tab.name.ifBlank { presentation.title }}?") },
+        AlertDialog(onDismissRequest = { adding = false }, title = { Text(stringResource(R.string.terminal_add_pane_title)) },
+            text = { Text(stringResource(R.string.terminal_add_pane_body, tab.name.ifBlank { presentation.title })) },
             confirmButton = {
                 TextButton(onClick = {
                     adding = false
@@ -237,15 +275,24 @@ internal fun TerminalScreen(
                         runCatching {
                             val created = host.startShell(tab.project, session?.cwd).getOrThrow().session
                             val current = host.refreshOverview().getOrThrow().tabs.firstOrNull { it.id == tab.id }
-                                ?: error("Tab is no longer open")
-                            check(id in current.panes.sessionIds()) { "The original pane has closed" }
-                            host.updateTab(current, current.panes.splitWith(id, created)).getOrThrow()
+                                ?: error(currentContext.getString(R.string.terminal_tab_closed_error))
+                            check(id in current.panes.sessionIds()) {
+                                currentContext.getString(R.string.terminal_pane_closed_error)
+                            }
+                            host.updateTab(
+                                current,
+                                current.panes.splitWith(
+                                    selected = id,
+                                    shell = created,
+                                    unknownLayoutMessage = currentContext.getString(R.string.terminal_pane_unknown_layout),
+                                ),
+                            ).getOrThrow()
                             host.refreshOverview().getOrThrow()
                             switchTo(created)
                         }
                     }
-                }) { Text("New shell") }
-            }, dismissButton = { TextButton(onClick = { adding = false }) { Text("Cancel") } })
+                }) { Text(stringResource(R.string.terminal_new_shell)) }
+            }, dismissButton = { TextButton(onClick = { adding = false }) { Text(stringResource(R.string.common_cancel)) } })
     }
 }
 
@@ -266,6 +313,11 @@ internal fun TerminalPaneBody(
 ) {
     val colors = RunnerThemeTokens.colors
     val context = LocalContext.current
+    val clipboardLabel = stringResource(R.string.common_clipboard_terminal_label)
+    val terminalContentDesc = stringResource(R.string.terminal_title_default)
+    val copyActionLabel = stringResource(R.string.common_copy)
+    val pasteActionLabel = stringResource(R.string.terminal_key_paste)
+    val encodeDraftFailedMsg = stringResource(R.string.terminal_encode_draft_failed)
     val clipboard = remember { context.getSystemService<ClipboardManager>() }
     val view = remember(controller) { TerminalView(context, controller) }
     LaunchedEffect(view) { controller.revision.collect { view.refresh() } }
@@ -286,8 +338,8 @@ internal fun TerminalPaneBody(
     var opened by rememberSaveable(sessionId) { mutableStateOf(false) }
     val keyboard = WindowInsets.ime.getBottom(LocalDensity.current) > 0
 
-    LaunchedEffect(state?.clipboardText) {
-        host.consumeClipboard(sessionId)?.let { clipboard?.setPrimaryClip(ClipData.newPlainText("Terminal", it)) }
+    LaunchedEffect(state?.clipboardText, clipboardLabel) {
+        host.consumeClipboard(sessionId)?.let { clipboard?.setPrimaryClip(ClipData.newPlainText(clipboardLabel, it)) }
     }
 
     val overlay = presentation.overlay(state?.closedReason)
@@ -336,32 +388,37 @@ internal fun TerminalPaneBody(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 val label = when (owner) {
-                    Controller.Desktop -> "Desktop has control"
-                    is Controller.Browser -> "${owner.name} has control"
-                    else -> "Read only"
+                    Controller.Desktop -> stringResource(R.string.terminal_desktop_has_control)
+                    is Controller.Browser -> stringResource(R.string.terminal_browser_has_control, owner.name)
+                    else -> stringResource(R.string.terminal_read_only)
                 }
                 val message = when {
-                    connection is HostConnectionState.Connecting -> "Connecting…"
-                    !online -> "Disconnected"
+                    connection is HostConnectionState.Connecting -> stringResource(R.string.conn_connecting)
+                    !online -> stringResource(R.string.conn_disconnected)
                     else -> failure ?: label
                 }
                 Text(
                     message,
                     Modifier.weight(1f).padding(vertical = 8.dp),
-                    color = colors.warn,
+                    color = colors.warnText,
                     fontSize = 13.sp,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (connection.canReconnectTerminal()) TextButton(onClick = onReconnect) { Text("Reconnect") }
-                if (readOnly) TextButton(onClick = { onAction { controller.takeControl() } }) { Text("Take control") }
+                if (connection.canReconnectTerminal()) TextButton(onClick = onReconnect) { Text(stringResource(R.string.conn_reconnect)) }
+                if (readOnly) TextButton(onClick = { onAction { controller.takeControl() } }) { Text(stringResource(R.string.terminal_take_control)) }
                 if (online && failure != null) {
                     TextButton(
                         onClick = {
                             controller.error.value = null
                             if (overlay == null) controller.attach()
                         },
-                    ) { Text(if (state?.attached == true) "Dismiss" else "Retry") }
+                    ) {
+                        Text(
+                            if (state?.attached == true) stringResource(R.string.common_dismiss)
+                            else stringResource(R.string.common_retry),
+                        )
+                    }
                 }
             }
         }
@@ -371,6 +428,10 @@ internal fun TerminalPaneBody(
                     factory = { view },
                     modifier = Modifier.fillMaxSize(),
                     update = {
+                        it.contentDescription = terminalContentDesc
+                        it.clipboardLabel = clipboardLabel
+                        it.copyLabel = copyActionLabel
+                        it.pasteLabel = pasteActionLabel
                         it.canAttach = state != null && sessionPresent && online && overlay == null && failure == null
                         it.onTap = { view.keyboard(true) }
                         it.onKey = { key, mods -> controller.send(controller.engine.key(key, mods or takeModifiers())) }
@@ -406,7 +467,7 @@ internal fun TerminalPaneBody(
                         controller.send(paste + enter, text)
                         draft = false
                     } else {
-                        controller.error.value = "Could not encode draft"
+                        controller.error.value = encodeDraftFailedMsg
                     }
                 },
             )
@@ -414,7 +475,7 @@ internal fun TerminalPaneBody(
             if (presentation.status == Status.NeedsYou && overlay == null) {
                 HorizontalDivider(color = colors.line)
                 Text(
-                    text = "↑ ↓ choose option, return answers.",
+                    text = stringResource(R.string.terminal_needs_you_hint),
                     color = colors.fg2,
                     fontSize = 12.sp,
                     modifier = Modifier
@@ -488,14 +549,26 @@ private fun EndedCard(overlay: TerminalOverlay, enabled: Boolean, onBack: () -> 
             Column(Modifier.verticalScroll(rememberScrollState()).padding(20.dp),
                 horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Icon(RunnerIcons.StopSquare, null, tint = colors.fg2)
-                Text(if (stopped) "Chat stopped" else "Session ended", color = colors.fg, fontWeight = FontWeight.SemiBold)
-                Text(if (stopped) "The conversation is preserved. Resume to pick up where you left off."
-                    else "This terminal has exited.", color = colors.fg2, fontSize = 14.sp,
-                    textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+                Text(
+                    if (stopped) stringResource(R.string.terminal_chat_stopped_title)
+                    else stringResource(R.string.terminal_session_ended_title),
+                    color = colors.fg,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    if (stopped) stringResource(R.string.terminal_chat_stopped_body)
+                    else stringResource(R.string.terminal_session_ended_body),
+                    color = colors.fg2,
+                    fontSize = 14.sp,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                )
                 Button(onClick = if (stopped) onResume else onBack, enabled = !stopped || enabled,
                     colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.accentInk)) {
-                    if (stopped) Icon(RunnerIcons.Play, null, Modifier.size(16.dp))
-                    Text(if (stopped) " Resume" else "Back")
+                    if (stopped) {
+                        Icon(RunnerIcons.Play, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                    }
+                    Text(if (stopped) stringResource(R.string.common_resume) else stringResource(R.string.common_back))
                 }
             }
         }

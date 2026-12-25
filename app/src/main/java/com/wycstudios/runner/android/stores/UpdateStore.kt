@@ -27,6 +27,19 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.Locale
 
+enum class UpdateFailureKind {
+    NotCached,
+    OpenInstallerFailed,
+    OfflineOrRateLimited,
+    HttpError,
+    InvalidMetadata,
+    ChecksumMismatch,
+    CheckUntrustedRedirect,
+    DownloadUntrustedRedirect,
+    CachedFileUnavailable,
+    NetworkInterrupted,
+}
+
 sealed class UpdateStage {
     data object UpToDate : UpdateStage()
     data object Checking : UpdateStage()
@@ -45,6 +58,8 @@ sealed class UpdateStage {
     data class Failed(
         val message: String,
         val failedRelease: ReleaseUpdate? = null,
+        val failureKind: UpdateFailureKind? = null,
+        val httpStatusCode: Int? = null,
     ) : UpdateStage()
 }
 
@@ -382,6 +397,7 @@ class UpdateStore(
                     UpdateStage.Failed(
                         message = "Downloaded update is no longer cached",
                         failedRelease = ready.release,
+                        failureKind = UpdateFailureKind.NotCached,
                     ),
                     clearPendingInstall = true,
                 )
@@ -420,6 +436,7 @@ class UpdateStore(
                             UpdateStage.Failed(
                                 message = "Couldn't open Android package installer",
                                 failedRelease = ready.release,
+                                failureKind = UpdateFailureKind.OpenInstallerFailed,
                             ),
                             clearPendingInstall = true,
                         )
@@ -453,7 +470,8 @@ class UpdateStore(
         try {
             val responseResult = httpClient.getLatestReleaseJson(url = releaseApiUrl, userAgent = userAgent)
             val response = responseResult.getOrElse { err ->
-                handleCheckFailure(manual = manual, generation = generation, message = checkFailureMessage(err))
+                val (kind, msg) = checkFailure(err)
+                handleCheckFailure(manual = manual, generation = generation, message = msg, failureKind = kind)
                 return
             }
 
@@ -466,6 +484,7 @@ class UpdateStore(
                         manual = manual,
                         generation = generation,
                         message = "Couldn't reach GitHub · Offline or rate-limited",
+                        failureKind = UpdateFailureKind.OfflineOrRateLimited,
                     )
                 }
                 is UpdateHttpResponse.HttpError -> {
@@ -473,6 +492,8 @@ class UpdateStore(
                         manual = manual,
                         generation = generation,
                         message = "Couldn't reach GitHub · HTTP ${response.statusCode}",
+                        failureKind = UpdateFailureKind.HttpError,
+                        httpStatusCode = response.statusCode,
                     )
                 }
                 is UpdateHttpResponse.Success -> {
@@ -484,6 +505,7 @@ class UpdateStore(
                             manual = manual,
                             generation = generation,
                             message = "Couldn't read GitHub release metadata",
+                            failureKind = UpdateFailureKind.InvalidMetadata,
                         )
                         return
                     }
@@ -501,7 +523,8 @@ class UpdateStore(
             clearActiveJobIfCurrent(generation)
             throw err
         } catch (err: Throwable) {
-            handleCheckFailure(manual = manual, generation = generation, message = checkFailureMessage(err))
+            val (kind, msg) = checkFailure(err)
+            handleCheckFailure(manual = manual, generation = generation, message = msg, failureKind = kind)
         }
     }
 
@@ -518,14 +541,25 @@ class UpdateStore(
         }
     }
 
-    private fun handleCheckFailure(manual: Boolean, generation: Long, message: String) {
+    private fun handleCheckFailure(
+        manual: Boolean,
+        generation: Long,
+        message: String,
+        failureKind: UpdateFailureKind? = null,
+        httpStatusCode: Int? = null,
+    ) {
         if (manual) {
             synchronized(stateLock) {
                 if (activeGeneration != generation) return
                 activeJob = null
                 activeCheckIsManual = false
                 publishStageLocked(
-                    UpdateStage.Failed(message = message, failedRelease = null),
+                    UpdateStage.Failed(
+                        message = message,
+                        failedRelease = null,
+                        failureKind = failureKind,
+                        httpStatusCode = httpStatusCode,
+                    ),
                     clearPendingInstall = true,
                 )
             }
@@ -567,12 +601,14 @@ class UpdateStore(
             }
 
             downloadResult.getOrElse { err ->
+                val (kind, msg) = downloadFailure(err)
                 failDownload(
                     generation = generation,
                     release = release,
                     partFile = partFile,
                     apkFile = apkFile,
-                    message = downloadFailureMessage(err),
+                    message = msg,
+                    failureKind = kind,
                 )
                 return
             }
@@ -612,12 +648,14 @@ class UpdateStore(
                 userAgent = userAgent,
                 maxBytes = UpdateHttpClient.MAX_CHECKSUMS_BYTES,
             ).getOrElse { err ->
+                val (kind, msg) = downloadFailure(err)
                 failDownload(
                     generation = generation,
                     release = release,
                     partFile = partFile,
                     apkFile = apkFile,
-                    message = downloadFailureMessage(err),
+                    message = msg,
+                    failureKind = kind,
                 )
                 return
             }
@@ -636,6 +674,7 @@ class UpdateStore(
                     partFile = partFile,
                     apkFile = apkFile,
                     message = "Download failed · Checksum mismatch",
+                    failureKind = UpdateFailureKind.ChecksumMismatch,
                 )
                 return
             }
@@ -666,12 +705,14 @@ class UpdateStore(
             clearActiveJobIfCurrent(generation)
             throw err
         } catch (err: Throwable) {
+            val (kind, msg) = downloadFailure(err)
             failDownload(
                 generation = generation,
                 release = release,
                 partFile = partFile,
                 apkFile = apkFile,
-                message = downloadFailureMessage(err),
+                message = msg,
+                failureKind = kind,
             )
         }
     }
@@ -682,6 +723,7 @@ class UpdateStore(
         partFile: File,
         apkFile: File,
         message: String,
+        failureKind: UpdateFailureKind? = null,
     ) {
         runCatching { partFile.delete() }
         synchronized(stateLock) {
@@ -696,6 +738,7 @@ class UpdateStore(
                 UpdateStage.Failed(
                     message = message,
                     failedRelease = release,
+                    failureKind = failureKind,
                 ),
                 clearPendingInstall = true,
             )
@@ -910,15 +953,15 @@ class UpdateStore(
         publishedAt = publishedAt,
     )
 
-    private fun checkFailureMessage(err: Throwable): String = when (err) {
-        is SecurityException -> "Couldn't reach GitHub · Untrusted redirect"
-        else -> "Couldn't reach GitHub · Offline or rate-limited"
+    private fun checkFailure(err: Throwable): Pair<UpdateFailureKind, String> = when (err) {
+        is SecurityException -> UpdateFailureKind.CheckUntrustedRedirect to "Couldn't reach GitHub · Untrusted redirect"
+        else -> UpdateFailureKind.OfflineOrRateLimited to "Couldn't reach GitHub · Offline or rate-limited"
     }
 
-    private fun downloadFailureMessage(err: Throwable): String = when (err) {
-        is SecurityException -> "Download failed · Untrusted redirect"
-        is FileNotFoundException -> "Download failed · Cached file unavailable"
-        else -> "Download failed · Network lost or interrupted"
+    private fun downloadFailure(err: Throwable): Pair<UpdateFailureKind, String> = when (err) {
+        is SecurityException -> UpdateFailureKind.DownloadUntrustedRedirect to "Download failed · Untrusted redirect"
+        is FileNotFoundException -> UpdateFailureKind.CachedFileUnavailable to "Download failed · Cached file unavailable"
+        else -> UpdateFailureKind.NetworkInterrupted to "Download failed · Network lost or interrupted"
     }
 
     companion object {

@@ -4,6 +4,8 @@ import com.wycstudios.runner.android.models.Account
 import com.wycstudios.runner.android.models.DirectEndpoint
 import com.wycstudios.runner.android.models.DirectEndpointTestResult
 import com.wycstudios.runner.android.models.Fingerprint
+import com.wycstudios.runner.android.models.OriginValidationError
+import com.wycstudios.runner.android.models.OriginValidationException
 import com.wycstudios.runner.android.models.PairingLink
 import com.wycstudios.runner.android.models.RELAY_CLIENT_SUBPROTOCOL
 import com.wycstudios.runner.android.models.RouteKind
@@ -140,7 +142,10 @@ class ReviewRegressionTest {
                 relayHostId = "999",
                 origin = "https://evil.example",
             )
-            assertTrue(hosts.pairWithLink(evilRelayOnly).isFailure)
+            val evilRelayResult = hosts.pairWithLink(evilRelayOnly)
+            assertTrue(evilRelayResult.isFailure)
+            val originErr = evilRelayResult.exceptionOrNull() as? OriginValidationException
+            assertEquals(OriginValidationError.RelayOriginMismatch, originErr?.error)
             assertTrue("Must not dial attacker origin", dialed.isEmpty())
 
             // 2. Link with attacker relay origin + LAN skips evil Relay and dials LAN only.

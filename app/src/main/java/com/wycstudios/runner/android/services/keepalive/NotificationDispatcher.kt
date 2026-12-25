@@ -8,6 +8,7 @@ import androidx.core.app.NotificationManagerCompat
 import com.wycstudios.runner.android.R
 import com.wycstudios.runner.android.stores.Hosts
 import com.wycstudios.runner.android.stores.PreferencesStore
+import com.wycstudios.runner.android.ui.i18n.AppLocale
 import com.wycstudios.runner.android.ui.navigation.AppRouter
 import com.wycstudios.runner.android.ui.navigation.Destination
 import kotlinx.coroutines.CoroutineScope
@@ -64,8 +65,25 @@ class NotificationDispatcher(
         _mutedHosts.value = engine.mutedHostFingerprints()
     }
 
+    fun onLocaleChanged() {
+        NotificationChannels.ensureCreated(localizedContext())
+    }
+
+    private fun localizedContext(): Context =
+        AppLocale.localizedContext(context, preferencesStore.current.appLanguage)
+
     fun start() {
-        NotificationChannels.ensureCreated(context)
+        NotificationChannels.ensureCreated(localizedContext())
+
+        // Refresh localized notification channel titles/descriptions when in-app language changes.
+        scope.launch {
+            preferencesStore.preferences
+                .map { it.appLanguage }
+                .distinctUntilChanged()
+                .collect { lang ->
+                    NotificationChannels.ensureCreated(AppLocale.localizedContext(context, lang))
+                }
+        }
 
         // Clear matching shade notifications whenever the user actively views a session or mission.
         scope.launch {
@@ -103,14 +121,16 @@ class NotificationDispatcher(
                 .collect { (fp, overview) ->
                     if (overview == null) return@collect
                     val hostName = hosts.computers.value.firstOrNull { it.fingerprint == fp }?.name ?: fp
+                    val localizedCtx = localizedContext()
                     val events = engine.onOverview(
                         hostFingerprint = fp,
                         hostName = hostName,
                         overview = overview,
                         prefs = preferencesStore.current,
                         foreground = currentForegroundView(),
+                        strings = NotificationStrings.fromContext(localizedCtx),
                     )
-                    events.forEach(::dispatchNotification)
+                    events.forEach { dispatchNotification(it, localizedCtx) }
                 }
         }
 
@@ -128,6 +148,7 @@ class NotificationDispatcher(
                     val store = hosts.hostStoreFor(fp)
                     val mission = store.overview.value?.missions?.firstOrNull { it.id == appended.mission }
                     val hostName = hosts.computers.value.firstOrNull { it.fingerprint == fp }?.name ?: fp
+                    val localizedCtx = localizedContext()
                     val events = engine.onFeedAppended(
                         hostFingerprint = fp,
                         hostName = hostName,
@@ -135,16 +156,17 @@ class NotificationDispatcher(
                         appended = appended,
                         prefs = preferencesStore.current,
                         foreground = currentForegroundView(),
+                        strings = NotificationStrings.fromContext(localizedCtx),
                     )
-                    events.forEach(::dispatchNotification)
+                    events.forEach { dispatchNotification(it, localizedCtx) }
                 }
         }
     }
 
     @SuppressLint("MissingPermission")
-    private fun dispatchNotification(event: LocalNotificationEvent) {
+    private fun dispatchNotification(event: LocalNotificationEvent, localizedCtx: Context) {
         if (!SystemNotificationHelpers.hasNotificationPermission(context)) return
-        NotificationChannels.ensureCreated(context)
+        NotificationChannels.ensureCreated(localizedCtx)
 
         val deepLinkIntent = NotificationDeepLink.toIntent(
             context = context,
@@ -163,7 +185,7 @@ class NotificationDispatcher(
             notificationId = event.notificationId,
         )
 
-        val notification = NotificationCompat.Builder(context, event.channelId)
+        val notification = NotificationCompat.Builder(localizedCtx, event.channelId)
             .setSmallIcon(R.drawable.ic_stat_runner)
             .setSubText(event.categoryLabel)
             .setContentTitle(event.title)
@@ -174,7 +196,7 @@ class NotificationDispatcher(
             .setAutoCancel(true)
             .setContentIntent(contentPending)
             .addAction(0, event.primaryActionLabel, contentPending)
-            .addAction(0, "Mute host", mutePending)
+            .addAction(0, localizedCtx.getString(R.string.notif_action_mute_host), mutePending)
             .build()
 
         runCatching {

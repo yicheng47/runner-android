@@ -1,6 +1,7 @@
 package com.wycstudios.runner.android.ui.theme
 
 import androidx.compose.ui.graphics.compositeOver
+import com.wycstudios.runner.android.stores.AppLanguage
 import com.wycstudios.runner.android.stores.AppPreferences
 import com.wycstudios.runner.android.stores.CachedUpdateRelease
 import com.wycstudios.runner.android.stores.PreferencesStore
@@ -8,6 +9,9 @@ import com.wycstudios.runner.android.stores.TerminalCursorStyle
 import com.wycstudios.runner.android.stores.TerminalTypingMode
 import com.wycstudios.runner.android.ui.components.AvatarHue
 import com.wycstudios.runner.android.ui.components.PixelAvatarSpec
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -276,5 +280,45 @@ class ThemeAndPreferencesTest {
         assertEquals(dark.accent, dark.accentButtonBg)
         assertEquals(dark.accent, dark.accentText)
         assertEquals(dark.danger, dark.dangerText)
+    }
+
+    @Test
+    fun appLanguagePersistsAndDecodesBackwardAndForwardCompatibly() {
+        // Older preferences.json without appLanguage defaults cleanly to System while keeping other fields.
+        val legacyDir = tempFolder.newFolder("legacy-language-prefs")
+        File(legacyDir, PreferencesStore.FILE_NAME).writeText(
+            """{"deviceName":"Pixel 9","appearanceMode":"dark","uiTextSizeSp":18}""",
+        )
+        val legacyStore = PreferencesStore(legacyDir, defaultDeviceName = "Android")
+        assertEquals(AppLanguage.System, legacyStore.current.appLanguage)
+        assertEquals("Pixel 9", legacyStore.current.deviceName)
+        assertEquals(AppearanceMode.Dark, legacyStore.current.appearanceMode)
+        assertEquals(18, legacyStore.current.uiTextSizeSp)
+
+        // Round-trip SimplifiedChinese -> English -> System and confirm wire serialization values.
+        legacyStore.setAppLanguage(AppLanguage.SimplifiedChinese)
+        val rawZh = Json.parseToJsonElement(File(legacyDir, PreferencesStore.FILE_NAME).readText()).jsonObject
+        assertEquals("zh-Hans", rawZh["appLanguage"]?.jsonPrimitive?.content)
+        assertEquals(AppLanguage.SimplifiedChinese, PreferencesStore(legacyDir, defaultDeviceName = "Android").current.appLanguage)
+
+        legacyStore.setAppLanguage(AppLanguage.English)
+        val rawEn = Json.parseToJsonElement(File(legacyDir, PreferencesStore.FILE_NAME).readText()).jsonObject
+        assertEquals("en", rawEn["appLanguage"]?.jsonPrimitive?.content)
+        assertEquals(AppLanguage.English, PreferencesStore(legacyDir, defaultDeviceName = "Android").current.appLanguage)
+
+        legacyStore.setAppLanguage(AppLanguage.System)
+        val rawSys = Json.parseToJsonElement(File(legacyDir, PreferencesStore.FILE_NAME).readText()).jsonObject
+        assertEquals("system", rawSys["appLanguage"]?.jsonPrimitive?.content)
+        assertEquals(AppLanguage.System, PreferencesStore(legacyDir, defaultDeviceName = "Android").current.appLanguage)
+
+        // Unsupported / future appLanguage wire value falls back to System without wiping other preferences.
+        val unknownDir = tempFolder.newFolder("unknown-language-prefs")
+        File(unknownDir, PreferencesStore.FILE_NAME).writeText(
+            """{"deviceName":"Fold 8","appLanguage":"zh-Hant","uiTextSizeSp":19}""",
+        )
+        val unknownLoaded = PreferencesStore(unknownDir, defaultDeviceName = "Android").current
+        assertEquals(AppLanguage.System, unknownLoaded.appLanguage)
+        assertEquals("Fold 8", unknownLoaded.deviceName)
+        assertEquals(19, unknownLoaded.uiTextSizeSp)
     }
 }

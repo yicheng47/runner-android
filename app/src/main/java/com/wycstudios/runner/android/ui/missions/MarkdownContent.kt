@@ -33,6 +33,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
@@ -46,6 +48,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.wycstudios.runner.android.R
 import com.wycstudios.runner.android.ui.components.RunnerIcons
 import com.wycstudios.runner.android.ui.onboarding.ExternalLinks
 import com.wycstudios.runner.android.ui.theme.RunnerColors
@@ -62,6 +65,7 @@ fun MarkdownContent(
     val blocks = remember(markdown) { MarkdownParser.parse(markdown) }
     val colors = RunnerThemeTokens.colors
     val context = LocalContext.current
+    val resources = LocalResources.current
 
     SelectionContainer {
         Column(
@@ -75,7 +79,13 @@ fun MarkdownContent(
                     baseTextStyle = baseTextStyle,
                     textColor = textColor,
                     onOpenLink = { url -> ExternalLinks.openInCustomTab(context, url) },
-                    onCopyCode = { code -> ExternalLinks.copyToClipboard(context, "Code", code) },
+                    onCopyCode = { code ->
+                        ExternalLinks.copyToClipboard(
+                            context,
+                            resources.getString(R.string.common_clipboard_code_label),
+                            code,
+                        )
+                    },
                 )
             }
         }
@@ -254,7 +264,7 @@ private fun FencedCodeBlockCard(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = language?.ifBlank { null } ?: "code",
+                text = language?.ifBlank { null } ?: stringResource(R.string.common_code_label),
                 style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
                 color = colors.fg3,
             )
@@ -271,12 +281,12 @@ private fun FencedCodeBlockCard(
             ) {
                 Icon(
                     imageVector = if (copied) RunnerIcons.Check else RunnerIcons.Copy,
-                    contentDescription = "Copy code",
+                    contentDescription = stringResource(R.string.common_copy_code),
                     tint = if (copied) colors.accent else colors.fg2,
                     modifier = Modifier.size(13.dp),
                 )
                 Text(
-                    text = if (copied) "Copied" else "Copy",
+                    text = if (copied) stringResource(R.string.common_copied) else stringResource(R.string.common_copy),
                     style = MaterialTheme.typography.labelMedium,
                     color = if (copied) colors.accent else colors.fg2,
                 )

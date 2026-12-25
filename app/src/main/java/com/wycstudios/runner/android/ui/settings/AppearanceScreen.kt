@@ -35,9 +35,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.wycstudios.runner.android.R
 import com.wycstudios.runner.android.stores.AppPreferences
 import com.wycstudios.runner.android.stores.PreferencesStore
 import com.wycstudios.runner.android.ui.components.RoleAvatar
@@ -68,7 +70,7 @@ fun AppearanceScreen(
     )
 
     Column(modifier = Modifier.fillMaxSize()) {
-        RunnerTopBar(title = "Appearance", onBack = onBack)
+        RunnerTopBar(title = stringResource(R.string.settings_appearance_title), onBack = onBack)
 
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
@@ -77,7 +79,7 @@ fun AppearanceScreen(
         ) {
             item(key = "mode_section") {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    RunnerSectionLabel(text = "Mode")
+                    RunnerSectionLabel(text = stringResource(R.string.appearance_mode_section))
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -88,21 +90,21 @@ fun AppearanceScreen(
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         ModeSegmentButton(
-                            label = "Auto",
+                            label = stringResource(R.string.appearance_mode_auto),
                             icon = RunnerIcons.Smartphone,
                             selected = prefs.appearanceMode == AppearanceMode.Auto,
                             onClick = { preferencesStore.setAppearanceMode(AppearanceMode.Auto) },
                             modifier = Modifier.weight(1f),
                         )
                         ModeSegmentButton(
-                            label = "Light",
+                            label = stringResource(R.string.appearance_mode_light),
                             icon = RunnerIcons.Sun,
                             selected = prefs.appearanceMode == AppearanceMode.Light,
                             onClick = { preferencesStore.setAppearanceMode(AppearanceMode.Light) },
                             modifier = Modifier.weight(1f),
                         )
                         ModeSegmentButton(
-                            label = "Dark",
+                            label = stringResource(R.string.appearance_mode_dark),
                             icon = RunnerIcons.Moon,
                             selected = prefs.appearanceMode == AppearanceMode.Dark,
                             onClick = { preferencesStore.setAppearanceMode(AppearanceMode.Dark) },
@@ -110,7 +112,7 @@ fun AppearanceScreen(
                         )
                     }
                     Text(
-                        text = "Auto follows Android system theme.",
+                        text = stringResource(R.string.appearance_mode_auto_hint),
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.fg3,
                         modifier = Modifier.padding(horizontal = 4.dp),
@@ -121,7 +123,7 @@ fun AppearanceScreen(
             item(key = "light_themes") {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     ThemeCarouselHeader(
-                        title = "Light mode theme",
+                        title = stringResource(R.string.appearance_light_theme),
                         activeNow = resolved.isLight,
                     )
                     LazyRow(
@@ -141,7 +143,7 @@ fun AppearanceScreen(
             item(key = "dark_themes") {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     ThemeCarouselHeader(
-                        title = "Dark mode theme",
+                        title = stringResource(R.string.appearance_dark_theme),
                         activeNow = !resolved.isLight,
                     )
                     LazyRow(
@@ -160,7 +162,7 @@ fun AppearanceScreen(
 
             item(key = "text_size") {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    RunnerSectionLabel(text = "Text size")
+                    RunnerSectionLabel(text = stringResource(R.string.appearance_text_size_section))
                     RunnerCard {
                         Row(
                             modifier = Modifier
@@ -177,7 +179,7 @@ fun AppearanceScreen(
                                     color = colors.accent,
                                 )
                                 Text(
-                                    text = "Tests pass on compact and foldable screens. Handing off the diff for review.",
+                                    text = stringResource(R.string.appearance_preview_sample),
                                     fontSize = prefs.uiTextSizeSp.sp,
                                     lineHeight = (prefs.uiTextSizeSp + 5).sp,
                                     color = colors.fg,
@@ -198,14 +200,14 @@ fun AppearanceScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
                                 Text(
-                                    text = "UI text size",
+                                    text = stringResource(R.string.appearance_ui_text_size),
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = colors.fg,
                                 )
                                 val label = if (prefs.uiTextSizeSp == AppPreferences.DEFAULT_UI_TEXT_SIZE_SP) {
-                                    "Default · ${prefs.uiTextSizeSp} sp"
+                                    stringResource(R.string.appearance_default_sp, prefs.uiTextSizeSp)
                                 } else {
-                                    "${prefs.uiTextSizeSp} sp"
+                                    stringResource(R.string.common_sp, prefs.uiTextSizeSp)
                                 }
                                 Text(
                                     text = label,
@@ -315,7 +317,7 @@ private fun ThemeCarouselHeader(
                         .background(colors.accent),
                 )
                 Text(
-                    text = "Active now",
+                    text = stringResource(R.string.appearance_active_now),
                     style = MaterialTheme.typography.labelSmall,
                     color = colors.accent,
                 )
@@ -448,7 +450,7 @@ private fun ThemePreviewCard(
             if (selected) {
                 Icon(
                     imageVector = RunnerIcons.Check,
-                    contentDescription = "Selected",
+                    contentDescription = stringResource(R.string.common_selected),
                     tint = colors.accent,
                     modifier = Modifier.size(15.dp),
                 )

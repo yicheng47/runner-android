@@ -63,6 +63,8 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.font.FontWeight
@@ -70,6 +72,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
+import com.wycstudios.runner.android.R
 import com.wycstudios.runner.android.models.Computer
 import com.wycstudios.runner.android.models.RouteKind
 import com.wycstudios.runner.android.models.companion.Catalog
@@ -91,6 +94,8 @@ import com.wycstudios.runner.android.ui.components.RunnerStatusBanner
 import com.wycstudios.runner.android.ui.components.RuntimeMark
 import com.wycstudios.runner.android.ui.components.StatusGlyph
 import com.wycstudios.runner.android.ui.components.platformIcon
+import com.wycstudios.runner.android.ui.i18n.LocalValidationMessages
+import com.wycstudios.runner.android.ui.i18n.LocalValidationStrings
 import com.wycstudios.runner.android.ui.navigation.AppNavState
 import com.wycstudios.runner.android.ui.navigation.AppRouter
 import com.wycstudios.runner.android.ui.navigation.CreateSheetDraft
@@ -111,6 +116,16 @@ fun SessionsScreen(
 ) {
     val colors = RunnerThemeTokens.colors
     val context = LocalContext.current
+    val resources = LocalResources.current
+    val validationStrings = remember(resources) { LocalValidationStrings.fromResources(resources) }
+    val resolvedDeepLinkError = navState.deepLinkError?.let { raw ->
+        LocalValidationMessages.resolvePairingError(
+            error = navState.deepLinkErrorKind,
+            rawMessage = raw,
+            fallback = raw,
+            strings = validationStrings,
+        )
+    }
     val scope = rememberCoroutineScope()
     val computers by hosts.computers.collectAsState()
     val openHostFp by hosts.openSessionsHost.collectAsState()
@@ -190,7 +205,7 @@ fun SessionsScreen(
                 UnpairedGuideContent(
                     directoryUnavailable = sessions.directoryUnavailable,
                     onRetryDirectory = { hosts.requestSyncAccountHosts() },
-                    deepLinkError = navState.deepLinkError,
+                    deepLinkError = resolvedDeepLinkError,
                     onDismissError = { router.clearDeepLinkError() },
                     onScanQr = { router.navigate(Destination.QrScanner()) },
                     onSignIn = { router.navigate(Destination.HubSignIn) },
@@ -203,7 +218,7 @@ fun SessionsScreen(
                     onCancel = { router.closeSearch() },
                 )
                 SearchResultsList(
-                    hostName = activeComputer?.name ?: "Computer",
+                    hostName = activeComputer?.name ?: stringResource(R.string.common_computer_fallback),
                     overview = overview,
                     query = navState.searchQuery,
                     onOpenSession = { tabRow ->
@@ -282,14 +297,14 @@ fun SessionsScreen(
                         item(key = "loading_sessions") { SessionsLoadingList() }
                         return@LazyColumn
                     }
-                    if (navState.deepLinkError != null) {
+                    if (resolvedDeepLinkError != null) {
                         item(key = "deeplink_err") {
                             RunnerStatusBanner(
-                                title = "Pairing link error",
-                                body = navState.deepLinkError,
+                                title = stringResource(R.string.pairing_link_error_title),
+                                body = resolvedDeepLinkError,
                                 tone = BannerTone.Danger,
                                 icon = RunnerIcons.AlertTriangle,
-                                secondaryActionLabel = "Dismiss",
+                                secondaryActionLabel = stringResource(R.string.common_dismiss),
                                 onSecondaryAction = { router.clearDeepLinkError() },
                             )
                         }
@@ -298,11 +313,11 @@ fun SessionsScreen(
                     if (actionFeedback != null) {
                         item(key = "action_feedback") {
                             RunnerStatusBanner(
-                                title = "Action failed",
+                                title = stringResource(R.string.common_action_failed),
                                 body = actionFeedback!!,
                                 tone = BannerTone.Warning,
                                 icon = RunnerIcons.AlertTriangle,
-                                secondaryActionLabel = "Dismiss",
+                                secondaryActionLabel = stringResource(R.string.common_dismiss),
                                 onSecondaryAction = { actionFeedback = null },
                             )
                         }
@@ -315,15 +330,19 @@ fun SessionsScreen(
                                 val settingsFallback = askedLanPermission && !LocalNetworkPermission.shouldShowRationale(context)
                                 val hasFallback = LocalNetworkPermission.hasNonLanFallback(activeComputer, isSignedIn)
                                 RunnerStatusBanner(
-                                    title = "Local network permission needed for LAN",
+                                    title = stringResource(R.string.perm_lan_needed_sessions_title),
                                     body = if (hasFallback) {
-                                        "Grant Local network permission to connect to ${activeComputer.name} over LAN. Tailscale and Relay routes remain usable."
+                                        stringResource(R.string.perm_lan_needed_sessions_fallback_body, activeComputer.name)
                                     } else {
-                                        "Grant Local network permission on Android so Runner can connect to ${activeComputer.name} over LAN."
+                                        stringResource(R.string.perm_lan_needed_sessions_only_body, activeComputer.name)
                                     },
                                     tone = BannerTone.Warning,
                                     icon = RunnerIcons.WifiOff,
-                                    primaryActionLabel = if (settingsFallback) "Open app settings" else "Allow local network",
+                                    primaryActionLabel = if (settingsFallback) {
+                                        stringResource(R.string.perm_open_app_settings)
+                                    } else {
+                                        stringResource(R.string.perm_allow_local_network)
+                                    },
                                     onPrimaryAction = {
                                         if (settingsFallback) {
                                             LocalNetworkPermission.openAppSettings(context)
@@ -331,7 +350,7 @@ fun SessionsScreen(
                                             lanPermissionLauncher.launch(LocalNetworkPermission.PERMISSION)
                                         }
                                     },
-                                    secondaryActionLabel = "Edit routes",
+                                    secondaryActionLabel = stringResource(R.string.sessions_banner_edit_routes),
                                     onSecondaryAction = {
                                         router.navigate(Destination.ComputerDetail(activeComputer.fingerprint))
                                     },
@@ -383,7 +402,7 @@ fun SessionsScreen(
                                 val proj = SessionsProjector.projectProjects(ov, navState.collapsedProjects)
                                 if (proj.pinned.isNotEmpty()) {
                                     item(key = "hdr_pinned") {
-                                        SectionHeaderRow(title = "PINNED")
+                                        SectionHeaderRow(title = stringResource(R.string.sessions_section_pinned))
                                     }
                                     items(proj.pinned, key = { "pin_${it.key}" }) { row ->
                                         SessionRowBlock(
@@ -407,7 +426,7 @@ fun SessionsScreen(
 
                                 if (proj.projects.isNotEmpty()) {
                                     item(key = "hdr_projects") {
-                                        SectionHeaderRow(title = "PROJECTS")
+                                        SectionHeaderRow(title = stringResource(R.string.sessions_section_projects))
                                     }
                                     for (group in proj.projects) {
                                         item(key = "proj_hdr_${group.id}") {
@@ -443,7 +462,7 @@ fun SessionsScreen(
 
                                 if (proj.recents.isNotEmpty()) {
                                     item(key = "hdr_recents") {
-                                        SectionHeaderRow(title = "RECENTS", count = proj.recents.size)
+                                        SectionHeaderRow(title = stringResource(R.string.sessions_section_recents), count = proj.recents.size)
                                     }
                                     items(proj.recents, key = { "recent_${it.key}" }) { row ->
                                         SessionRowBlock(
@@ -485,7 +504,7 @@ fun SessionsScreen(
                                 val activeProj = SessionsProjector.projectActive(ov)
                                 if (activeProj.pinned.isNotEmpty()) {
                                     item(key = "hdr_active_pinned") {
-                                        SectionHeaderRow(title = "PINNED")
+                                        SectionHeaderRow(title = stringResource(R.string.sessions_section_pinned))
                                     }
                                     items(activeProj.pinned, key = { "act_pin_${it.key}" }) { row ->
                                         SessionRowBlock(
@@ -508,7 +527,7 @@ fun SessionsScreen(
                                 }
                                 if (activeProj.active.isNotEmpty()) {
                                     item(key = "hdr_active") {
-                                        SectionHeaderRow(title = "ACTIVE", count = activeProj.active.size)
+                                        SectionHeaderRow(title = stringResource(R.string.sessions_section_active), count = activeProj.active.size)
                                     }
                                     items(activeProj.active, key = { "act_${it.key}" }) { row ->
                                         SessionRowBlock(
@@ -531,7 +550,7 @@ fun SessionsScreen(
                                 }
                                 if (activeProj.terminals.isNotEmpty()) {
                                     item(key = "hdr_terminals") {
-                                        SectionHeaderRow(title = "TERMINALS", count = activeProj.terminals.size)
+                                        SectionHeaderRow(title = stringResource(R.string.sessions_section_terminals), count = activeProj.terminals.size)
                                     }
                                     items(activeProj.terminals, key = { "term_${it.key}" }) { row ->
                                         SessionRowBlock(
@@ -552,7 +571,10 @@ fun SessionsScreen(
                                 if (activeProj.pinned.isEmpty() && activeProj.active.isEmpty() && activeProj.terminals.isEmpty()) {
                                     item(key = "empty_active") {
                                         Text(
-                                            text = "No active sessions on ${activeComputer?.name ?: "this computer"}.",
+                                            text = stringResource(
+                                                R.string.sessions_no_active,
+                                                activeComputer?.name ?: stringResource(R.string.common_this_computer),
+                                            ),
                                             style = MaterialTheme.typography.bodyMedium,
                                             color = colors.fg2,
                                             modifier = Modifier.padding(vertical = 28.dp, horizontal = 8.dp),
@@ -565,7 +587,7 @@ fun SessionsScreen(
                         SessionsView.Crews -> {
                             item(key = "crews_filter") {
                                 InlineFilterBox(
-                                    placeholder = "Filter crews…",
+                                    placeholder = stringResource(R.string.sessions_filter_crews),
                                     query = navState.teamFilterQuery,
                                     onQueryChange = { router.setTeamFilterQuery(it) },
                                     onFocusChanged = { teamFilterFocused = it },
@@ -575,7 +597,11 @@ fun SessionsScreen(
                             if (crews.isEmpty()) {
                                 item(key = "empty_crews") {
                                     Text(
-                                        text = if (catalog == null) "Loading crews…" else "No matching crews.",
+                                        text = if (catalog == null) {
+                                            stringResource(R.string.sessions_loading_crews)
+                                        } else {
+                                            stringResource(R.string.sessions_no_crews)
+                                        },
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = colors.fg2,
                                         modifier = Modifier.padding(12.dp),
@@ -600,7 +626,7 @@ fun SessionsScreen(
                         SessionsView.Roles -> {
                             item(key = "roles_filter") {
                                 InlineFilterBox(
-                                    placeholder = "Filter roles…",
+                                    placeholder = stringResource(R.string.sessions_filter_roles),
                                     query = navState.teamFilterQuery,
                                     onQueryChange = { router.setTeamFilterQuery(it) },
                                     onFocusChanged = { teamFilterFocused = it },
@@ -610,7 +636,11 @@ fun SessionsScreen(
                             if (roles.isEmpty()) {
                                 item(key = "empty_roles") {
                                     Text(
-                                        text = if (catalog == null) "Loading roles…" else "No matching roles.",
+                                        text = if (catalog == null) {
+                                            stringResource(R.string.sessions_loading_roles)
+                                        } else {
+                                            stringResource(R.string.sessions_no_roles)
+                                        },
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = colors.fg2,
                                         modifier = Modifier.padding(12.dp),
@@ -638,9 +668,14 @@ fun SessionsScreen(
 
         // Floating bottom controls — hidden during search/filter input and on pushed screens.
         if (!navState.searchActive && !teamFilterFocused) {
+            val localizedComputerName = activeComputer?.name ?: if (sessions.isLoadingSessions) {
+                stringResource(R.string.sessions_finding_computers)
+            } else {
+                stringResource(R.string.sessions_no_computer)
+            }
             FloatingSessionsBottomBar(
                 activeComputer = activeComputer,
-                computerName = sessions.sessionsComputerName,
+                computerName = localizedComputerName,
                 loading = sessions.isLoadingSessions,
                 connectionState = connectionState,
                 showUpdateDot = showUpdateDot,
@@ -764,7 +799,7 @@ fun SessionsScreen(
                 contextTarget = null
                 scope.launch {
                     val res = activeStore.pinTarget(targetForActions.actionTarget, !targetForActions.pinned)
-                    res.onFailure { actionFeedback = it.message ?: "Failed to update pin." }
+                    res.onFailure { actionFeedback = it.message ?: resources.getString(R.string.sessions_pin_failed) }
                     res.onSuccess { activeStore.refreshOverview() }
                 }
             },
@@ -775,7 +810,7 @@ fun SessionsScreen(
                     val res = when (targetForActions) {
                         is SessionListItem.TabRow -> {
                             val sid = targetForActions.primarySessionId
-                            if (sid == null) Result.failure(IllegalStateException("Session ID unavailable."))
+                            if (sid == null) Result.failure(IllegalStateException(resources.getString(R.string.sessions_session_id_unavailable)))
                             else if (shouldResume) activeStore.resumeSession(sid)
                             else activeStore.stopSession(sid)
                         }
@@ -787,7 +822,7 @@ fun SessionsScreen(
                             }
                         }
                     }
-                    res.onFailure { actionFeedback = it.message ?: "Failed to update session state." }
+                    res.onFailure { actionFeedback = it.message ?: resources.getString(R.string.sessions_state_failed) }
                     res.onSuccess { activeStore.refreshOverview() }
                 }
             },
@@ -795,7 +830,7 @@ fun SessionsScreen(
                 contextTarget = null
                 scope.launch {
                     val res = activeStore.archiveTarget(targetForActions.actionTarget)
-                    res.onFailure { actionFeedback = it.message ?: "Failed to archive." }
+                    res.onFailure { actionFeedback = it.message ?: resources.getString(R.string.sessions_archive_failed) }
                     res.onSuccess { activeStore.refreshOverview() }
                 }
             },
@@ -810,7 +845,7 @@ fun SessionsScreen(
             containerColor = colors.panel,
             titleContentColor = colors.fg,
             textContentColor = colors.fg2,
-            title = { Text("Rename") },
+            title = { Text(stringResource(R.string.common_rename)) },
             text = {
                 OutlinedTextField(
                     value = newName,
@@ -827,17 +862,17 @@ fun SessionsScreen(
                         renameTarget = null
                         scope.launch {
                             val res = activeStore.renameTarget(targetForRename.actionTarget, trimmed)
-                            res.onFailure { actionFeedback = it.message ?: "Failed to rename." }
+                            res.onFailure { actionFeedback = it.message ?: resources.getString(R.string.sessions_rename_failed) }
                             res.onSuccess { activeStore.refreshOverview() }
                         }
                     },
                 ) {
-                    Text("Save", color = colors.accent)
+                    Text(stringResource(R.string.common_save), color = colors.accent)
                 }
             },
             dismissButton = {
                 TextButton(onClick = { renameTarget = null }) {
-                    Text("Cancel", color = colors.fg2)
+                    Text(stringResource(R.string.common_cancel), color = colors.fg2)
                 }
             },
         )
@@ -864,7 +899,7 @@ private fun UnpairedTopBar(onScanQr: () -> Unit) {
         ) {
             Icon(
                 imageVector = RunnerIcons.Plus,
-                contentDescription = "Pair computer",
+                contentDescription = stringResource(R.string.sessions_unpaired_pair_cd),
                 tint = colors.accent,
                 modifier = Modifier.size(18.dp),
             )
@@ -892,11 +927,11 @@ private fun UnpairedGuideContent(
         if (deepLinkError != null) {
             item {
                 RunnerStatusBanner(
-                    title = "Pairing link error",
+                    title = stringResource(R.string.pairing_link_error_title),
                     body = deepLinkError,
                     tone = BannerTone.Danger,
                     icon = RunnerIcons.AlertTriangle,
-                    secondaryActionLabel = "Dismiss",
+                    secondaryActionLabel = stringResource(R.string.common_dismiss),
                     onSecondaryAction = onDismissError,
                 )
             }
@@ -904,11 +939,11 @@ private fun UnpairedGuideContent(
         if (directoryUnavailable) {
             item {
                 RunnerStatusBanner(
-                    title = "Computer directory unavailable",
-                    body = "Check your connection and try again.",
+                    title = stringResource(R.string.sessions_directory_unavailable_title),
+                    body = stringResource(R.string.sessions_directory_unavailable_body),
                     tone = BannerTone.Warning,
                     icon = RunnerIcons.WifiOff,
-                    primaryActionLabel = "Retry",
+                    primaryActionLabel = stringResource(R.string.common_retry),
                     onPrimaryAction = onRetryDirectory,
                 )
             }
@@ -926,13 +961,13 @@ private fun UnpairedGuideContent(
         item {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(
-                    text = "No computers paired",
+                    text = stringResource(R.string.sessions_no_computers_paired_title),
                     style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
                     color = colors.fg,
                 )
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "Pair a computer to see its sessions here.",
+                    text = stringResource(R.string.sessions_no_computers_paired_body),
                     style = MaterialTheme.typography.bodyMedium,
                     color = colors.fg2,
                     textAlign = TextAlign.Center,
@@ -949,20 +984,20 @@ private fun UnpairedGuideContent(
                 ) {
                     GuideStepRow(
                         step = "1",
-                        title = "Open pairing on your computer",
-                        description = "In Runner, open Settings → Remote access. Turn on Local network or Tailscale, then click Pair a device.",
+                        title = stringResource(R.string.sessions_guide_step1_title),
+                        description = stringResource(R.string.sessions_guide_step1_desc),
                     )
                     GuideStepRow(
                         step = "2",
-                        title = "Pair this phone",
-                        description = "Scan the QR code or paste the pairing link from your computer.",
+                        title = stringResource(R.string.sessions_guide_step2_title),
+                        description = stringResource(R.string.sessions_guide_step2_desc),
                     )
                 }
             }
         }
         item {
             RunnerPrimaryButton(
-                text = "Scan QR code or paste link",
+                text = stringResource(R.string.pair_pin_scan_instead),
                 icon = RunnerIcons.QrCode,
                 onClick = onScanQr,
             )
@@ -975,13 +1010,13 @@ private fun UnpairedGuideContent(
                     .padding(vertical = 4.dp, horizontal = 12.dp),
             ) {
                 Text(
-                    text = "Sign in to find your computers",
+                    text = stringResource(R.string.first_launch_sign_in),
                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                     color = colors.accent,
                 )
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = "Runner relay · Invite-only beta",
+                    text = stringResource(R.string.first_launch_relay_beta),
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.fg3,
                 )
@@ -1059,6 +1094,12 @@ private fun SessionsRootTopBar(
         SessionsView.Crews -> RunnerIcons.Users
         SessionsView.Roles -> RunnerIcons.User
     }
+    val currentViewLabel = when (currentView) {
+        SessionsView.Projects -> stringResource(R.string.sessions_view_projects)
+        SessionsView.Active -> stringResource(R.string.sessions_view_active)
+        SessionsView.Crews -> stringResource(R.string.sessions_view_crews)
+        SessionsView.Roles -> stringResource(R.string.sessions_view_roles)
+    }
 
     Row(
         modifier = Modifier
@@ -1087,13 +1128,13 @@ private fun SessionsRootTopBar(
                     modifier = Modifier.size(16.dp),
                 )
                 Text(
-                    text = currentView.label,
+                    text = currentViewLabel,
                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                     color = colors.fg,
                 )
                 Icon(
                     imageVector = RunnerIcons.ChevronDown,
-                    contentDescription = "Switch view",
+                    contentDescription = stringResource(R.string.sessions_switch_view_cd),
                     tint = colors.fg2,
                     modifier = Modifier.size(14.dp),
                 )
@@ -1106,20 +1147,20 @@ private fun SessionsRootTopBar(
                 shape = RoundedCornerShape(16.dp),
             ) {
                 Text(
-                    text = "VIEWS",
+                    text = stringResource(R.string.sessions_menu_views),
                     style = MaterialTheme.typography.labelSmall,
                     color = colors.fg3,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
                 )
                 ViewMenuItem(
-                    label = "Projects",
+                    label = stringResource(R.string.sessions_view_projects),
                     icon = RunnerIcons.Folder,
                     selected = currentView == SessionsView.Projects,
                     count = null,
                     onClick = { onSelectView(SessionsView.Projects) },
                 )
                 ViewMenuItem(
-                    label = "Active",
+                    label = stringResource(R.string.sessions_view_active),
                     icon = RunnerIcons.Activity,
                     selected = currentView == SessionsView.Active,
                     count = null,
@@ -1127,20 +1168,20 @@ private fun SessionsRootTopBar(
                 )
                 HorizontalDivider(color = colors.line, modifier = Modifier.padding(vertical = 4.dp))
                 Text(
-                    text = "TEAM",
+                    text = stringResource(R.string.sessions_menu_team),
                     style = MaterialTheme.typography.labelSmall,
                     color = colors.fg3,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
                 )
                 ViewMenuItem(
-                    label = "Crews",
+                    label = stringResource(R.string.sessions_view_crews),
                     icon = RunnerIcons.Users,
                     selected = currentView == SessionsView.Crews,
                     count = crewsCount.takeIf { it > 0 },
                     onClick = { onSelectView(SessionsView.Crews) },
                 )
                 ViewMenuItem(
-                    label = "Roles",
+                    label = stringResource(R.string.sessions_view_roles),
                     icon = RunnerIcons.User,
                     selected = currentView == SessionsView.Roles,
                     count = rolesCount.takeIf { it > 0 },
@@ -1165,7 +1206,7 @@ private fun SessionsRootTopBar(
                 ) {
                     Icon(
                         imageVector = RunnerIcons.Search,
-                        contentDescription = "Search",
+                        contentDescription = stringResource(R.string.sessions_search_cd),
                         tint = colors.fg,
                         modifier = Modifier.size(18.dp),
                     )
@@ -1184,7 +1225,7 @@ private fun SessionsRootTopBar(
                 ) {
                     Icon(
                         imageVector = RunnerIcons.Plus,
-                        contentDescription = "New",
+                        contentDescription = stringResource(R.string.sessions_new_cd),
                         tint = colors.accent,
                         modifier = Modifier.size(19.dp),
                     )
@@ -1201,7 +1242,7 @@ private fun SessionsRootTopBar(
                         leadingIcon = {
                             Icon(RunnerIcons.MessageSquarePlus, null, tint = colors.fg2, modifier = Modifier.size(18.dp))
                         },
-                        text = { Text("New chat", color = if (hostConnected) colors.fg else colors.fg3) },
+                        text = { Text(stringResource(R.string.sessions_new_chat), color = if (hostConnected) colors.fg else colors.fg3) },
                         onClick = onNewChat,
                     )
                     DropdownMenuItem(
@@ -1209,7 +1250,7 @@ private fun SessionsRootTopBar(
                         leadingIcon = {
                             Icon(RunnerIcons.Users, null, tint = colors.fg2, modifier = Modifier.size(18.dp))
                         },
-                        text = { Text("New mission", color = if (hostConnected) colors.fg else colors.fg3) },
+                        text = { Text(stringResource(R.string.sessions_new_mission), color = if (hostConnected) colors.fg else colors.fg3) },
                         onClick = onNewMission,
                     )
                     DropdownMenuItem(
@@ -1217,7 +1258,7 @@ private fun SessionsRootTopBar(
                         leadingIcon = {
                             Icon(RunnerIcons.Terminal, null, tint = colors.fg2, modifier = Modifier.size(18.dp))
                         },
-                        text = { Text("New terminal", color = if (hostConnected) colors.fg else colors.fg3) },
+                        text = { Text(stringResource(R.string.sessions_new_terminal), color = if (hostConnected) colors.fg else colors.fg3) },
                         onClick = onNewTerminal,
                     )
                     HorizontalDivider(color = colors.line)
@@ -1226,12 +1267,12 @@ private fun SessionsRootTopBar(
                         leadingIcon = {
                             Icon(RunnerIcons.FolderPlus, null, tint = colors.fg2, modifier = Modifier.size(18.dp))
                         },
-                        text = { Text("New project…", color = if (hostConnected) colors.fg else colors.fg3) },
+                        text = { Text(stringResource(R.string.sessions_new_project_ellipsis), color = if (hostConnected) colors.fg else colors.fg3) },
                         onClick = onNewProject,
                     )
                     HorizontalDivider(color = colors.line)
                     Text(
-                        text = "COMPUTERS",
+                        text = stringResource(R.string.sessions_menu_computers),
                         style = MaterialTheme.typography.labelSmall,
                         color = colors.fg3,
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
@@ -1243,12 +1284,12 @@ private fun SessionsRootTopBar(
                         text = {
                             Column {
                                 Text(
-                                    text = "Scan QR code…",
+                                    text = stringResource(R.string.sessions_scan_qr_ellipsis),
                                     color = colors.accent,
                                     fontWeight = FontWeight.SemiBold,
                                 )
                                 Text(
-                                    text = "Pair a computer or add routes",
+                                    text = stringResource(R.string.sessions_scan_qr_subtitle),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = colors.fg2,
                                 )
@@ -1336,7 +1377,7 @@ private fun SearchTopBar(
             Box(modifier = Modifier.weight(1f)) {
                 if (query.isEmpty()) {
                     Text(
-                        text = "Search sessions, missions, projects…",
+                        text = stringResource(R.string.sessions_search_placeholder),
                         style = MaterialTheme.typography.bodyMedium,
                         color = colors.fg3,
                         maxLines = 1,
@@ -1355,7 +1396,7 @@ private fun SearchTopBar(
             if (query.isNotEmpty()) {
                 Icon(
                     imageVector = RunnerIcons.Close,
-                    contentDescription = "Clear search",
+                    contentDescription = stringResource(R.string.sessions_clear_search_cd),
                     tint = colors.fg2,
                     modifier = Modifier
                         .size(16.dp)
@@ -1364,7 +1405,7 @@ private fun SearchTopBar(
             }
         }
         Text(
-            text = "Cancel",
+            text = stringResource(R.string.common_cancel),
             style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Medium),
             color = colors.accent,
             modifier = Modifier
@@ -1387,7 +1428,7 @@ private fun SearchResultsList(
     val colors = RunnerThemeTokens.colors
     if (overview == null) {
         Box(modifier = modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-            Text("Connect to search sessions.", color = colors.fg2)
+            Text(stringResource(R.string.sessions_connect_to_search), color = colors.fg2)
         }
         return
     }
@@ -1398,7 +1439,10 @@ private fun SearchResultsList(
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         item(key = "search_hdr") {
-            SectionHeaderRow(title = "ON ${hostName.uppercase()}", count = projection.totalCount)
+            SectionHeaderRow(
+                title = stringResource(R.string.sessions_on_host_header, hostName),
+                count = projection.totalCount,
+            )
         }
         items(projection.results, key = { item ->
             when (item) {
@@ -1438,7 +1482,7 @@ private fun SearchResultsList(
                             color = colors.fg,
                         )
                         Text(
-                            text = "Open in Projects",
+                            text = stringResource(R.string.sessions_open_in_projects),
                             style = MaterialTheme.typography.bodySmall,
                             color = colors.fg3,
                         )
@@ -1493,7 +1537,7 @@ private fun InlineFilterBox(
         if (query.isNotEmpty()) {
             Icon(
                 imageVector = RunnerIcons.Close,
-                contentDescription = "Clear filter",
+                contentDescription = stringResource(R.string.sessions_clear_filter_cd),
                 tint = colors.fg2,
                 modifier = Modifier
                     .size(15.dp)
@@ -1548,7 +1592,11 @@ private fun ProjectHeaderRow(
     ) {
         Icon(
             imageVector = if (group.collapsed) RunnerIcons.ChevronRight else RunnerIcons.ChevronDown,
-            contentDescription = if (group.collapsed) "Expand project" else "Collapse project",
+            contentDescription = if (group.collapsed) {
+                stringResource(R.string.sessions_expand_project_cd)
+            } else {
+                stringResource(R.string.sessions_collapse_project_cd)
+            },
             tint = colors.fg3,
             modifier = Modifier.size(14.dp),
         )
@@ -1633,7 +1681,7 @@ private fun SessionRowBlock(
                 }
                 is SessionListItem.MissionRow -> Icon(
                     imageVector = RunnerIcons.Flag,
-                    contentDescription = "Mission",
+                    contentDescription = stringResource(R.string.sessions_mission_cd),
                     tint = colors.accent,
                     modifier = Modifier.size(18.dp),
                 )
@@ -1728,7 +1776,7 @@ private fun SessionRowBlock(
                             ) {
                                 Icon(
                                     imageVector = RunnerIcons.Flag,
-                                    contentDescription = "Linked mission",
+                                    contentDescription = stringResource(R.string.sessions_linked_mission_cd),
                                     tint = colors.accent,
                                     modifier = Modifier.size(16.dp),
                                 )
@@ -1809,7 +1857,11 @@ private fun RollupPill(
         )
         Icon(
             imageVector = if (expanded) RunnerIcons.ChevronDown else RunnerIcons.ChevronRight,
-            contentDescription = if (expanded) "Collapse linked missions" else "Expand linked missions",
+            contentDescription = if (expanded) {
+                stringResource(R.string.sessions_collapse_missions_cd)
+            } else {
+                stringResource(R.string.sessions_expand_missions_cd)
+            },
             tint = content,
             modifier = Modifier.size(12.dp),
         )
@@ -1911,89 +1963,93 @@ private fun HostConnectionBanner(
     when {
         computer.isTurnedOff -> {
             RunnerStatusBanner(
-                title = "Connections turned off for ${computer.name}",
-                body = "Outgoing connections are turned off. Enable a route in Computers settings to reconnect.",
+                title = stringResource(R.string.sessions_banner_turned_off_title, computer.name),
+                body = stringResource(R.string.sessions_banner_turned_off_body),
                 tone = BannerTone.Warning,
                 icon = RunnerIcons.PowerOff,
-                primaryActionLabel = "Manage routes",
+                primaryActionLabel = stringResource(R.string.sessions_banner_manage_routes),
                 onPrimaryAction = onEditRoutes,
             )
         }
         state is HostConnectionState.Revoked -> {
             RunnerStatusBanner(
-                title = "Access revoked on ${computer.name}",
-                body = "This phone was removed in Runner → Remote access. Re-pair in place to reconnect without losing saved LAN/Tailscale routes.",
+                title = stringResource(R.string.computers_revoked_title, computer.name),
+                body = stringResource(R.string.sessions_banner_revoked_body),
                 tone = BannerTone.Warning,
                 icon = RunnerIcons.ShieldAlert,
-                primaryActionLabel = "Re-pair with QR or link",
+                primaryActionLabel = stringResource(R.string.computers_repair_qr),
                 onPrimaryAction = onRepairQr,
-                secondaryActionLabel = if (isSignedIn && computer.relayHostId != null) "Re-pair with PIN" else null,
+                secondaryActionLabel = if (isSignedIn && computer.relayHostId != null) {
+                    stringResource(R.string.computers_repair_pin)
+                } else {
+                    null
+                },
                 onSecondaryAction = if (isSignedIn && computer.relayHostId != null) onRepairPin else null,
             )
         }
         state is HostConnectionState.RelaySignedOut -> {
             RunnerStatusBanner(
-                title = "Runner Hub session expired",
-                body = "Sign in again to reconnect over Runner relay, or enable a direct LAN/Tailscale route.",
+                title = stringResource(R.string.sessions_banner_relay_expired_title),
+                body = stringResource(R.string.sessions_banner_relay_expired_body),
                 tone = BannerTone.Warning,
                 icon = RunnerIcons.Cloud,
-                primaryActionLabel = "Sign in",
+                primaryActionLabel = stringResource(R.string.sessions_banner_sign_in),
                 onPrimaryAction = onSignIn,
-                secondaryActionLabel = "Edit routes",
+                secondaryActionLabel = stringResource(R.string.sessions_banner_edit_routes),
                 onSecondaryAction = onEditRoutes,
             )
         }
         state is HostConnectionState.Error &&
             !(hideLanPermissionError && state.message == com.wycstudios.runner.android.stores.LOCAL_NETWORK_PERMISSION_ERROR) -> {
             RunnerStatusBanner(
-                title = "Couldn't reach ${computer.name}",
+                title = stringResource(R.string.sessions_banner_cant_reach_title, computer.name),
                 body = state.message,
                 tone = BannerTone.Warning,
                 icon = RunnerIcons.WifiOff,
-                primaryActionLabel = "Retry",
+                primaryActionLabel = stringResource(R.string.common_retry),
                 onPrimaryAction = onRetry,
-                secondaryActionLabel = "Edit routes",
+                secondaryActionLabel = stringResource(R.string.sessions_banner_edit_routes),
                 onSecondaryAction = onEditRoutes,
             )
         }
         state is HostConnectionState.RouteDisabled ||
             computer.availableRoutes.none { it !in computer.routeOverride?.disabled.orEmpty() } -> {
             RunnerStatusBanner(
-                title = "Route disabled",
-                body = "No enabled routes are available for ${computer.name}. Turn on LAN, Tailscale, or Relay.",
+                title = stringResource(R.string.sessions_banner_route_disabled_title),
+                body = stringResource(R.string.sessions_banner_route_disabled_body, computer.name),
                 tone = BannerTone.Warning,
                 icon = RunnerIcons.WifiOff,
-                primaryActionLabel = "Edit routes",
+                primaryActionLabel = stringResource(R.string.sessions_banner_edit_routes),
                 onPrimaryAction = onEditRoutes,
             )
         }
         state is HostConnectionState.Disconnected || state is HostConnectionState.Paused -> {
             RunnerStatusBanner(
-                title = "${computer.name} is offline",
-                body = "Reconnect to update sessions.",
+                title = stringResource(R.string.sessions_banner_offline_title, computer.name),
+                body = stringResource(R.string.sessions_banner_offline_body),
                 tone = BannerTone.Warning,
                 icon = RunnerIcons.WifiOff,
-                primaryActionLabel = "Retry",
+                primaryActionLabel = stringResource(R.string.common_retry),
                 onPrimaryAction = onRetry,
-                secondaryActionLabel = "Edit routes",
+                secondaryActionLabel = stringResource(R.string.sessions_banner_edit_routes),
                 onSecondaryAction = onEditRoutes,
             )
         }
         state is HostConnectionState.Connecting -> {
             RunnerStatusBanner(
-                title = "Reconnecting to ${computer.name}…",
-                body = "Sessions will update when the connection returns.",
+                title = stringResource(R.string.sessions_banner_reconnecting_title, computer.name),
+                body = stringResource(R.string.sessions_banner_reconnecting_body),
                 tone = BannerTone.Neutral,
                 icon = RunnerIcons.WifiOff,
             )
         }
         state is HostConnectionState.Connected && overviewUnavailable -> {
             RunnerStatusBanner(
-                title = "Sessions unavailable",
-                body = "Couldn’t load sessions from ${computer.name}.",
+                title = stringResource(R.string.sessions_banner_unavailable_title),
+                body = stringResource(R.string.sessions_banner_unavailable_body, computer.name),
                 tone = BannerTone.Warning,
                 icon = RunnerIcons.AlertTriangle,
-                primaryActionLabel = "Retry",
+                primaryActionLabel = stringResource(R.string.common_retry),
                 onPrimaryAction = onRetry,
             )
         }
@@ -2004,6 +2060,7 @@ private fun HostConnectionBanner(
 @Composable
 private fun SessionsLoadingList() {
     val colors = RunnerThemeTokens.colors
+    val loadingDescription = stringResource(R.string.sessions_loading_cd)
     val pulse = if (ValueAnimator.areAnimatorsEnabled()) {
         rememberInfiniteTransition(label = "Sessions").animateFloat(
             initialValue = 1f,
@@ -2019,7 +2076,7 @@ private fun SessionsLoadingList() {
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clearAndSetSemantics { contentDescription = "Loading sessions" }
+            .clearAndSetSemantics { contentDescription = loadingDescription }
             .graphicsLayer { alpha = pulse?.value ?: 1f },
     ) {
         for ((section, widths) in listOf(52 to listOf(150, 212), 70 to listOf(184, 122, 240, 168, 204, 136))) {
@@ -2054,18 +2111,18 @@ private fun EmptyOverviewCard(onNewChat: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Text(
-                text = "No sessions yet",
+                text = stringResource(R.string.sessions_empty_title),
                 style = MaterialTheme.typography.titleMedium,
                 color = colors.fg,
             )
             Text(
-                text = "Start a chat, mission, or terminal on this computer.",
+                text = stringResource(R.string.sessions_empty_body),
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.fg2,
                 textAlign = TextAlign.Center,
             )
             RunnerPrimaryButton(
-                text = "New chat",
+                text = stringResource(R.string.sessions_new_chat),
                 icon = RunnerIcons.MessageSquarePlus,
                 onClick = onNewChat,
             )
@@ -2088,20 +2145,20 @@ private fun FloatingSessionsBottomBar(
     val connected = connectionState as? HostConnectionState.Connected
     val discovering = loading && activeComputer == null
     val routeSubtitle = when {
-        activeComputer == null -> "Pair a computer to start"
-        activeComputer.isTurnedOff -> "Turned off"
+        activeComputer == null -> stringResource(R.string.sessions_pair_to_start)
+        activeComputer.isTurnedOff -> stringResource(R.string.conn_turned_off)
         connected != null -> {
             val label = when (connected.route) {
-                RouteKind.Lan -> "LAN"
-                RouteKind.Tailscale -> "Tailscale"
-                RouteKind.Relay -> "Relay"
+                RouteKind.Lan -> stringResource(R.string.route_lan)
+                RouteKind.Tailscale -> stringResource(R.string.route_tailscale)
+                RouteKind.Relay -> stringResource(R.string.route_relay)
             }
             val rtt = connected.rttMs
-            if (rtt != null) "$label · $rtt ms" else label
+            if (rtt != null) stringResource(R.string.conn_route_rtt, label, rtt) else label
         }
-        loading || connectionState is HostConnectionState.Connecting -> "Connecting…"
-        connectionState is HostConnectionState.Revoked -> "Access revoked"
-        else -> "Offline"
+        loading || connectionState is HostConnectionState.Connecting -> stringResource(R.string.conn_connecting)
+        connectionState is HostConnectionState.Revoked -> stringResource(R.string.conn_access_revoked)
+        else -> stringResource(R.string.conn_offline)
     }
 
     Row(
@@ -2180,7 +2237,7 @@ private fun FloatingSessionsBottomBar(
             if (activeComputer != null) {
                 Icon(
                     imageVector = RunnerIcons.ChevronsUpDown,
-                    contentDescription = "Switch computer",
+                    contentDescription = stringResource(R.string.sessions_switch_computer_cd),
                     tint = colors.fg3,
                     modifier = Modifier.size(15.dp),
                 )
@@ -2202,7 +2259,11 @@ private fun FloatingSessionsBottomBar(
             ) {
                 Icon(
                     imageVector = RunnerIcons.Settings,
-                    contentDescription = if (showUpdateDot) "Settings, update available" else "Settings",
+                    contentDescription = if (showUpdateDot) {
+                        stringResource(R.string.sessions_settings_update_cd)
+                    } else {
+                        stringResource(R.string.sessions_settings_cd)
+                    },
                     tint = colors.fg,
                     modifier = Modifier.size(20.dp),
                 )
@@ -2255,22 +2316,22 @@ private fun SessionContextActionsSheet(
             )
             ContextActionRow(
                 icon = RunnerIcons.Edit,
-                label = "Rename",
+                label = stringResource(R.string.common_rename),
                 onClick = onRename,
             )
             ContextActionRow(
                 icon = RunnerIcons.Pin,
-                label = if (item.pinned) "Unpin" else "Pin to top",
+                label = if (item.pinned) stringResource(R.string.sessions_action_unpin) else stringResource(R.string.sessions_action_pin),
                 onClick = onTogglePin,
             )
             ContextActionRow(
                 icon = if (stopped) RunnerIcons.Play else RunnerIcons.StopSquare,
-                label = if (stopped) "Resume" else "Stop",
+                label = if (stopped) stringResource(R.string.common_resume) else stringResource(R.string.common_stop),
                 onClick = onStopOrResume,
             )
             ContextActionRow(
                 icon = RunnerIcons.Archive,
-                label = "Archive",
+                label = stringResource(R.string.common_archive),
                 tint = colors.danger,
                 onClick = onArchive,
             )

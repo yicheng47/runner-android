@@ -1,5 +1,7 @@
 package com.wycstudios.runner.android.ui.terminal
 
+import android.content.Context
+import com.wycstudios.runner.android.R
 import com.wycstudios.runner.android.models.companion.ActionPane
 import com.wycstudios.runner.android.models.companion.Checkout
 import com.wycstudios.runner.android.models.companion.ClosedReason
@@ -10,6 +12,22 @@ import com.wycstudios.runner.android.models.companion.SplitDirection
 import com.wycstudios.runner.android.models.companion.Status
 import com.wycstudios.runner.android.models.companion.Tab
 import com.wycstudios.runner.android.services.connection.HostConnectionState
+
+internal data class TerminalStrings(
+    val endedSession: String = "Ended session",
+    val loadingSession: String = "Loading session…",
+    val sessionUnavailable: String = "Session unavailable",
+    val unknownTabLayout: String = "This tab layout needs a newer version of Runner",
+) {
+    companion object {
+        fun fromContext(context: Context): TerminalStrings = TerminalStrings(
+            endedSession = context.getString(R.string.terminal_ended_session),
+            loadingSession = context.getString(R.string.terminal_loading_session),
+            sessionUnavailable = context.getString(R.string.terminal_session_unavailable),
+            unknownTabLayout = context.getString(R.string.terminal_pane_unknown_layout),
+        )
+    }
+}
 
 internal data class TerminalPresentation(
     val title: String,
@@ -38,6 +56,7 @@ internal data class TerminalPresentation(
             lastKnownTabName: String? = null,
             confirmedAbsent: Boolean = false,
             refreshFailed: Boolean = false,
+            strings: TerminalStrings = TerminalStrings(),
         ): TerminalPresentation {
             val hasSeenLive = lastKnownSession != null
             val isEnded = overviewLoaded && session == null && (hasSeenLive || confirmedAbsent)
@@ -48,9 +67,9 @@ internal data class TerminalPresentation(
                 ?: lastKnownTabName?.ifBlank { null }
                 ?: lastKnownSession?.title?.ifBlank { null }
                 ?: when {
-                    isEnded -> "Ended session"
-                    isLoading -> "Loading session…"
-                    else -> "Session unavailable"
+                    isEnded -> strings.endedSession
+                    isLoading -> strings.loadingSession
+                    else -> strings.sessionUnavailable
                 }
             val status = when {
                 isEnded -> Status.Stopped
@@ -96,12 +115,18 @@ internal fun TerminalPresentation.overlay(reason: ClosedReason?): TerminalOverla
     else -> TerminalOverlay.Ended
 }
 
-internal fun Pane.splitWith(selected: String, shell: String, id: String = "root"): ActionPane = when (this) {
+internal fun Pane.splitWith(
+    selected: String,
+    shell: String,
+    id: String = "root",
+    unknownLayoutMessage: String = "This tab layout needs a newer version of Runner",
+): ActionPane = when (this) {
     is Pane.Leaf -> if (session == selected) {
         ActionPane.Split(id, SplitDirection.Row, listOf(50.0, 50.0),
             ActionPane.Leaf("${id}a", session), ActionPane.Leaf("${id}b", shell))
     } else ActionPane.Leaf(id, session)
     is Pane.Split -> ActionPane.Split(id, split, sizes,
-        a.splitWith(selected, shell, "${id}a"), b.splitWith(selected, shell, "${id}b"))
-    is Pane.Unknown -> error("This tab layout needs a newer version of Runner")
+        a.splitWith(selected, shell, "${id}a", unknownLayoutMessage),
+        b.splitWith(selected, shell, "${id}b", unknownLayoutMessage))
+    is Pane.Unknown -> error(unknownLayoutMessage)
 }

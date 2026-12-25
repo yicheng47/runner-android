@@ -9,11 +9,17 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.res.stringResource
+import com.wycstudios.runner.android.R
 import com.wycstudios.runner.android.RunnerContainer
 import com.wycstudios.runner.android.stores.AccountState
 import com.wycstudios.runner.android.ui.computers.ComputerDetailScreen
 import com.wycstudios.runner.android.ui.computers.ComputersScreen
+import com.wycstudios.runner.android.ui.i18n.LocalValidationMessages
+import com.wycstudios.runner.android.ui.i18n.LocalValidationStrings
 import com.wycstudios.runner.android.ui.missions.MissionScreen
 import com.wycstudios.runner.android.ui.navigation.Destination
 import com.wycstudios.runner.android.ui.onboarding.ConfirmPairingScreen
@@ -24,6 +30,7 @@ import com.wycstudios.runner.android.ui.onboarding.QrScannerScreen
 import com.wycstudios.runner.android.ui.sessions.SessionsScreen
 import com.wycstudios.runner.android.ui.settings.AppearanceScreen
 import com.wycstudios.runner.android.ui.settings.BackgroundAlertsScreen
+import com.wycstudios.runner.android.ui.settings.LanguageSettingsScreen
 import com.wycstudios.runner.android.ui.settings.PrivacySettingsScreen
 import com.wycstudios.runner.android.ui.settings.SettingsAboutScreen
 import com.wycstudios.runner.android.ui.settings.SettingsAccountScreen
@@ -36,6 +43,8 @@ import com.wycstudios.runner.android.ui.theme.RunnerThemeTokens
 @Composable
 fun RunnerShell(container: RunnerContainer) {
     val colors = RunnerThemeTokens.colors
+    val resources = LocalResources.current
+    val validationStrings = remember(resources) { LocalValidationStrings.fromResources(resources) }
     val navState by container.router.state.collectAsState()
     val accountState by container.accountStore.state.collectAsState()
     val computers by container.hosts.computers.collectAsState()
@@ -64,7 +73,14 @@ fun RunnerShell(container: RunnerContainer) {
         ) {
             when (val dest = navState.current) {
                 Destination.FirstLaunch -> FirstLaunchScreen(
-                    deepLinkError = navState.deepLinkError,
+                    deepLinkError = navState.deepLinkError?.let { raw ->
+                        LocalValidationMessages.resolvePairingError(
+                            error = navState.deepLinkErrorKind,
+                            rawMessage = raw,
+                            fallback = raw,
+                            strings = validationStrings,
+                        )
+                    },
                     onDismissDeepLinkError = { router.clearDeepLinkError() },
                     onPairComputer = { router.navigate(Destination.QrScanner()) },
                     onSkip = {
@@ -164,7 +180,8 @@ fun RunnerShell(container: RunnerContainer) {
                 }
 
                 is Destination.Mission -> key(dest.hostFingerprint, dest.missionId) {
-                    val hostName = computers.firstOrNull { it.fingerprint == dest.hostFingerprint }?.name ?: "Computer"
+                    val hostName = computers.firstOrNull { it.fingerprint == dest.hostFingerprint }?.name
+                        ?: stringResource(R.string.common_computer_fallback)
                     MissionScreen(
                         hostName = hostName,
                         hostStore = container.hosts.hostStoreFor(dest.hostFingerprint),
@@ -253,6 +270,11 @@ fun RunnerShell(container: RunnerContainer) {
                 )
 
                 Destination.SettingsTerminal -> TerminalSettingsScreen(
+                    preferencesStore = container.preferencesStore,
+                    onBack = { router.popBack() },
+                )
+
+                Destination.SettingsLanguage -> LanguageSettingsScreen(
                     preferencesStore = container.preferencesStore,
                     onBack = { router.popBack() },
                 )

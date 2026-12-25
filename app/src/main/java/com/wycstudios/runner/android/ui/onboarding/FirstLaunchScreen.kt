@@ -17,9 +17,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.wycstudios.runner.android.R
 import com.wycstudios.runner.android.ui.components.BannerTone
 import com.wycstudios.runner.android.ui.components.RunnerBrandMark
 import com.wycstudios.runner.android.ui.components.RunnerIcons
@@ -48,11 +50,11 @@ fun FirstLaunchScreen(
     ) {
         if (deepLinkError != null) {
             RunnerStatusBanner(
-                title = "Pairing link error",
+                title = stringResource(R.string.pairing_link_error_title),
                 body = deepLinkError,
                 tone = BannerTone.Danger,
                 icon = RunnerIcons.AlertTriangle,
-                secondaryActionLabel = "Dismiss",
+                secondaryActionLabel = stringResource(R.string.common_dismiss),
                 onSecondaryAction = onDismissDeepLinkError,
             )
             Spacer(modifier = Modifier.height(16.dp))
@@ -63,13 +65,13 @@ fun FirstLaunchScreen(
         RunnerBrandMark(size = 76.dp)
         Spacer(modifier = Modifier.height(22.dp))
         Text(
-            text = "Runner",
+            text = stringResource(R.string.app_name),
             style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Bold),
             color = colors.fg,
         )
         Spacer(modifier = Modifier.height(10.dp))
         Text(
-            text = "Check on your coding agents and reply\nfrom your phone.",
+            text = stringResource(R.string.first_launch_tagline),
             style = MaterialTheme.typography.bodyLarge,
             color = colors.fg2,
             textAlign = TextAlign.Center,
@@ -80,12 +82,12 @@ fun FirstLaunchScreen(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = "New to Runner?",
+                text = stringResource(R.string.first_launch_new_to_runner),
                 style = MaterialTheme.typography.bodyMedium,
                 color = colors.fg2,
             )
             Text(
-                text = "Get it for your computer",
+                text = stringResource(R.string.first_launch_get_desktop),
                 style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
                 color = colors.accent,
                 modifier = Modifier.clickable {
@@ -102,18 +104,18 @@ fun FirstLaunchScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(
-                text = "Use your local network or Tailscale.\nNo Runner account required.",
+                text = stringResource(R.string.first_launch_local_note),
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.fg2,
                 textAlign = TextAlign.Center,
             )
             RunnerPrimaryButton(
-                text = "Pair a computer",
+                text = stringResource(R.string.first_launch_pair_computer),
                 icon = RunnerIcons.QrCode,
                 onClick = onPairComputer,
             )
             RunnerSecondaryButton(
-                text = "Skip for now",
+                text = stringResource(R.string.first_launch_skip),
                 onClick = onSkip,
             )
             Spacer(modifier = Modifier.height(4.dp))
@@ -124,13 +126,13 @@ fun FirstLaunchScreen(
                     .padding(vertical = 6.dp, horizontal = 12.dp),
             ) {
                 Text(
-                    text = "Sign in to find your computers",
+                    text = stringResource(R.string.first_launch_sign_in),
                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                     color = colors.accent,
                 )
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = "Runner relay · Invite-only beta",
+                    text = stringResource(R.string.first_launch_relay_beta),
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.fg3,
                 )

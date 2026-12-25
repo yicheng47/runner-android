@@ -36,6 +36,7 @@ import androidx.compose.ui.graphics.vector.PathBuilder
 import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.wycstudios.runner.android.R
@@ -83,6 +84,25 @@ object RunnerIcons {
     val ArrowDown: ImageVector = lucideIcon("ArrowDown") {
         moveTo(12f, 5f); lineTo(12f, 19f)
         moveTo(19f, 12f); lineTo(12f, 19f); lineTo(5f, 12f)
+    }
+
+    val Globe: ImageVector = lucideIcon("Globe") {
+        // Outer circle (cx=12, cy=12, r=10)
+        moveTo(22f, 12f)
+        curveTo(22f, 17.52f, 17.52f, 22f, 12f, 22f)
+        curveTo(6.48f, 22f, 2f, 17.52f, 2f, 12f)
+        curveTo(2f, 6.48f, 6.48f, 2f, 12f, 2f)
+        curveTo(17.52f, 2f, 22f, 6.48f, 22f, 12f)
+        close()
+        // Equator
+        moveTo(2f, 12f); lineTo(22f, 12f)
+        // Meridian ellipse
+        moveTo(12f, 2f)
+        curveTo(14.5f, 4.74f, 15.92f, 8.29f, 16f, 12f)
+        curveTo(15.92f, 15.71f, 14.5f, 19.26f, 12f, 22f)
+        curveTo(9.5f, 19.26f, 8.08f, 15.71f, 8f, 12f)
+        curveTo(8.08f, 8.29f, 9.5f, 4.74f, 12f, 2f)
+        close()
     }
 
     val Tab: ImageVector = lucideIcon("Tab") {
@@ -694,7 +714,7 @@ fun StatusGlyph(
         Status.NeedsYou -> {
             Icon(
                 imageVector = RunnerIcons.Hand,
-                contentDescription = "Needs attention",
+                contentDescription = stringResource(R.string.status_needs_you),
                 tint = colors.warn,
                 modifier = modifier.size(size),
             )
@@ -727,7 +747,7 @@ fun StatusGlyph(
         Status.Error -> {
             Icon(
                 imageVector = RunnerIcons.AlertTriangle,
-                contentDescription = "Error",
+                contentDescription = stringResource(R.string.status_error),
                 tint = colors.danger,
                 modifier = modifier.size(size),
             )
@@ -954,9 +974,14 @@ fun RuntimeMark(
             )
         }
         else -> {
+            val localizedDesc = when (resolved.kind) {
+                RuntimeMarkKind.Shell -> stringResource(R.string.terminal_title_default)
+                RuntimeMarkKind.Unknown -> stringResource(R.string.notif_fallback_session)
+                else -> resolved.contentDescription
+            }
             Icon(
                 imageVector = RunnerIcons.Terminal,
-                contentDescription = resolved.contentDescription,
+                contentDescription = localizedDesc,
                 tint = resolved.tint,
                 modifier = modifier.size(size).alpha(resolved.alpha),
             )

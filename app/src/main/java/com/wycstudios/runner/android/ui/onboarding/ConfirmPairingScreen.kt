@@ -31,15 +31,19 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
+import com.wycstudios.runner.android.R
 import com.wycstudios.runner.android.models.Computer
+import com.wycstudios.runner.android.models.OriginValidationError
+import com.wycstudios.runner.android.models.OriginValidationException
 import com.wycstudios.runner.android.models.PairingLink
 import com.wycstudios.runner.android.models.RouteKind
-import com.wycstudios.runner.android.models.SecretRedactor
 import com.wycstudios.runner.android.ui.components.BannerTone
 import com.wycstudios.runner.android.ui.components.RunnerCard
 import com.wycstudios.runner.android.ui.components.RunnerDivider
@@ -48,6 +52,8 @@ import com.wycstudios.runner.android.ui.components.RunnerPrimaryButton
 import com.wycstudios.runner.android.ui.components.RunnerSectionLabel
 import com.wycstudios.runner.android.ui.components.RunnerStatusBanner
 import com.wycstudios.runner.android.ui.components.RunnerTopBar
+import com.wycstudios.runner.android.ui.i18n.LocalValidationMessages
+import com.wycstudios.runner.android.ui.i18n.LocalValidationStrings
 import com.wycstudios.runner.android.ui.permissions.LocalNetworkPermission
 import com.wycstudios.runner.android.ui.theme.RunnerThemeTokens
 import kotlinx.coroutines.launch
@@ -67,9 +73,13 @@ fun ConfirmPairingScreen(
 ) {
     val colors = RunnerThemeTokens.colors
     val context = LocalContext.current
+    val resources = LocalResources.current
+    val validationStrings = remember(resources) { LocalValidationStrings.fromResources(resources) }
     val scope = rememberCoroutineScope()
     var pairing by remember(requestId) { mutableStateOf(false) }
     var errorMessage by remember(requestId) { mutableStateOf<String?>(null) }
+    var originValidationError by remember(requestId) { mutableStateOf<OriginValidationError?>(null) }
+    var isLockedError by remember(requestId) { mutableStateOf(false) }
     var hasLanGrant by remember(requestId) { mutableStateOf(LocalNetworkPermission.hasGrant(context)) }
     var askedLanPermission by remember(requestId) { mutableStateOf(false) }
     var lanDenied by remember(requestId) { mutableStateOf(false) }
@@ -82,12 +92,13 @@ fun ConfirmPairingScreen(
         onPauseOrDispose { }
     }
 
-    val displayName = link.name?.takeIf { it.isNotBlank() } ?: "Runner computer"
+    val displayName = link.name?.takeIf { it.isNotBlank() } ?: stringResource(R.string.confirm_pair_default_computer)
     val routes = link.routes()
+    val relayLabel = stringResource(R.string.route_runner_relay)
     val primaryEndpointText = buildList {
         link.lanEndpoint()?.let { add(it.formatHostPort()) }
         link.tailscaleEndpoint()?.let { add(it.formatHostPort()) }
-        if (link.relayHostId != null) add("Runner relay")
+        if (link.relayHostId != null) add(relayLabel)
     }.joinToString(" · ")
     val fingerprintMismatch = expectedFingerprint != null && expectedFingerprint != link.fingerprint
     val needsHubSignIn = link.lan == null && link.tailscale == null && link.relayHostId != null && !isSignedIn
@@ -98,6 +109,8 @@ fun ConfirmPairingScreen(
         if (pairing) return
         val capturedRequestId = requestId
         errorMessage = null
+        originValidationError = null
+        isLockedError = false
         pairing = true
         scope.launch {
             val res = onPair(effectiveLink)
@@ -106,8 +119,14 @@ fun ConfirmPairingScreen(
             res.fold(
                 onSuccess = { computer -> onPairedSuccess(computer) },
                 onFailure = { err ->
-                    errorMessage = SecretRedactor.redact(
-                        err.message ?: "Could not complete pairing handshake.",
+                    val originErr = (err as? OriginValidationException)?.error
+                    originValidationError = originErr
+                    isLockedError = LocalValidationMessages.isPairingPinLocked(err)
+                    errorMessage = LocalValidationMessages.resolvePairingAttemptError(
+                        originError = originErr,
+                        rawMessage = err.message,
+                        fallback = resources.getString(R.string.confirm_pair_failed_fallback),
+                        strings = validationStrings,
                     )
                 },
             )
@@ -143,7 +162,7 @@ fun ConfirmPairingScreen(
 
     Column(modifier = Modifier.fillMaxSize()) {
         RunnerTopBar(
-            title = "Pairing link",
+            title = stringResource(R.string.confirm_pair_title),
             onBack = onBack,
         )
 
@@ -154,7 +173,7 @@ fun ConfirmPairingScreen(
                 .padding(horizontal = 20.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            RunnerSectionLabel(text = "Destination")
+            RunnerSectionLabel(text = stringResource(R.string.confirm_pair_destination))
 
             RunnerCard {
                 Row(
@@ -225,7 +244,7 @@ fun ConfirmPairingScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = "Fingerprint",
+                        text = stringResource(R.string.confirm_pair_fingerprint),
                         style = MaterialTheme.typography.bodyMedium,
                         color = colors.fg2,
                     )
@@ -249,12 +268,12 @@ fun ConfirmPairingScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = "Link validity",
+                        text = stringResource(R.string.confirm_pair_validity),
                         style = MaterialTheme.typography.bodyMedium,
                         color = colors.fg2,
                     )
                     Text(
-                        text = "Single-use · 5 min window",
+                        text = stringResource(R.string.confirm_pair_validity_value),
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.fg,
                     )
@@ -263,9 +282,9 @@ fun ConfirmPairingScreen(
 
             Text(
                 text = if (alreadyPaired) {
-                    "This computer is already paired. Re-pairing updates keys and routes in place while keeping your other saved routes."
+                    stringResource(R.string.confirm_pair_already_paired)
                 } else {
-                    "This link works once and expires 5 minutes after it was made. Confirm the fingerprint matches $displayName."
+                    stringResource(R.string.confirm_pair_new_hint, displayName)
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.fg2,
@@ -274,8 +293,8 @@ fun ConfirmPairingScreen(
 
             if (fingerprintMismatch) {
                 RunnerStatusBanner(
-                    title = "Different computer fingerprint",
-                    body = "This link's fingerprint does not match the computer you selected to re-pair. Verify before continuing.",
+                    title = stringResource(R.string.confirm_pair_mismatch_title),
+                    body = stringResource(R.string.confirm_pair_mismatch_body),
                     tone = BannerTone.Warning,
                     icon = RunnerIcons.ShieldAlert,
                 )
@@ -283,11 +302,11 @@ fun ConfirmPairingScreen(
 
             if (needsHubSignIn) {
                 RunnerStatusBanner(
-                    title = "Sign in required for Relay-only link",
-                    body = "This link only includes a Runner Relay route. Sign in to Runner Hub first, or generate a direct LAN/Tailscale QR code.",
+                    title = stringResource(R.string.confirm_pair_relay_signin_title),
+                    body = stringResource(R.string.confirm_pair_relay_signin_body),
                     tone = BannerTone.Warning,
                     icon = RunnerIcons.Cloud,
-                    primaryActionLabel = "Sign in to Runner Hub",
+                    primaryActionLabel = stringResource(R.string.hub_sign_in_title),
                     onPrimaryAction = onSignIn,
                 )
             }
@@ -295,17 +314,24 @@ fun ConfirmPairingScreen(
             if (needsLanPermission && lanDenied && !pairing) {
                 val settingsFallback = askedLanPermission && !LocalNetworkPermission.shouldShowRationale(context)
                 RunnerStatusBanner(
-                    title = "Local network access denied",
+                    title = stringResource(R.string.confirm_pair_lan_denied_title),
                     body = if (hasNonLanRoute) {
-                        "Android blocked local network access for LAN pairing. Grant permission to pair over LAN, or continue via Tailscale / Relay."
+                        stringResource(R.string.confirm_pair_lan_denied_fallback_body)
                     } else {
-                        "Android requires Local network permission to pair with ${link.lanEndpoint()?.formatHostPort() ?: "this computer"} over LAN."
+                        stringResource(
+                            R.string.confirm_pair_lan_denied_only_body,
+                            link.lanEndpoint()?.formatHostPort() ?: stringResource(R.string.common_this_computer),
+                        )
                     },
                     tone = BannerTone.Warning,
                     icon = RunnerIcons.WifiOff,
-                    primaryActionLabel = if (settingsFallback) "Open app settings" else "Allow local network",
+                    primaryActionLabel = if (settingsFallback) {
+                        stringResource(R.string.perm_open_app_settings)
+                    } else {
+                        stringResource(R.string.perm_allow_local_network)
+                    },
                     onPrimaryAction = { requestLanPermissionOrSettings() },
-                    secondaryActionLabel = if (hasNonLanRoute) "Use Tailscale / Relay" else null,
+                    secondaryActionLabel = if (hasNonLanRoute) stringResource(R.string.confirm_pair_use_fallback) else null,
                     onSecondaryAction = if (hasNonLanRoute) {
                         { runPairing(link) }
                     } else null,
@@ -314,20 +340,26 @@ fun ConfirmPairingScreen(
 
             if (pairing) {
                 RunnerStatusBanner(
-                    title = "Connecting & pairing…",
-                    body = "Completing CPace + Noise XXpsk3 handshake and verifying $displayName's static key fingerprint.",
+                    title = stringResource(R.string.confirm_pair_in_progress_title),
+                    body = stringResource(R.string.confirm_pair_in_progress_body, displayName),
                     tone = BannerTone.Neutral,
                     icon = RunnerIcons.ShieldCheck,
                 )
             }
 
-            if (errorMessage != null) {
-                val isLocked = errorMessage!!.contains("lock", ignoreCase = true)
+            val resolvedError = originValidationError?.let {
+                LocalValidationMessages.formatOriginValidationError(it, validationStrings)
+            } ?: errorMessage
+            if (resolvedError != null) {
                 RunnerStatusBanner(
-                    title = if (isLocked) "Pairing locked" else "Couldn't pair with $displayName",
-                    body = errorMessage!!,
-                    tone = if (isLocked) BannerTone.Danger else BannerTone.Warning,
-                    icon = if (isLocked) RunnerIcons.Lock else RunnerIcons.WifiOff,
+                    title = if (isLockedError) {
+                        stringResource(R.string.confirm_pair_locked_title)
+                    } else {
+                        stringResource(R.string.confirm_pair_failed_title, displayName)
+                    },
+                    body = resolvedError,
+                    tone = if (isLockedError) BannerTone.Danger else BannerTone.Warning,
+                    icon = if (isLockedError) RunnerIcons.Lock else RunnerIcons.WifiOff,
                 )
             }
         }
@@ -340,7 +372,11 @@ fun ConfirmPairingScreen(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             RunnerPrimaryButton(
-                text = if (pairing) "Pairing…" else "Connect & pair",
+                text = if (pairing) {
+                    stringResource(R.string.confirm_pair_button_pairing)
+                } else {
+                    stringResource(R.string.confirm_pair_button)
+                },
                 icon = RunnerIcons.ShieldCheck,
                 enabled = !pairing && !needsHubSignIn,
                 onClick = {
@@ -354,18 +390,18 @@ fun ConfirmPairingScreen(
             Text(
                 text = when {
                     RouteKind.Tailscale in routes && RouteKind.Lan !in routes ->
-                        "End-to-end encrypted (Noise) inside your Tailscale tailnet."
+                        stringResource(R.string.confirm_pair_e2e_tailscale)
                     RouteKind.Lan in routes ->
-                        "End-to-end encrypted (Noise) directly over your local network."
+                        stringResource(R.string.confirm_pair_e2e_lan)
                     else ->
-                        "End-to-end encrypted (Noise) through Runner relay."
+                        stringResource(R.string.confirm_pair_e2e_relay)
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.fg3,
                 textAlign = TextAlign.Center,
             )
             Text(
-                text = "Paste a different link",
+                text = stringResource(R.string.confirm_pair_paste_different),
                 style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                 color = colors.accent,
                 modifier = Modifier
@@ -377,8 +413,9 @@ fun ConfirmPairingScreen(
     }
 }
 
+@Composable
 private fun routeBadgeLabel(route: RouteKind): String = when (route) {
-    RouteKind.Lan -> "LAN"
-    RouteKind.Tailscale -> "Tailscale"
-    RouteKind.Relay -> "Relay"
+    RouteKind.Lan -> stringResource(R.string.route_lan)
+    RouteKind.Tailscale -> stringResource(R.string.route_tailscale)
+    RouteKind.Relay -> stringResource(R.string.route_relay)
 }

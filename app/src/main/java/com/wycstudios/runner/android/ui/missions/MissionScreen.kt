@@ -1,5 +1,6 @@
 package com.wycstudios.runner.android.ui.missions
 
+import android.text.format.DateFormat
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -48,6 +49,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -56,11 +58,15 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.wycstudios.runner.android.R
 import com.wycstudios.runner.android.models.companion.ActionKind
 import com.wycstudios.runner.android.models.companion.ActionTarget
 import com.wycstudios.runner.android.models.companion.Controller
@@ -76,10 +82,12 @@ import com.wycstudios.runner.android.ui.components.RunnerCard
 import com.wycstudios.runner.android.ui.components.RunnerIcons
 import com.wycstudios.runner.android.ui.components.RunnerSecondaryButton
 import com.wycstudios.runner.android.ui.components.StatusGlyph
+import com.wycstudios.runner.android.ui.i18n.LocalAppLocale
 import com.wycstudios.runner.android.ui.navigation.AppRouter
 import com.wycstudios.runner.android.ui.navigation.Destination
 import com.wycstudios.runner.android.ui.terminal.TerminalPaneBody
 import com.wycstudios.runner.android.ui.terminal.TerminalPresentation
+import com.wycstudios.runner.android.ui.terminal.TerminalStrings
 import com.wycstudios.runner.android.ui.terminal.canReconnectTerminal
 import com.wycstudios.runner.android.ui.theme.RunnerThemeTokens
 import kotlinx.coroutines.CoroutineScope
@@ -115,6 +123,12 @@ internal fun MissionScreen(
     onActiveAgentChanged: (String?) -> Unit,
 ) {
     val colors = RunnerThemeTokens.colors
+    val context = LocalContext.current
+    val currentContext by rememberUpdatedState(context)
+    val appLocale = LocalAppLocale.current
+    val is24Hour = DateFormat.is24HourFormat(context)
+    val missionStrings = remember(context) { MissionStrings.fromContext(context) }
+    val terminalStrings = remember(context) { TerminalStrings.fromContext(context) }
     val scope = rememberCoroutineScope()
     val missionId = destination.missionId
 
@@ -162,6 +176,9 @@ internal fun MissionScreen(
             clearReplyDraft = { questionId -> hostStore.clearQuestionReplyDraft(missionId, questionId) },
             onRefresh = { refreshAfterQuestionMutation() },
             onError = { message -> actionError = message },
+            defaultAnswerError = { currentContext.getString(R.string.mission_error_answer_failed) },
+            defaultDismissError = { currentContext.getString(R.string.mission_error_dismiss_failed) },
+            defaultReopenError = { currentContext.getString(R.string.mission_error_reopen_failed) },
         )
     }
     val questionMutationState by questionActionRunner.state.collectAsState()
@@ -237,14 +254,18 @@ internal fun MissionScreen(
         lastKnownMission = cache.mission,
         confirmedAbsent = confirmedAbsent,
         refreshFailed = refreshFailed,
+        strings = missionStrings,
     )
 
-    val feedProjection = remember(mission, overview?.sessions, feedState, questionMutationState) {
+    val feedProjection = remember(mission, overview?.sessions, feedState, questionMutationState, appLocale, is24Hour, missionStrings) {
         MissionProjector.projectFeed(
             mission = mission,
             feedState = feedState,
             sessions = overview?.sessions,
             questionMutationState = questionMutationState,
+            language = appLocale,
+            is24Hour = is24Hour,
+            strings = missionStrings,
         )
     }
 
@@ -256,13 +277,14 @@ internal fun MissionScreen(
         selectedAgentSessionId?.let { MissionViewMode.Agent(it) } ?: MissionViewMode.Feed
     }
 
-    val switcher = remember(mission, overview, presentation, activeView, feedProjection.pendingAsks) {
+    val switcher = remember(mission, overview, presentation, activeView, feedProjection.pendingAsks, missionStrings) {
         MissionProjector.projectSwitcher(
             mission = mission,
             overview = overview,
             presentation = presentation,
             selectedView = activeView,
             pendingAsks = feedProjection.pendingAsks,
+            strings = missionStrings,
         )
     }
 
@@ -285,7 +307,7 @@ internal fun MissionScreen(
         scope.launch {
             try {
                 block()
-                    .onFailure { actionError = it.message ?: "Action failed." }
+                    .onFailure { actionError = it.message ?: currentContext.getString(R.string.common_action_failed_period) }
                     .onSuccess { hostStore.refreshOverview() }
             } finally {
                 actionBusy = false
@@ -405,7 +427,7 @@ internal fun MissionScreen(
                     scope.launch {
                         try {
                             hostStore.loadOlderFeed(missionId)
-                                .onFailure { actionError = it.message ?: "Failed to load earlier messages." }
+                                .onFailure { actionError = it.message ?: currentContext.getString(R.string.mission_error_load_earlier_failed) }
                         } finally {
                             loadingOlder = false
                         }
@@ -421,7 +443,7 @@ internal fun MissionScreen(
                     if (online) {
                         scope.launch { hostStore.loadFeedPage(missionId) }
                     } else {
-                        actionError = "Replacement question is not loaded on this page."
+                        actionError = currentContext.getString(R.string.mission_error_replacement_not_loaded)
                     }
                 },
                 onUpdateDraft = { text, recipients ->
@@ -437,13 +459,14 @@ internal fun MissionScreen(
                     scope.launch {
                         try {
                             hostStore.postMissionMessage(missionId, targets, trimmed)
-                                .onFailure { actionError = it.message ?: "Failed to send message." }
+                                .onFailure { actionError = it.message ?: currentContext.getString(R.string.mission_error_send_failed) }
                                 .onSuccess { hostStore.clearMissionDraftText(missionId) }
                         } finally {
                             sendingMessage = false
                         }
                     }
                 },
+                missionStrings = missionStrings,
                 modifier = Modifier.weight(1f).fillMaxWidth(),
             )
         } else {
@@ -465,6 +488,7 @@ internal fun MissionScreen(
                     lastKnownTabName = member?.let { "@${it.handle}" },
                     confirmedAbsent = presentation.isEnded,
                     refreshFailed = refreshFailed,
+                    strings = terminalStrings,
                 )
 
                 TerminalPaneBody(
@@ -505,7 +529,7 @@ private fun PendingAskCountIndicator(
         ) {
             Icon(
                 imageVector = RunnerIcons.Hand,
-                contentDescription = "$count pending questions",
+                contentDescription = pluralStringResource(R.plurals.mission_pending_questions_cd, count, count),
                 tint = colors.warnText,
                 modifier = Modifier.size(12.dp),
             )
@@ -518,7 +542,7 @@ private fun PendingAskCountIndicator(
     } else {
         Icon(
             imageVector = RunnerIcons.Hand,
-            contentDescription = "1 pending question",
+            contentDescription = pluralStringResource(R.plurals.mission_pending_questions_cd, 1, 1),
             tint = colors.warnText,
             modifier = modifier.size(15.dp),
         )
@@ -553,7 +577,7 @@ private fun MissionHeaderBar(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         IconButton(onClick = onBack) {
-            Icon(RunnerIcons.ArrowLeft, "Back", Modifier.size(20.dp), tint = colors.fg)
+            Icon(RunnerIcons.ArrowLeft, stringResource(R.string.common_back), Modifier.size(20.dp), tint = colors.fg)
         }
 
         Box(
@@ -584,7 +608,7 @@ private fun MissionHeaderBar(
                 } else {
                     Icon(
                         imageVector = RunnerIcons.Flag,
-                        contentDescription = "Mission",
+                        contentDescription = stringResource(R.string.sessions_mission_cd),
                         tint = if (presentation.isEnded) colors.fg3 else colors.accent,
                         modifier = Modifier.size(17.dp),
                     )
@@ -600,7 +624,7 @@ private fun MissionHeaderBar(
                 }
                 Icon(
                     imageVector = RunnerIcons.ChevronDown,
-                    contentDescription = "Switch mission view",
+                    contentDescription = stringResource(R.string.mission_switch_view_cd),
                     tint = colors.fg2,
                     modifier = Modifier.size(14.dp),
                 )
@@ -639,7 +663,7 @@ private fun MissionHeaderBar(
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     Text(
-                        text = "MISSION",
+                        text = stringResource(R.string.mission_section_header),
                         style = MaterialTheme.typography.labelSmall,
                         color = colors.fg3,
                     )
@@ -680,7 +704,7 @@ private fun MissionHeaderBar(
                     }
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Feed",
+                            text = stringResource(R.string.mission_feed_label),
                             style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                             color = colors.fg,
                         )
@@ -696,7 +720,7 @@ private fun MissionHeaderBar(
                         PendingAskCountIndicator(count = switcher.pendingAskCount)
                     }
                     if (switcher.feedSelected) {
-                        Icon(RunnerIcons.Check, "Selected", tint = colors.accent, modifier = Modifier.size(17.dp))
+                        Icon(RunnerIcons.Check, stringResource(R.string.common_selected), tint = colors.accent, modifier = Modifier.size(17.dp))
                     }
                 }
 
@@ -707,7 +731,7 @@ private fun MissionHeaderBar(
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
                     )
                     Text(
-                        text = "Agents",
+                        text = stringResource(R.string.mission_agents_header),
                         style = MaterialTheme.typography.labelMedium,
                         color = colors.fg3,
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
@@ -744,7 +768,7 @@ private fun MissionHeaderBar(
                                 )
                             }
                             if (member.selected) {
-                                Icon(RunnerIcons.Check, "Selected", tint = colors.accent, modifier = Modifier.size(17.dp))
+                                Icon(RunnerIcons.Check, stringResource(R.string.common_selected), tint = colors.accent, modifier = Modifier.size(17.dp))
                             } else {
                                 StatusGlyph(status = member.status, unread = member.unread, size = 17.dp)
                             }
@@ -757,7 +781,7 @@ private fun MissionHeaderBar(
 
         Box {
             IconButton(onClick = onToggleOverflow) {
-                Icon(RunnerIcons.MoreVert, "Mission menu", Modifier.size(20.dp), tint = colors.fg)
+                Icon(RunnerIcons.MoreVert, stringResource(R.string.mission_menu_cd), Modifier.size(20.dp), tint = colors.fg)
             }
             DropdownMenu(
                 expanded = overflowOpen,
@@ -766,7 +790,7 @@ private fun MissionHeaderBar(
             ) {
                 if (activeAgentReadOnly) {
                     DropdownMenuItem(
-                        text = { Text("Take control") },
+                        text = { Text(stringResource(R.string.terminal_take_control)) },
                         enabled = online && !actionBusy,
                         onClick = onTakeAgentControl,
                     )
@@ -774,7 +798,13 @@ private fun MissionHeaderBar(
                 if (presentation.canToggleRunning) {
                     DropdownMenuItem(
                         text = {
-                            Text(if (presentation.isRunning) "Stop mission" else "Resume mission")
+                            Text(
+                                if (presentation.isRunning) {
+                                    stringResource(R.string.mission_stop_action)
+                                } else {
+                                    stringResource(R.string.mission_resume_action)
+                                },
+                            )
                         },
                         leadingIcon = {
                             Icon(
@@ -789,7 +819,7 @@ private fun MissionHeaderBar(
                     )
                 }
                 DropdownMenuItem(
-                    text = { Text("Archive", color = colors.danger) },
+                    text = { Text(stringResource(R.string.common_archive), color = colors.danger) },
                     leadingIcon = {
                         Icon(
                             imageVector = RunnerIcons.Archive,
@@ -839,6 +869,7 @@ private fun MissionFeedBody(
     onReplacementNotLoaded: () -> Unit,
     onUpdateDraft: (String, List<String>) -> Unit,
     onSendMessage: () -> Unit,
+    missionStrings: MissionStrings,
     modifier: Modifier = Modifier,
 ) {
     val colors = RunnerThemeTokens.colors
@@ -913,8 +944,8 @@ private fun MissionFeedBody(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 val msg = when {
-                    connection is HostConnectionState.Connecting -> "Connecting to $hostName…"
-                    !online -> "Disconnected from $hostName"
+                    connection is HostConnectionState.Connecting -> stringResource(R.string.mission_connecting_to, hostName)
+                    !online -> stringResource(R.string.mission_disconnected_from, hostName)
                     else -> actionError.orEmpty()
                 }
                 Text(
@@ -926,9 +957,9 @@ private fun MissionFeedBody(
                     modifier = Modifier.weight(1f).padding(vertical = 8.dp),
                 )
                 if (connection.canReconnectTerminal()) {
-                    TextButton(onClick = onReconnect) { Text("Reconnect") }
+                    TextButton(onClick = onReconnect) { Text(stringResource(R.string.conn_reconnect)) }
                 } else if (actionError != null) {
-                    TextButton(onClick = onDismissError) { Text("Dismiss") }
+                    TextButton(onClick = onDismissError) { Text(stringResource(R.string.common_dismiss)) }
                 }
             }
             HorizontalDivider(thickness = 1.dp, color = colors.line)
@@ -976,6 +1007,7 @@ private fun MissionFeedBody(
                 onDismissAsk = { onDismissAsk(activeAsk.questionId) },
                 onAnswerAsk = { answer -> onAnswerAsk(activeAsk.questionId, answer) },
                 onUpdateReplyDraft = { text -> onUpdateQuestionReplyDraft(activeAsk.questionId, text) },
+                missionStrings = missionStrings,
             )
         }
 
@@ -993,16 +1025,16 @@ private fun MissionFeedBody(
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             Text(
-                                text = "Mission ended",
+                                text = stringResource(R.string.mission_ended_card_title),
                                 style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                                 color = colors.fg,
                             )
                             Text(
-                                text = "This mission is no longer present on $hostName.",
+                                text = stringResource(R.string.mission_ended_card_body, hostName),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colors.fg2,
                             )
-                            RunnerSecondaryButton(text = "Back", onClick = onBack)
+                            RunnerSecondaryButton(text = stringResource(R.string.common_back), onClick = onBack)
                         }
                     }
                 }
@@ -1023,7 +1055,11 @@ private fun MissionFeedBody(
                                 .padding(horizontal = 14.dp, vertical = 7.dp),
                         ) {
                             Text(
-                                text = if (loadingOlder) "Loading earlier…" else "Load earlier messages",
+                                text = if (loadingOlder) {
+                                    stringResource(R.string.mission_loading_earlier)
+                                } else {
+                                    stringResource(R.string.mission_load_earlier)
+                                },
                                 style = MaterialTheme.typography.labelMedium,
                                 color = colors.fg2,
                             )
@@ -1042,13 +1078,17 @@ private fun MissionFeedBody(
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Text(
-                            text = if (presentation.isLoading) "Loading mission feed…" else "No feed messages yet",
+                            text = if (presentation.isLoading) {
+                                stringResource(R.string.mission_loading_feed)
+                            } else {
+                                stringResource(R.string.mission_empty_feed_title)
+                            },
                             style = MaterialTheme.typography.titleSmall,
                             color = colors.fg2,
                         )
                         if (!presentation.isLoading && mission != null) {
                             Text(
-                                text = "Crew messages, updates, and asks will appear here in real time.",
+                                text = stringResource(R.string.mission_empty_feed_body),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colors.fg3,
                             )
@@ -1059,11 +1099,12 @@ private fun MissionFeedBody(
 
             items(projection.rows, key = { it.key }) { row ->
                 when (row) {
-                    is MissionFeedRow.MessageRow -> FeedMessageCard(row = row)
+                    is MissionFeedRow.MessageRow -> FeedMessageCard(row = row, missionStrings = missionStrings)
                     is MissionFeedRow.PendingAskRow -> {
                         val busy = row.questionId in inFlightQuestionIds
                         FeedPendingAskCard(
                             row = row,
+                            missionStrings = missionStrings,
                             canAnswer = canAnswerQuestions && !busy,
                             canDismiss = canDismissQuestions,
                             dismissEnabled = canDismissQuestions && !busy,
@@ -1077,6 +1118,7 @@ private fun MissionFeedBody(
                         val busy = row.questionId in inFlightQuestionIds
                         FeedResolvedAskCard(
                             row = row,
+                            missionStrings = missionStrings,
                             canReopen = canReopenQuestions,
                             reopenEnabled = canReopenQuestions && !busy,
                             onReopen = { onReopenAsk(row.questionId) },
@@ -1089,7 +1131,7 @@ private fun MissionFeedBody(
                             },
                         )
                     }
-                    is MissionFeedRow.AnswerRow -> FeedAnswerCard(row = row)
+                    is MissionFeedRow.AnswerRow -> FeedAnswerCard(row = row, missionStrings = missionStrings)
                     is MissionFeedRow.SignalRow -> FeedSignalRow(row = row)
                     is MissionFeedRow.UnknownRow -> FeedUnknownRow(row = row)
                 }
@@ -1102,6 +1144,7 @@ private fun MissionFeedBody(
                 members = switcher.members,
                 draft = composeDraft,
                 enabled = online && !sendingMessage,
+                missionStrings = missionStrings,
                 onUpdateDraft = onUpdateDraft,
                 onSend = onSendMessage,
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
@@ -1130,6 +1173,7 @@ private fun StickyPendingAskBar(
     onDismissAsk: () -> Unit,
     onAnswerAsk: (String) -> Unit,
     onUpdateReplyDraft: (String) -> Unit,
+    missionStrings: MissionStrings,
 ) {
     val colors = RunnerThemeTokens.colors
     val ask = asks[activeIndex]
@@ -1165,7 +1209,7 @@ private fun StickyPendingAskBar(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Text(
-                        text = MissionProjector.formatSenderLabel(ask.from),
+                        text = MissionProjector.formatSenderLabel(ask.from, missionStrings),
                         style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                         color = senderColor,
                         maxLines = 1,
@@ -1210,7 +1254,7 @@ private fun StickyPendingAskBar(
                             modifier = Modifier.size(15.dp),
                         )
                         Text(
-                            text = "${asks.size} pending",
+                            text = stringResource(R.string.mission_pending_count, asks.size),
                             style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                             color = colors.warnText,
                             maxLines = 1,
@@ -1235,7 +1279,7 @@ private fun StickyPendingAskBar(
                                 ) {
                                     Icon(
                                         imageVector = RunnerIcons.ChevronLeft,
-                                        contentDescription = "Previous pending question",
+                                        contentDescription = stringResource(R.string.mission_pending_prev_cd),
                                         tint = colors.warnText,
                                         modifier = Modifier.size(14.dp),
                                     )
@@ -1255,7 +1299,7 @@ private fun StickyPendingAskBar(
                                 ) {
                                     Icon(
                                         imageVector = RunnerIcons.ChevronRight,
-                                        contentDescription = "Next pending question",
+                                        contentDescription = stringResource(R.string.mission_pending_next_cd),
                                         tint = colors.warnText,
                                         modifier = Modifier.size(14.dp),
                                     )
@@ -1275,7 +1319,11 @@ private fun StickyPendingAskBar(
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             Text(
-                                text = if (offPageExpanded) "Hide" else "Review",
+                                text = if (offPageExpanded) {
+                                    stringResource(R.string.mission_sticky_hide)
+                                } else {
+                                    stringResource(R.string.mission_sticky_review)
+                                },
                                 style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                                 color = colors.warnText,
                                 maxLines = 1,
@@ -1306,7 +1354,7 @@ private fun StickyPendingAskBar(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Text(
-                            text = MissionProjector.formatSenderLabel(ask.from),
+                            text = MissionProjector.formatSenderLabel(ask.from, missionStrings),
                             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                             color = senderColor,
                             maxLines = 1,
@@ -1331,7 +1379,7 @@ private fun StickyPendingAskBar(
                                 .padding(horizontal = 6.dp, vertical = 1.dp),
                         ) {
                             Text(
-                                text = "Earlier page",
+                                text = stringResource(R.string.mission_earlier_page),
                                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
                                 color = colors.warnText,
                                 maxLines = 1,
@@ -1386,7 +1434,7 @@ private fun StickyJumpPill(
             modifier = Modifier.size(13.dp),
         )
         Text(
-            text = "Jump",
+            text = stringResource(R.string.mission_sticky_jump),
             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
             color = colors.warnText,
         )
@@ -1440,7 +1488,11 @@ private fun OffPageAskReviewCard(
                         modifier = Modifier.size(13.dp),
                     )
                     Text(
-                        text = if (loadingOlder) "Loading earlier…" else "Load older",
+                        text = if (loadingOlder) {
+                            stringResource(R.string.mission_loading_earlier)
+                        } else {
+                            stringResource(R.string.mission_load_older)
+                        },
                         style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
                         color = colors.fg,
                     )
@@ -1496,7 +1548,7 @@ private fun DismissQuestionPill(
             modifier = Modifier.size(13.dp),
         )
         Text(
-            text = "Dismiss",
+            text = stringResource(R.string.mission_question_dismiss),
             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
             color = tint,
             maxLines = 1,
@@ -1508,6 +1560,7 @@ private fun DismissQuestionPill(
 @Composable
 private fun FeedPendingAskCard(
     row: MissionFeedRow.PendingAskRow,
+    missionStrings: MissionStrings,
     canAnswer: Boolean,
     canDismiss: Boolean,
     dismissEnabled: Boolean,
@@ -1545,7 +1598,7 @@ private fun FeedPendingAskCard(
                 ) {
                     RoleAvatar(seed = row.from, size = 22.dp)
                     Text(
-                        text = MissionProjector.formatSenderLabel(row.from),
+                        text = MissionProjector.formatSenderLabel(row.from, missionStrings),
                         style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                         color = senderColor,
                         maxLines = 1,
@@ -1574,7 +1627,7 @@ private fun FeedPendingAskCard(
                         .padding(horizontal = 8.dp, vertical = 2.dp),
                 ) {
                     Text(
-                        text = "Needs your input",
+                        text = stringResource(R.string.mission_needs_your_input),
                         style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
                         color = colors.warnText,
                     )
@@ -1655,7 +1708,7 @@ private fun AskAnswerControls(
         }
         if (!customVisible) {
             Text(
-                text = "Or type a custom reply…",
+                text = stringResource(R.string.mission_custom_reply_prompt),
                 style = MaterialTheme.typography.labelMedium,
                 color = colors.fg2,
                 modifier = Modifier
@@ -1687,7 +1740,11 @@ private fun AskAnswerControls(
                 decorationBox = { inner ->
                     Box {
                         if (replyDraft.isEmpty()) {
-                            Text("Type your answer…", style = MaterialTheme.typography.bodyMedium, color = colors.fg3)
+                            Text(
+                                text = stringResource(R.string.mission_type_answer_placeholder),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = colors.fg3,
+                            )
                         }
                         inner()
                     }
@@ -1704,7 +1761,7 @@ private fun AskAnswerControls(
                     .padding(horizontal = 12.dp, vertical = 7.dp),
             ) {
                 Text(
-                    text = "Reply",
+                    text = stringResource(R.string.common_reply),
                     style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                     color = if (canSendAnswer) colors.accentInk else colors.fg3,
                 )
@@ -1714,11 +1771,14 @@ private fun AskAnswerControls(
 }
 
 @Composable
-private fun FeedMessageCard(row: MissionFeedRow.MessageRow) {
+private fun FeedMessageCard(
+    row: MissionFeedRow.MessageRow,
+    missionStrings: MissionStrings,
+) {
     val colors = RunnerThemeTokens.colors
     val avatarSeed = if (row.isHuman) "human" else row.from
     val senderColor = Color(PixelAvatarSpec.resolveColorHex(avatarSeed, colors.spec.avatar))
-    val senderLabel = MissionProjector.formatSenderLabel(row.from)
+    val senderLabel = MissionProjector.formatSenderLabel(row.from, missionStrings)
 
     val containerModifier = if (row.isHuman) {
         Modifier
@@ -1782,7 +1842,7 @@ private fun FeedMessageCard(row: MissionFeedRow.MessageRow) {
                                 .border(1.dp, colors.accentBorder, RoundedCornerShape(6.dp))
                                 .padding(horizontal = 6.dp, vertical = 1.dp),
                         ) {
-                            Text("Goal", style = MaterialTheme.typography.labelSmall, color = colors.accentText)
+                            Text(stringResource(R.string.mission_goal_badge), style = MaterialTheme.typography.labelSmall, color = colors.accentText)
                         }
                     }
                 }
@@ -1816,7 +1876,11 @@ private fun FeedMessageCard(row: MissionFeedRow.MessageRow) {
                         modifier = Modifier.size(13.dp),
                     )
                     Text(
-                        text = if (row.attachmentCount == 1) "1 attachment" else "${row.attachmentCount} attachments",
+                        text = pluralStringResource(
+                            R.plurals.mission_attachments_count,
+                            row.attachmentCount,
+                            row.attachmentCount,
+                        ),
                         style = MaterialTheme.typography.labelMedium,
                         color = colors.fg2,
                     )
@@ -1830,6 +1894,7 @@ private fun FeedMessageCard(row: MissionFeedRow.MessageRow) {
 @Composable
 private fun FeedResolvedAskCard(
     row: MissionFeedRow.ResolvedAskRow,
+    missionStrings: MissionStrings,
     canReopen: Boolean,
     reopenEnabled: Boolean,
     onReopen: () -> Unit,
@@ -1840,11 +1905,11 @@ private fun FeedResolvedAskCard(
     val askerMention = "@${row.from.removePrefix("@")}"
 
     val chipLabel = when (row.outcome) {
-        is ResolvedQuestionOutcome.Answered -> "Answered"
-        ResolvedQuestionOutcome.Dismissed -> "Dismissed by you"
-        is ResolvedQuestionOutcome.Withdrawn -> "Withdrawn"
-        is ResolvedQuestionOutcome.Replaced -> "Replaced"
-        is ResolvedQuestionOutcome.Unknown -> "Updated"
+        is ResolvedQuestionOutcome.Answered -> stringResource(R.string.mission_question_answered)
+        ResolvedQuestionOutcome.Dismissed -> stringResource(R.string.mission_question_dismissed_by_you)
+        is ResolvedQuestionOutcome.Withdrawn -> stringResource(R.string.mission_question_withdrawn)
+        is ResolvedQuestionOutcome.Replaced -> stringResource(R.string.mission_question_replaced)
+        is ResolvedQuestionOutcome.Unknown -> stringResource(R.string.mission_question_updated)
     }
     val isAnswered = row.outcome is ResolvedQuestionOutcome.Answered
 
@@ -1867,7 +1932,7 @@ private fun FeedResolvedAskCard(
                 itemVerticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = MissionProjector.formatSenderLabel(row.from),
+                    text = MissionProjector.formatSenderLabel(row.from, missionStrings),
                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                     color = senderColor,
                     maxLines = 1,
@@ -1929,7 +1994,7 @@ private fun FeedResolvedAskCard(
                 ResolvedQuestionOutcome.Dismissed -> {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
-                            text = "No reply sent to $askerMention.",
+                            text = stringResource(R.string.mission_question_no_reply, askerMention),
                             style = MaterialTheme.typography.bodySmall,
                             color = colors.fg2,
                         )
@@ -1951,7 +2016,7 @@ private fun FeedResolvedAskCard(
                                     modifier = Modifier.size(13.dp),
                                 )
                                 Text(
-                                    text = "Reopen",
+                                    text = stringResource(R.string.mission_question_reopen),
                                     style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                                     color = if (reopenEnabled) colors.fg else colors.fg3,
                                 )
@@ -1998,7 +2063,7 @@ private fun FeedResolvedAskCard(
                                 modifier = Modifier.size(13.dp),
                             )
                             Text(
-                                text = "View new question",
+                                text = stringResource(R.string.mission_question_view_new),
                                 style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                                 color = colors.fg,
                             )
@@ -2013,7 +2078,10 @@ private fun FeedResolvedAskCard(
 }
 
 @Composable
-private fun FeedAnswerCard(row: MissionFeedRow.AnswerRow) {
+private fun FeedAnswerCard(
+    row: MissionFeedRow.AnswerRow,
+    missionStrings: MissionStrings,
+) {
     val colors = RunnerThemeTokens.colors
     val avatarSeed = if (row.isHuman) "human" else row.from
     val senderColor = Color(PixelAvatarSpec.resolveColorHex(avatarSeed, colors.spec.avatar))
@@ -2036,13 +2104,13 @@ private fun FeedAnswerCard(row: MissionFeedRow.AnswerRow) {
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
-                    text = MissionProjector.formatSenderLabel(row.from),
+                    text = MissionProjector.formatSenderLabel(row.from, missionStrings),
                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                     color = senderColor,
                 )
                 if (!row.askerHandle.isNullOrBlank()) {
                     Text(
-                        text = "→ ${MissionProjector.formatSenderLabel(row.askerHandle)}",
+                        text = "→ ${MissionProjector.formatSenderLabel(row.askerHandle, missionStrings)}",
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.fg2,
                     )
@@ -2104,7 +2172,10 @@ private fun FeedUnknownRow(row: MissionFeedRow.UnknownRow) {
     ) {
         Icon(RunnerIcons.Info, null, tint = colors.fg3, modifier = Modifier.size(14.dp))
         Text(
-            text = "Unsupported feed item (${row.rawKind ?: "unknown"})",
+            text = stringResource(
+                R.string.mission_unsupported_feed_item,
+                row.rawKind ?: stringResource(R.string.mission_unknown_kind),
+            ),
             style = MaterialTheme.typography.bodySmall,
             color = colors.fg3,
             modifier = Modifier.weight(1f),
@@ -2120,6 +2191,7 @@ private fun MissionComposerBar(
     members: List<MissionMemberOption>,
     draft: MissionComposeDraft,
     enabled: Boolean,
+    missionStrings: MissionStrings,
     onUpdateDraft: (String, List<String>) -> Unit,
     onSend: () -> Unit,
     modifier: Modifier = Modifier,
@@ -2127,8 +2199,8 @@ private fun MissionComposerBar(
     val colors = RunnerThemeTokens.colors
     var pickerOpen by remember { mutableStateOf(false) }
     val targeted = draft.recipients.isNotEmpty()
-    val pillLabel = MissionProjector.formatRecipientPill(draft.recipients)
-    val placeholder = MissionProjector.formatComposerPlaceholder(draft.recipients)
+    val pillLabel = MissionProjector.formatRecipientPill(draft.recipients, missionStrings)
+    val placeholder = MissionProjector.formatComposerPlaceholder(draft.recipients, missionStrings)
     val canSend = enabled && draft.text.isNotBlank()
 
     Row(
@@ -2163,7 +2235,7 @@ private fun MissionComposerBar(
                 )
                 Icon(
                     imageVector = RunnerIcons.ChevronDown,
-                    contentDescription = "Choose recipient",
+                    contentDescription = stringResource(R.string.mission_choose_recipient_cd),
                     tint = if (targeted) colors.accentText else colors.fg2,
                     modifier = Modifier.size(14.dp),
                 )
@@ -2195,13 +2267,13 @@ private fun MissionComposerBar(
                 ) {
                     Icon(RunnerIcons.Users, null, tint = colors.fg2, modifier = Modifier.size(18.dp))
                     Text(
-                        text = "Crew",
+                        text = stringResource(R.string.mission_recipient_crew),
                         style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                         color = colors.fg,
                         modifier = Modifier.weight(1f),
                     )
                     if (!targeted) {
-                        Icon(RunnerIcons.Check, "Selected", tint = colors.accent, modifier = Modifier.size(16.dp))
+                        Icon(RunnerIcons.Check, stringResource(R.string.common_selected), tint = colors.accent, modifier = Modifier.size(16.dp))
                     }
                 }
 
@@ -2236,7 +2308,7 @@ private fun MissionComposerBar(
                                 modifier = Modifier.weight(1f),
                             )
                             if (isSelected) {
-                                Icon(RunnerIcons.Check, "Selected", tint = colors.accent, modifier = Modifier.size(16.dp))
+                                Icon(RunnerIcons.Check, stringResource(R.string.common_selected), tint = colors.accent, modifier = Modifier.size(16.dp))
                             }
                         }
                     }
@@ -2279,7 +2351,7 @@ private fun MissionComposerBar(
         ) {
             Icon(
                 imageVector = RunnerIcons.ArrowUp,
-                contentDescription = "Send message",
+                contentDescription = stringResource(R.string.mission_send_message_cd),
                 tint = if (canSend) colors.accentInk else colors.fg3,
                 modifier = Modifier.size(18.dp),
             )

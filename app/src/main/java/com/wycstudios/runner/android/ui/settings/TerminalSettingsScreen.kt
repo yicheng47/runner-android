@@ -45,10 +45,12 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.wycstudios.runner.android.R
 import com.wycstudios.runner.android.stores.AppPreferences
 import com.wycstudios.runner.android.stores.PreferencesStore
 import com.wycstudios.runner.android.stores.TerminalCursorStyle
@@ -74,7 +76,7 @@ fun TerminalSettingsScreen(
     var keyRowSheetOpen by remember { mutableStateOf(false) }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        RunnerTopBar(title = "Terminal", onBack = onBack)
+        RunnerTopBar(title = stringResource(R.string.settings_terminal_title), onBack = onBack)
 
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
@@ -87,12 +89,12 @@ fun TerminalSettingsScreen(
 
             item(key = "look_section") {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    RunnerSectionLabel(text = "Look")
+                    RunnerSectionLabel(text = stringResource(R.string.terminal_settings_look))
                     RunnerCard {
                         Box {
                             TerminalPrefRow(
                                 icon = RunnerIcons.TypeIcon,
-                                title = "Font",
+                                title = stringResource(R.string.terminal_settings_font),
                                 onClick = { fontMenuOpen = true },
                                 trailing = {
                                     Row(
@@ -134,14 +136,14 @@ fun TerminalSettingsScreen(
 
                         TerminalPrefRow(
                             icon = RunnerIcons.TypeIcon,
-                            title = "Text size",
+                            title = stringResource(R.string.terminal_settings_text_size),
                             trailing = {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
                                     Text(
-                                        text = "${prefs.terminalFontSizeSp} sp",
+                                        text = stringResource(R.string.common_sp, prefs.terminalFontSizeSp),
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = colors.fg2,
                                     )
@@ -159,7 +161,7 @@ fun TerminalSettingsScreen(
 
                         TerminalPrefRow(
                             icon = RunnerIcons.LineHeight,
-                            title = "Line height",
+                            title = stringResource(R.string.terminal_settings_line_height),
                             trailing = {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
@@ -184,13 +186,13 @@ fun TerminalSettingsScreen(
 
                         TerminalPrefRow(
                             icon = RunnerIcons.Terminal,
-                            title = "Cursor",
+                            title = stringResource(R.string.terminal_settings_cursor),
                             trailing = {
                                 InlineSegment(
                                     options = listOf(
-                                        TerminalCursorStyle.Block to "Block",
-                                        TerminalCursorStyle.Bar to "Bar",
-                                        TerminalCursorStyle.Line to "Line",
+                                        TerminalCursorStyle.Block to stringResource(R.string.terminal_settings_cursor_block),
+                                        TerminalCursorStyle.Bar to stringResource(R.string.terminal_settings_cursor_bar),
+                                        TerminalCursorStyle.Line to stringResource(R.string.terminal_settings_cursor_line),
                                     ),
                                     selected = prefs.terminalCursorStyle,
                                     onSelect = { preferencesStore.setTerminalCursorStyle(it) },
@@ -202,7 +204,7 @@ fun TerminalSettingsScreen(
 
                         TerminalPrefRow(
                             icon = RunnerIcons.Sparkles,
-                            title = "Blinking cursor",
+                            title = stringResource(R.string.terminal_settings_cursor_blink),
                             trailing = {
                                 RunnerSwitch(
                                     checked = prefs.terminalCursorBlink,
@@ -216,11 +218,11 @@ fun TerminalSettingsScreen(
 
             item(key = "keyboard_section") {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    RunnerSectionLabel(text = "Keyboard")
+                    RunnerSectionLabel(text = stringResource(R.string.terminal_settings_keyboard))
                     RunnerCard {
                         TerminalPrefRow(
                             icon = RunnerIcons.Keyboard,
-                            title = "Key row",
+                            title = stringResource(R.string.terminal_settings_key_row),
                             onClick = { keyRowSheetOpen = true },
                             trailing = {
                                 Row(
@@ -228,7 +230,7 @@ fun TerminalSettingsScreen(
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
                                     Text(
-                                        text = "Agent · Shell",
+                                        text = stringResource(R.string.terminal_settings_key_row_value),
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = colors.fg2,
                                     )
@@ -241,13 +243,13 @@ fun TerminalSettingsScreen(
 
                         TerminalPrefRow(
                             icon = RunnerIcons.Edit,
-                            title = "Typing",
-                            subtitle = "Draft holds keys until Send",
+                            title = stringResource(R.string.terminal_settings_typing),
+                            subtitle = stringResource(R.string.terminal_settings_typing_subtitle),
                             trailing = {
                                 InlineSegment(
                                     options = listOf(
-                                        TerminalTypingMode.Live to "Live",
-                                        TerminalTypingMode.Draft to "Draft",
+                                        TerminalTypingMode.Live to stringResource(R.string.terminal_settings_typing_live),
+                                        TerminalTypingMode.Draft to stringResource(R.string.terminal_settings_typing_draft),
                                     ),
                                     selected = prefs.terminalTypingMode,
                                     onSelect = { preferencesStore.setTerminalTypingMode(it) },
@@ -259,8 +261,8 @@ fun TerminalSettingsScreen(
 
                         TerminalPrefRow(
                             icon = RunnerIcons.Keyboard,
-                            title = "Keyboard on open",
-                            subtitle = "Show when a session opens",
+                            title = stringResource(R.string.terminal_settings_keyboard_on_open),
+                            subtitle = stringResource(R.string.terminal_settings_keyboard_on_open_subtitle),
                             trailing = {
                                 RunnerSwitch(
                                     checked = prefs.terminalKeyboardOnOpen,
@@ -274,12 +276,12 @@ fun TerminalSettingsScreen(
 
             item(key = "behavior_section") {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    RunnerSectionLabel(text = "Behavior")
+                    RunnerSectionLabel(text = stringResource(R.string.terminal_settings_behavior))
                     RunnerCard {
                         TerminalPrefRow(
                             icon = RunnerIcons.Sun,
-                            title = "Keep awake",
-                            subtitle = "While a session is open",
+                            title = stringResource(R.string.terminal_settings_keep_awake),
+                            subtitle = stringResource(R.string.terminal_settings_keep_awake_subtitle),
                             trailing = {
                                 RunnerSwitch(
                                     checked = prefs.terminalKeepAwake,
@@ -455,7 +457,7 @@ private fun PillStepper(
         ) {
             Icon(
                 RunnerIcons.Minus,
-                contentDescription = "Decrease",
+                contentDescription = stringResource(R.string.common_decrease),
                 tint = if (minusEnabled) colors.fg else colors.fg3,
                 modifier = Modifier.size(14.dp),
             )
@@ -468,7 +470,7 @@ private fun PillStepper(
         ) {
             Icon(
                 RunnerIcons.Plus,
-                contentDescription = "Increase",
+                contentDescription = stringResource(R.string.common_increase),
                 tint = if (plusEnabled) colors.fg else colors.fg3,
                 modifier = Modifier.size(14.dp),
             )
@@ -543,20 +545,31 @@ private fun KeyRowEditorSheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("Terminal key rows", style = MaterialTheme.typography.titleLarge, color = colors.fg)
+                Text(
+                    stringResource(R.string.terminal_settings_key_rows_title),
+                    style = MaterialTheme.typography.titleLarge,
+                    color = colors.fg,
+                )
                 TextButton(onClick = onReset) {
-                    Text("Reset defaults", color = colors.accent)
+                    Text(stringResource(R.string.terminal_settings_reset_defaults), color = colors.accent)
                 }
             }
 
             InlineSegment(
-                options = listOf(true to "Agent row", false to "Shell row"),
+                options = listOf(
+                    true to stringResource(R.string.terminal_settings_agent_row),
+                    false to stringResource(R.string.terminal_settings_shell_row),
+                ),
                 selected = editingAgent,
                 onSelect = { editingAgent = it },
             )
 
             Text(
-                text = "Tap keys to include or remove them from the ${if (editingAgent) "Agent" else "Shell"} keyboard bar.",
+                text = if (editingAgent) {
+                    stringResource(R.string.terminal_settings_key_rows_agent_hint)
+                } else {
+                    stringResource(R.string.terminal_settings_key_rows_shell_hint)
+                },
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.fg2,
             )
@@ -567,7 +580,18 @@ private fun KeyRowEditorSheet(
             ) {
                 for (token in AppPreferences.ALL_KEY_BAR_TOKENS) {
                     val included = token in activeKeys
-                    val label = if (token == "shiftTab") "shift+tab" else token
+                    val localizedRes = when (token) {
+                        "tab" -> R.string.terminal_key_tab
+                        "shiftTab" -> R.string.terminal_key_shift_tab
+                        "return" -> R.string.terminal_key_return
+                        "paste" -> R.string.terminal_key_paste
+                        "up" -> R.string.terminal_key_up
+                        "down" -> R.string.terminal_key_down
+                        "left" -> R.string.terminal_key_left
+                        "right" -> R.string.terminal_key_right
+                        else -> null
+                    }
+                    val label = localizedRes?.let { stringResource(it) } ?: token
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(10.dp))
@@ -589,7 +613,11 @@ private fun KeyRowEditorSheet(
                     ) {
                         Text(
                             text = label,
-                            style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace),
+                            style = if (localizedRes != null) {
+                                MaterialTheme.typography.labelLarge
+                            } else {
+                                MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace)
+                            },
                             color = if (included) colors.accent else colors.fg2,
                         )
                     }

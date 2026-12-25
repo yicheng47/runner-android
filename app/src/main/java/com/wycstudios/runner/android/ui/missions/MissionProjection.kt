@@ -1,5 +1,7 @@
 package com.wycstudios.runner.android.ui.missions
 
+import android.content.Context
+import com.wycstudios.runner.android.R
 import com.wycstudios.runner.android.models.companion.Ask
 import com.wycstudios.runner.android.models.companion.Checkout
 import com.wycstudios.runner.android.models.companion.FeedContent
@@ -13,6 +15,8 @@ import com.wycstudios.runner.android.models.companion.QuestionUpdateStatus
 import com.wycstudios.runner.android.models.companion.Session
 import com.wycstudios.runner.android.models.companion.Status
 import com.wycstudios.runner.android.stores.MissionFeedState
+import com.wycstudios.runner.android.ui.i18n.AppLocale
+import com.wycstudios.runner.android.ui.i18n.SupportedLanguage
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -21,9 +25,72 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
-import java.time.Instant
 import java.time.ZoneId
-import java.time.format.DateTimeFormatter
+
+data class MissionStrings(
+    val endedMissionTitle: String = "Ended mission",
+    val loadingMissionTitle: String = "Loading mission…",
+    val unavailableMissionTitle: String = "Mission unavailable",
+    val you: String = "you",
+    val crew: String = "Crew",
+    val messageCrewPlaceholder: String = "Message the crew",
+    val messageTargetsPlaceholder: (String) -> String = { "Message $it" },
+    val statusNeedsYou: String = "Needs you",
+    val statusWorking: String = "Working",
+    val statusStarting: String = "Starting",
+    val statusIdle: String = "Idle",
+    val statusStopped: String = "Stopped",
+    val statusError: String = "Error",
+    val agentsCount: (Int) -> String = { if (it == 1) "1 agent" else "$it agents" },
+    val asksWaitingCount: (Int) -> String = { if (it == 1) "1 ask waiting" else "$it asks waiting" },
+    val needsYouCount: (Int) -> String = { "$it needs you" },
+    val signalStarted: String = "Mission started",
+    val signalStopped: String = "Mission stopped",
+    val signalResumed: String = "Mission resumed",
+    val signalRoleJoined: (String) -> String = { "$it joined the crew" },
+    val signalRoleRemoved: (String) -> String = { "$it left the crew" },
+    val signalSlotRestarted: (String) -> String = { "$it restarted" },
+    val signalEntryTooLarge: String = "This feed entry is too large to send. View it on the host.",
+    val signalQuestionUpdate: (String) -> String = { "Question update ($it)" },
+    val signalRejectedAnswer: (String, String) -> String = { sender, answer -> "$sender answer: $answer" },
+) {
+    companion object {
+        fun fromContext(context: Context): MissionStrings {
+            val res = context.resources
+            return MissionStrings(
+                endedMissionTitle = context.getString(R.string.mission_ended_title),
+                loadingMissionTitle = context.getString(R.string.mission_loading_title),
+                unavailableMissionTitle = context.getString(R.string.mission_unavailable_title),
+                you = context.getString(R.string.common_you),
+                crew = context.getString(R.string.mission_recipient_crew),
+                messageCrewPlaceholder = context.getString(R.string.mission_composer_placeholder_crew),
+                messageTargetsPlaceholder = { targets ->
+                    context.getString(R.string.mission_composer_placeholder_targets, targets)
+                },
+                statusNeedsYou = context.getString(R.string.status_needs_you),
+                statusWorking = context.getString(R.string.status_working),
+                statusStarting = context.getString(R.string.status_starting),
+                statusIdle = context.getString(R.string.status_idle),
+                statusStopped = context.getString(R.string.status_stopped),
+                statusError = context.getString(R.string.status_error),
+                agentsCount = { count -> res.getQuantityString(R.plurals.mission_agents_count, count, count) },
+                asksWaitingCount = { count -> res.getQuantityString(R.plurals.mission_asks_waiting_count, count, count) },
+                needsYouCount = { count -> context.getString(R.string.mission_switcher_needs_you_count, count) },
+                signalStarted = context.getString(R.string.mission_signal_started),
+                signalStopped = context.getString(R.string.mission_signal_stopped),
+                signalResumed = context.getString(R.string.mission_signal_resumed),
+                signalRoleJoined = { handle -> context.getString(R.string.mission_signal_role_joined, handle) },
+                signalRoleRemoved = { handle -> context.getString(R.string.mission_signal_role_removed, handle) },
+                signalSlotRestarted = { handle -> context.getString(R.string.mission_signal_slot_restarted, handle) },
+                signalEntryTooLarge = context.getString(R.string.mission_signal_entry_too_large),
+                signalQuestionUpdate = { raw -> context.getString(R.string.mission_signal_question_update, raw) },
+                signalRejectedAnswer = { sender, answer ->
+                    context.getString(R.string.mission_signal_rejected_answer, sender, answer)
+                },
+            )
+        }
+    }
+}
 
 sealed interface MissionViewMode {
     data object Feed : MissionViewMode
@@ -302,6 +369,7 @@ data class MissionPresentation(
             lastKnownMission: Mission? = null,
             confirmedAbsent: Boolean = false,
             refreshFailed: Boolean = false,
+            strings: MissionStrings = MissionStrings(),
         ): MissionPresentation {
             val hasSeenLive = lastKnownMission != null
             val isEnded = overviewLoaded && mission == null && (hasSeenLive || confirmedAbsent)
@@ -311,9 +379,9 @@ data class MissionPresentation(
             val title = mission?.title?.ifBlank { null }
                 ?: lastKnownMission?.title?.ifBlank { null }
                 ?: when {
-                    isEnded -> "Ended mission"
-                    isLoading -> "Loading mission…"
-                    else -> "Mission unavailable"
+                    isEnded -> strings.endedMissionTitle
+                    isLoading -> strings.loadingMissionTitle
+                    else -> strings.unavailableMissionTitle
                 }
             val stateLabel = when {
                 isEnded -> "ended"
@@ -447,8 +515,6 @@ data class MissionFeedProjection(
 )
 
 object MissionProjector {
-
-    private val TIME_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("H:mm")
 
     private sealed class FoldedState {
         data object Pending : FoldedState()
@@ -608,6 +674,9 @@ object MissionProjector {
         optimisticallyReopenedIds: Set<String> = emptySet(),
         questionMutationState: QuestionMutationState = QuestionMutationState(),
         zoneId: ZoneId = ZoneId.systemDefault(),
+        language: SupportedLanguage = SupportedLanguage.English,
+        is24Hour: Boolean = true,
+        strings: MissionStrings = MissionStrings(),
     ): MissionFeedProjection {
         val entries = feedState?.entries.orEmpty()
         val hasOlderHistory = feedState?.beforeCursor != null
@@ -655,7 +724,7 @@ object MissionProjector {
         var emittedServerGoal = false
 
         for (entry in entries) {
-            val tsLabel = formatTimestamp(entry.ts, zoneId)
+            val tsLabel = formatTimestamp(entry.ts, zoneId, language, is24Hour)
             when (val content = entry.content) {
                 is FeedContent.Message -> {
                     rows.add(
@@ -727,7 +796,7 @@ object MissionProjector {
                                 key = "sig:${entry.id}",
                                 entryId = entry.id,
                                 signalName = "answer",
-                                summary = "${formatSenderLabel(entry.from)} answer: $formatted",
+                                summary = strings.signalRejectedAnswer(formatSenderLabel(entry.from, strings), formatted),
                                 timestampLabel = tsLabel,
                             ),
                         )
@@ -786,7 +855,7 @@ object MissionProjector {
                                     key = "sig:${entry.id}",
                                     entryId = entry.id,
                                     signalName = "questionUpdate",
-                                    summary = "Question update (${status.wireValue})",
+                                    summary = strings.signalQuestionUpdate(status.wireValue),
                                     timestampLabel = tsLabel,
                                 ),
                             )
@@ -818,7 +887,7 @@ object MissionProjector {
                                     key = "sig:${entry.id}",
                                     entryId = entry.id,
                                     signalName = content.signal,
-                                    summary = formatSignalSummary(entry, content),
+                                    summary = formatSignalSummary(entry, content, strings),
                                     timestampLabel = tsLabel,
                                 ),
                             )
@@ -829,7 +898,7 @@ object MissionProjector {
                                 key = "sig:${entry.id}",
                                 entryId = entry.id,
                                 signalName = content.signal,
-                                summary = formatSignalSummary(entry, content),
+                                summary = formatSignalSummary(entry, content, strings),
                                 timestampLabel = tsLabel,
                             ),
                         )
@@ -958,6 +1027,7 @@ object MissionProjector {
         presentation: MissionPresentation,
         selectedView: MissionViewMode,
         pendingAsks: List<PendingAskSummary>,
+        strings: MissionStrings = MissionStrings(),
     ): MissionSwitcherProjection {
         val sessions = overview?.sessions.orEmpty()
         val selectedAgentId = (selectedView as? MissionViewMode.Agent)?.sessionId
@@ -971,7 +1041,7 @@ object MissionProjector {
                 lead = member.lead,
                 runtimeLabel = formatRuntimeDisplay(session?.runtime),
                 status = status,
-                statusLabel = formatStatusLabel(status),
+                statusLabel = formatStatusLabel(status, strings),
                 unread = unread,
                 selected = selectedAgentId == member.session,
             )
@@ -981,15 +1051,15 @@ object MissionProjector {
         val needsYouAgentsCount = members.count { it.status.effective() == Status.NeedsYou }
         val feedHasPendingAsk = actionablePendingCount > 0
         val totalNeeds = needsYouAgentsCount + if (feedHasPendingAsk && needsYouAgentsCount == 0) 1 else 0
-        val agentCountText = if (members.size == 1) "1 agent" else "${members.size} agents"
+        val agentCountText = strings.agentsCount(members.size)
         val feedSubtitle = buildString {
             append(agentCountText)
             if (feedHasPendingAsk) {
                 append(" · ")
-                append(if (actionablePendingCount == 1) "1 ask waiting" else "$actionablePendingCount asks waiting")
+                append(strings.asksWaitingCount(actionablePendingCount))
             } else if (needsYouAgentsCount > 0) {
                 append(" · ")
-                append("$needsYouAgentsCount needs you")
+                append(strings.needsYouCount(needsYouAgentsCount))
             }
         }
 
@@ -1036,28 +1106,44 @@ object MissionProjector {
         return if (cleaned in current) current - cleaned else current + cleaned
     }
 
-    fun formatRecipientPill(recipients: List<String>): String = when {
-        recipients.isEmpty() -> "Crew"
+    fun formatRecipientPill(
+        recipients: List<String>,
+        strings: MissionStrings = MissionStrings(),
+    ): String = when {
+        recipients.isEmpty() -> strings.crew
         recipients.size == 1 -> "@${recipients[0]}"
         else -> "@${recipients[0]} +${recipients.size - 1}"
     }
 
-    fun formatComposerPlaceholder(recipients: List<String>): String = when {
-        recipients.isEmpty() -> "Message the crew"
-        recipients.size == 1 -> "Message @${recipients[0]}"
-        else -> "Message ${recipients.joinToString(", ") { "@$it" }}"
+    fun formatComposerPlaceholder(
+        recipients: List<String>,
+        strings: MissionStrings = MissionStrings(),
+    ): String = when {
+        recipients.isEmpty() -> strings.messageCrewPlaceholder
+        recipients.size == 1 -> strings.messageTargetsPlaceholder("@${recipients[0]}")
+        else -> strings.messageTargetsPlaceholder(recipients.joinToString(", ") { "@$it" })
     }
 
     fun isHumanHandle(handle: String): Boolean =
         handle.equals("human", ignoreCase = true) || handle.equals("you", ignoreCase = true)
 
-    fun formatSenderLabel(from: String): String =
-        if (isHumanHandle(from)) "you" else "@${from.removePrefix("@")}"
+    fun formatSenderLabel(
+        from: String,
+        strings: MissionStrings = MissionStrings(),
+    ): String =
+        if (isHumanHandle(from)) strings.you else "@${from.removePrefix("@")}"
 
-    fun formatTimestamp(isoTimestamp: String, zoneId: ZoneId = ZoneId.systemDefault()): String {
-        val instant = runCatching { Instant.parse(isoTimestamp) }.getOrNull() ?: return ""
-        return instant.atZone(zoneId).format(TIME_FORMATTER)
-    }
+    fun formatTimestamp(
+        isoTimestamp: String,
+        zoneId: ZoneId = ZoneId.systemDefault(),
+        language: SupportedLanguage = SupportedLanguage.English,
+        is24Hour: Boolean = true,
+    ): String = AppLocale.formatFeedTime(
+        isoTimestamp = isoTimestamp,
+        language = language,
+        zoneId = zoneId,
+        is24Hour = is24Hour,
+    )
 
     fun formatRuntimeDisplay(runtime: String?): String? = when (runtime?.lowercase()) {
         null, "" -> null
@@ -1068,42 +1154,49 @@ object MissionProjector {
         else -> runtime.replaceFirstChar { it.uppercase() }
     }
 
-    fun formatStatusLabel(status: Status): String = when (status.effective()) {
-        Status.NeedsYou -> "Needs you"
-        Status.Working -> "Working"
-        Status.Starting -> "Starting"
-        Status.Idle -> "Idle"
-        Status.Stopped -> "Stopped"
-        Status.Error -> "Error"
-        is Status.Unrecognized -> "Idle"
+    fun formatStatusLabel(
+        status: Status,
+        strings: MissionStrings = MissionStrings(),
+    ): String = when (status.effective()) {
+        Status.NeedsYou -> strings.statusNeedsYou
+        Status.Working -> strings.statusWorking
+        Status.Starting -> strings.statusStarting
+        Status.Idle -> strings.statusIdle
+        Status.Stopped -> strings.statusStopped
+        Status.Error -> strings.statusError
+        is Status.Unrecognized -> strings.statusIdle
     }
 
-    fun formatSignalSummary(entry: FeedEntry, signal: FeedContent.Signal): String {
+    fun formatSignalSummary(
+        entry: FeedEntry,
+        signal: FeedContent.Signal,
+        strings: MissionStrings = MissionStrings(),
+    ): String {
         val obj = signal.payload as? JsonObject
         val explicitMessage = obj?.get("message")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
         if (explicitMessage != null) return explicitMessage
 
-        val actor = if (entry.from.isBlank() || entry.from == "system") null else formatSenderLabel(entry.from)
+        val actor = if (entry.from.isBlank() || entry.from == "system") null else formatSenderLabel(entry.from, strings)
         val targets = entry.to.takeIf { it.isNotEmpty() }?.joinToString(", ") { "@$it" }
         return when (signal.signal) {
-            "mission_start" -> "Mission started"
-            "mission_stopped" -> "Mission stopped"
-            "mission_reopened" -> "Mission resumed"
+            "mission_start" -> strings.signalStarted
+            "mission_stopped" -> strings.signalStopped
+            "mission_reopened" -> strings.signalResumed
             "role_joined" -> {
                 val handle = obj?.get("handle")?.jsonPrimitive?.contentOrNull ?: entry.from
-                "@${handle.removePrefix("@")} joined the crew"
+                strings.signalRoleJoined("@${handle.removePrefix("@")}")
             }
             "role_removed" -> {
                 val handle = obj?.get("handle")?.jsonPrimitive?.contentOrNull ?: entry.from
-                "@${handle.removePrefix("@")} left the crew"
+                strings.signalRoleRemoved("@${handle.removePrefix("@")}")
             }
             "slot_restarted" -> {
                 val handle = obj?.get("handle")?.jsonPrimitive?.contentOrNull ?: entry.from
-                "@${handle.removePrefix("@")} restarted"
+                strings.signalSlotRestarted("@${handle.removePrefix("@")}")
             }
-            "feedEntryTooLarge" -> "This feed entry is too large to send. View it on the host."
+            "feedEntryTooLarge" -> strings.signalEntryTooLarge
             else -> {
-                val label = signal.signal.replace('_', ' ').ifBlank { "event" }
+                val label = signal.signal.ifBlank { "event" }
                 val textSnippet = obj?.get("text")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
                 buildString {
                     if (actor != null) append(actor).append(' ')

@@ -45,6 +45,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -59,13 +61,18 @@ import com.google.zxing.DecodeHintType
 import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeReader
+import com.wycstudios.runner.android.R
 import com.wycstudios.runner.android.models.PairingLink
+import com.wycstudios.runner.android.models.PairingUriError
+import com.wycstudios.runner.android.models.PairingUriException
 import com.wycstudios.runner.android.models.SecretRedactor
 import com.wycstudios.runner.android.ui.components.RunnerCard
 import com.wycstudios.runner.android.ui.components.RunnerIcons
 import com.wycstudios.runner.android.ui.components.RunnerPrimaryButton
 import com.wycstudios.runner.android.ui.components.RunnerSecondaryButton
 import com.wycstudios.runner.android.ui.components.RunnerTopBar
+import com.wycstudios.runner.android.ui.i18n.LocalValidationMessages
+import com.wycstudios.runner.android.ui.i18n.LocalValidationStrings
 import com.wycstudios.runner.android.ui.theme.RunnerThemeTokens
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -77,6 +84,8 @@ fun QrScannerScreen(
 ) {
     val colors = RunnerThemeTokens.colors
     val context = LocalContext.current
+    val resources = LocalResources.current
+    val validationStrings = remember(resources) { LocalValidationStrings.fromResources(resources) }
     val hasCameraFeature = remember {
         context.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)
     }
@@ -89,6 +98,7 @@ fun QrScannerScreen(
     var permissionRequested by remember { mutableStateOf(false) }
     var pasteText by remember { mutableStateOf("") }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    var errorKind by remember { mutableStateOf<PairingUriError?>(null) }
     var cameraError by remember { mutableStateOf<String?>(null) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -107,23 +117,32 @@ fun QrScannerScreen(
     fun submitRawLink(raw: String) {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) {
-            errorMessage = "Paste a runner://pair link from Runner on your computer."
+            errorKind = null
+            errorMessage = resources.getString(R.string.qr_paste_empty_error)
             return
         }
         PairingLink.parse(trimmed).fold(
             onSuccess = { link ->
+                errorKind = null
                 errorMessage = null
                 onLinkParsed(link)
             },
             onFailure = { err ->
-                errorMessage = SecretRedactor.redact(err.message ?: "Enter a valid runner://pair link.")
+                val kind = (err as? PairingUriException)?.error
+                errorKind = kind
+                errorMessage = LocalValidationMessages.resolvePairingError(
+                    error = kind,
+                    rawMessage = err.message,
+                    fallback = resources.getString(R.string.qr_invalid_link_error),
+                    strings = validationStrings,
+                )
             },
         )
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
         RunnerTopBar(
-            title = "Pair a computer",
+            title = stringResource(R.string.qr_title),
             onBack = onBack,
         )
 
@@ -146,10 +165,14 @@ fun QrScannerScreen(
                 ) {
                     CameraQrPreview(
                         onQrDecoded = { link ->
+                            errorKind = null
                             errorMessage = null
                             onLinkParsed(link)
                         },
-                        onInvalidQr = { msg -> errorMessage = msg },
+                        onInvalidQr = { kind, rawMsg ->
+                            errorKind = kind
+                            errorMessage = rawMsg
+                        },
                         onCameraFailure = { msg -> cameraError = msg },
                     )
                     Box(
@@ -159,7 +182,7 @@ fun QrScannerScreen(
                     )
                 }
                 Text(
-                    text = "Point your camera at the QR code in Runner → Settings → Remote access.",
+                    text = stringResource(R.string.qr_hint),
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.fg2,
                     textAlign = TextAlign.Center,
@@ -182,23 +205,22 @@ fun QrScannerScreen(
                         )
                         Text(
                             text = when {
-                                !hasCameraFeature -> "Camera unavailable"
-                                cameraError != null -> "Camera preview unavailable"
-                                else -> "Camera permission needed for QR scan"
+                                !hasCameraFeature -> stringResource(R.string.qr_camera_unavailable)
+                                cameraError != null -> stringResource(R.string.qr_preview_unavailable)
+                                else -> stringResource(R.string.qr_camera_permission_needed)
                             },
                             style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                             color = colors.fg,
                         )
                         Text(
-                            text = cameraError
-                                ?: "You can grant camera access or paste a runner://pair link directly below.",
+                            text = cameraError ?: stringResource(R.string.qr_camera_fallback_body),
                             style = MaterialTheme.typography.bodySmall,
                             color = colors.fg2,
                             textAlign = TextAlign.Center,
                         )
                         if (hasCameraFeature && !hasPermission) {
                             RunnerSecondaryButton(
-                                text = "Allow camera",
+                                text = stringResource(R.string.qr_allow_camera),
                                 onClick = { permissionLauncher.launch(Manifest.permission.CAMERA) },
                             )
                         }
@@ -219,21 +241,23 @@ fun QrScannerScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = "Paste pairing link",
+                            text = stringResource(R.string.qr_paste_link_title),
                             style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                             color = colors.fg,
                         )
                         Text(
-                            text = "Paste from clipboard",
+                            text = stringResource(R.string.qr_paste_clipboard),
                             style = MaterialTheme.typography.labelLarge,
                             color = colors.accent,
                             modifier = Modifier.clickable {
                                 val clipped = ExternalLinks.readClipboardText(context)
                                 if (clipped != null) {
                                     pasteText = clipped
+                                    errorKind = null
                                     errorMessage = null
                                 } else {
-                                    errorMessage = "Clipboard is empty."
+                                    errorKind = null
+                                    errorMessage = resources.getString(R.string.qr_clipboard_empty)
                                 }
                             },
                         )
@@ -243,6 +267,7 @@ fun QrScannerScreen(
                         value = pasteText,
                         onValueChange = {
                             pasteText = it
+                            errorKind = null
                             errorMessage = null
                         },
                         placeholder = {
@@ -271,16 +296,19 @@ fun QrScannerScreen(
                         modifier = Modifier.fillMaxWidth(),
                     )
 
-                    if (errorMessage != null) {
+                    val resolvedError = errorKind?.let {
+                        LocalValidationMessages.formatPairingUriError(it, validationStrings)
+                    } ?: errorMessage
+                    if (resolvedError != null) {
                         Text(
-                            text = errorMessage!!,
+                            text = resolvedError,
                             style = MaterialTheme.typography.bodySmall,
                             color = colors.danger,
                         )
                     }
 
                     RunnerPrimaryButton(
-                        text = "Review link & fingerprint",
+                        text = stringResource(R.string.qr_review_link),
                         enabled = pasteText.isNotBlank(),
                         onClick = { submitRawLink(pasteText) },
                     )
@@ -295,10 +323,12 @@ fun QrScannerScreen(
 @Composable
 private fun CameraQrPreview(
     onQrDecoded: (PairingLink) -> Unit,
-    onInvalidQr: (String) -> Unit,
+    onInvalidQr: (PairingUriError?, String) -> Unit,
     onCameraFailure: (String) -> Unit,
 ) {
     val context = LocalContext.current
+    val resources = LocalResources.current
+    val validationStrings = remember(resources) { LocalValidationStrings.fromResources(resources) }
     val lifecycleOwner = LocalLifecycleOwner.current
     val executor = remember { Executors.newSingleThreadExecutor() }
     val delivered = remember { AtomicBoolean(false) }
@@ -361,11 +391,15 @@ private fun CameraQrPreview(
                                                     },
                                                     onFailure = { err ->
                                                         if (!disposed.get()) {
-                                                            val redacted = SecretRedactor.redact(
-                                                                err.message ?: "Not a valid Runner pairing QR code.",
+                                                            val kind = (err as? PairingUriException)?.error
+                                                            val display = LocalValidationMessages.resolvePairingError(
+                                                                error = kind,
+                                                                rawMessage = err.message,
+                                                                fallback = resources.getString(R.string.qr_invalid_code_error),
+                                                                strings = validationStrings,
                                                             )
                                                             previewView.post {
-                                                                if (!disposed.get()) onInvalidQr(redacted)
+                                                                if (!disposed.get()) onInvalidQr(kind, display)
                                                             }
                                                         }
                                                     },
@@ -401,7 +435,7 @@ private fun CameraQrPreview(
                     } catch (err: Exception) {
                         if (!disposed.get()) {
                             previewView.post {
-                                if (!disposed.get()) onCameraFailure(err.message ?: "Unable to open camera.")
+                                if (!disposed.get()) onCameraFailure(err.message ?: resources.getString(R.string.qr_unable_open_camera))
                             }
                         }
                     }

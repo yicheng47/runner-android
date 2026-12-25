@@ -80,6 +80,9 @@ internal class TerminalView(context: Context, private val controller: TerminalCo
             if (isAttachedToWindow && hasFocus()) context.getSystemService<InputMethodManager>()?.restartInput(this)
         }
     var canAttach = false
+    var clipboardLabel: String = "Terminal"
+    var copyLabel: String = "Copy"
+    var pasteLabel: String = "Paste"
     var onText: (String, Int) -> Unit = { _, _ -> }
     var onKey: (TerminalKey, Int) -> Unit = { _, _ -> }
     var onTap: () -> Unit = {}
@@ -422,8 +425,8 @@ internal class TerminalView(context: Context, private val controller: TerminalCo
 
     private val selectionActions = object : ActionMode.Callback {
         override fun onCreateActionMode(mode: ActionMode, menu: Menu): Boolean {
-            menu.add(0, 1, 0, android.R.string.copy)
-            if (controller.interactive) menu.add(0, 2, 1, android.R.string.paste)
+            menu.add(0, 1, 0, copyLabel)
+            if (controller.interactive) menu.add(0, 2, 1, pasteLabel)
             return true
         }
 
@@ -433,7 +436,7 @@ internal class TerminalView(context: Context, private val controller: TerminalCo
             val clipboard = context.getSystemService<ClipboardManager>() ?: return false
             if (item.itemId == 1) {
                 selection?.let { range ->
-                    clipboard.setPrimaryClip(ClipData.newPlainText("Terminal", rows.selectedText(cols, range)))
+                    clipboard.setPrimaryClip(ClipData.newPlainText(clipboardLabel, rows.selectedText(cols, range)))
                 }
             } else {
                 clipboard.readText(context)?.let { controller.send(engine.paste(it)) }

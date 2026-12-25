@@ -4,10 +4,13 @@ import com.wycstudios.runner.android.BuildConfig
 import com.wycstudios.runner.android.models.Computer
 import com.wycstudios.runner.android.models.DirectEndpoint
 import com.wycstudios.runner.android.models.DirectEndpointTestResult
+import com.wycstudios.runner.android.models.DirectEndpointValidationException
 import com.wycstudios.runner.android.models.DirectProbeFailureKind
 import com.wycstudios.runner.android.models.DirectRouteDiagnostic
 import com.wycstudios.runner.android.models.Fingerprint
 import com.wycstudios.runner.android.models.OUTGOING_TURNED_OFF_ERROR
+import com.wycstudios.runner.android.models.OriginValidationError
+import com.wycstudios.runner.android.models.OriginValidationException
 import com.wycstudios.runner.android.models.OriginValidator
 import com.wycstudios.runner.android.models.PairingLink
 import com.wycstudios.runner.android.models.PinValidator
@@ -994,7 +997,7 @@ class Hosts(
             val accountCred = accountStore.currentCredential()
                 ?: return@withLock Result.failure(IllegalStateException("Sign in to Runner Hub to pair over Relay."))
             val canonicalAccountOrigin = OriginValidator.canonicalOrigin(accountCred.origin).getOrElse {
-                return@withLock Result.failure(IllegalStateException("Saved account has an invalid origin."))
+                return@withLock Result.failure(OriginValidationException(OriginValidationError.SavedAccountInvalidOrigin))
             }
             if (origin != null) {
                 val canonicalRequested = OriginValidator.canonicalOrigin(origin).getOrElse { err ->
@@ -1002,7 +1005,7 @@ class Hosts(
                 }
                 if (canonicalRequested != canonicalAccountOrigin) {
                     return@withLock Result.failure(
-                        IllegalArgumentException("Relay origin does not match the signed-in account."),
+                        OriginValidationException(OriginValidationError.RelayOriginMismatch),
                     )
                 }
             }
@@ -1254,6 +1257,7 @@ class Hosts(
             return DirectEndpointTestResult.Failed(
                 kind = DirectProbeFailureKind.Unreachable,
                 message = err.message ?: "Invalid endpoint.",
+                validationError = (err as? DirectEndpointValidationException)?.error,
             )
         }
         val keys = try {
@@ -1293,6 +1297,7 @@ class Hosts(
             return DirectEndpointTestResult.Failed(
                 kind = DirectProbeFailureKind.Unreachable,
                 message = err.message ?: "Invalid endpoint.",
+                validationError = (err as? DirectEndpointValidationException)?.error,
             )
         }
         val probe = testDirectEndpoint(fingerprint, route, normalized.address, normalized.port)
@@ -1719,7 +1724,7 @@ class Hosts(
             return when {
                 lanBlocked -> Result.failure(LocalNetworkPermissionRequiredException())
                 originMismatch -> Result.failure(
-                    IllegalArgumentException("Pairing link relay origin does not match the signed-in account."),
+                    OriginValidationException(OriginValidationError.RelayOriginMismatch),
                 )
                 else -> Result.failure(
                     IllegalStateException("No usable routes in pairing link (sign in for Relay-only links)."),
