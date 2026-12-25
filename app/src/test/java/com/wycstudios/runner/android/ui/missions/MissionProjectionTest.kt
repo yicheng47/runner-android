@@ -8,6 +8,8 @@ import com.wycstudios.runner.android.models.companion.Mission
 import com.wycstudios.runner.android.models.companion.MissionPhase
 import com.wycstudios.runner.android.models.companion.MissionState
 import com.wycstudios.runner.android.models.companion.Overview
+import com.wycstudios.runner.android.models.companion.QuestionOutcome
+import com.wycstudios.runner.android.models.companion.QuestionUpdateStatus
 import com.wycstudios.runner.android.models.companion.Session
 import com.wycstudios.runner.android.models.companion.SessionKind
 import com.wycstudios.runner.android.models.companion.SessionStatus
@@ -21,6 +23,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -81,7 +84,7 @@ class MissionProjectionTest {
     )
 
     @Test
-    fun projectsMessagesSignalsAttachmentsUnknownsAndDockedAsks() {
+    fun projectsInlinePendingAsksFoldedAnswersGoalNotesAndUnknownsWithoutDuplicateAnswerRows() {
         val pendingAsk = Ask(
             question = "q-2",
             from = "lead",
@@ -92,6 +95,8 @@ class MissionProjectionTest {
         val feedState = MissionFeedState(
             missionId = "m-1",
             beforeCursor = "cursor-page-1",
+            goal = "Cut cold search latency in half.",
+            hasServerGoal = true,
             following = true,
             hasLoadedPage = true,
             entries = listOf(
@@ -121,7 +126,7 @@ class MissionProjectionTest {
                     ts = "2026-10-20T09:13:00Z",
                     from = "human",
                     to = emptyList(),
-                    content = FeedContent.Answer("q-1", "Yes"),
+                    content = FeedContent.Answer("q-1", "Yes", note = "ship after CI"),
                 ),
                 FeedEntry(
                     id = "e-5",
@@ -154,14 +159,16 @@ class MissionProjectionTest {
         )
 
         assertTrue(projected.hasOlderHistory)
-        // Only q-2 is unanswered and docked; q-1 was answered so it renders inline as ResolvedAskRow.
-        assertEquals(1, projected.dockedAsks.size)
-        assertEquals("q-2", projected.dockedAsks[0].questionId)
-        assertEquals("9:44", projected.dockedAsks[0].timestampLabel)
-        assertEquals(listOf("Enable it", "Keep it opt-in"), projected.dockedAsks[0].choices)
+        // Only q-2 is pending (inline + tracked in pendingAsks); q-1 folded into one ResolvedAskRow with NO standalone AnswerRow!
+        assertEquals(1, projected.pendingAsks.size)
+        assertEquals("q-2", projected.pendingAsks[0].questionId)
+        assertEquals("9:44", projected.pendingAsks[0].timestampLabel)
+        assertFalse(projected.pendingAsks[0].isOffPage)
+        assertEquals("ask:e-6", projected.pendingAsks[0].rowKey)
+        assertEquals(listOf("Enable it", "Keep it opt-in"), projected.pendingAsks[0].choices)
 
-        // e-6 is docked, so feed rows exclude e-6 to avoid duplicate ask controls.
-        assertEquals(6, projected.rows.size)
+        // Rows: e-1 msg, e-2 mission_start, server goal, e-3 resolved ask (e-4 suppressed!), e-5 msg, e-6 pending ask, e-7 unknown.
+        assertEquals(7, projected.rows.size)
         val humanMsg = projected.rows[0] as MissionFeedRow.MessageRow
         assertTrue(humanMsg.isHuman)
         assertEquals(2, humanMsg.attachmentCount)
@@ -170,35 +177,263 @@ class MissionProjectionTest {
         val sig = projected.rows[1] as MissionFeedRow.SignalRow
         assertEquals("Mission started", sig.summary)
 
-        val resolvedAsk = projected.rows[2] as MissionFeedRow.ResolvedAskRow
-        assertEquals("q-1", resolvedAsk.questionId)
-        assertEquals("Yes", resolvedAsk.answerText)
+        val goalRow = projected.rows[2] as MissionFeedRow.MessageRow
+        assertTrue(goalRow.isGoal)
+        assertTrue(goalRow.isHuman)
+        assertEquals("Cut cold search latency in half.", goalRow.text)
+        assertEquals("9:10", goalRow.timestampLabel)
 
-        val answer = projected.rows[3] as MissionFeedRow.AnswerRow
-        assertTrue(answer.isHuman)
-        assertEquals("coder", answer.askerHandle)
+        val resolvedAsk = projected.rows[3] as MissionFeedRow.ResolvedAskRow
+        assertEquals("q-1", resolvedAsk.questionId)
+        val answered = resolvedAsk.outcome as ResolvedQuestionOutcome.Answered
+        assertEquals("Yes", answered.choice)
+        assertEquals("ship after CI", answered.note)
+        assertEquals("Yes — ship after CI", answered.formattedText)
+
+        assertTrue("Loaded Ask answer must not emit a duplicate AnswerRow", projected.rows.none { it is MissionFeedRow.AnswerRow })
 
         val agentMsg = projected.rows[4] as MissionFeedRow.MessageRow
         assertFalse(agentMsg.isHuman)
         assertEquals(listOf("lead"), agentMsg.recipients)
 
-        val unknown = projected.rows[5] as MissionFeedRow.UnknownRow
+        val inlinePending = projected.rows[5] as MissionFeedRow.PendingAskRow
+        assertEquals("q-2", inlinePending.questionId)
+        assertEquals("lead", inlinePending.from)
+
+        val unknown = projected.rows[6] as MissionFeedRow.UnknownRow
         assertEquals("futureWidget", unknown.rawKind)
 
-        // Optimistically answering q-2 removes it from the dock immediately.
+        // Optimistically answering q-2 folds it into ResolvedAskRow and removes it from pendingAsks immediately.
         val afterOptimistic = MissionProjector.projectFeed(
             mission = mission,
             feedState = feedState,
-            optimisticallyAnsweredIds = setOf("q-2"),
+            optimisticallyResolvedOutcomes = mapOf("q-2" to ResolvedQuestionOutcome.Answered("Enable it")),
             zoneId = ZoneOffset.UTC,
         )
-        assertTrue(afterOptimistic.dockedAsks.isEmpty())
+        assertTrue(afterOptimistic.pendingAsks.isEmpty())
+        val optimisticResolved = afterOptimistic.rows[5] as MissionFeedRow.ResolvedAskRow
+        assertEquals(ResolvedQuestionOutcome.Answered("Enable it"), optimisticResolved.outcome)
     }
 
     @Test
-    fun missionSwitcherComputesOtherViewNeedsYouIndicatorAcrossFeedAndAgents() {
-        val pendingAsk = Ask(question = "q-1", from = "lead", prompt = "Ship?", choices = listOf("Yes"))
-        val mission = sampleMission(asks = listOf(pendingAsk))
+    fun goalPlacementLegacyFallbackAndRetiredSignalsMatchSpec() {
+        // 1. Server goal without mission_start places at index 0 when hasOlderHistory == false, withheld while hasOlderHistory == true.
+        val noStartOldestPage = MissionFeedState(
+            missionId = "m-1",
+            beforeCursor = null,
+            goal = "Ship cleanly",
+            hasServerGoal = true,
+            entries = listOf(FeedEntry("e1", "2026-10-20T09:00:00Z", "coder", emptyList(), FeedContent.Message("Hi"))),
+        )
+        val projectedStart = MissionProjector.projectFeed(null, noStartOldestPage, zoneId = ZoneOffset.UTC)
+        assertEquals(2, projectedStart.rows.size)
+        val firstGoal = projectedStart.rows[0] as MissionFeedRow.MessageRow
+        assertTrue(firstGoal.isGoal)
+        assertEquals("Ship cleanly", firstGoal.text)
+
+        val noStartHasOlder = noStartOldestPage.copy(beforeCursor = "older-cursor")
+        val projectedMiddle = MissionProjector.projectFeed(null, noStartHasOlder, zoneId = ZoneOffset.UTC)
+        assertEquals(1, projectedMiddle.rows.size)
+        assertFalse((projectedMiddle.rows[0] as MissionFeedRow.MessageRow).isGoal)
+
+        // 2. Legacy <= v0.22.2 mission_goal signal renders as Goal ONLY when !hasServerGoal.
+        val legacyGoalEntry = FeedEntry(
+            "e-legacy-goal",
+            "2026-10-20T09:00:00Z",
+            "human",
+            emptyList(),
+            FeedContent.Signal("mission_goal", buildJsonObject { put("text", "Legacy goal") }),
+        )
+        val legacyProjected = MissionProjector.projectFeed(
+            null,
+            MissionFeedState("m-1", entries = listOf(legacyGoalEntry), goal = null, hasServerGoal = false),
+            zoneId = ZoneOffset.UTC,
+        )
+        val legacyRow = legacyProjected.rows.single() as MissionFeedRow.MessageRow
+        assertTrue(legacyRow.isGoal)
+        assertEquals("Legacy goal", legacyRow.text)
+
+        val serverEmptyGoalProjected = MissionProjector.projectFeed(
+            null,
+            MissionFeedState("m-1", entries = listOf(legacyGoalEntry), goal = null, hasServerGoal = true),
+            zoneId = ZoneOffset.UTC,
+        )
+        assertTrue("Legacy mission_goal must fall back to plain SignalRow when hasServerGoal=true", serverEmptyGoalProjected.rows.single() is MissionFeedRow.SignalRow)
+
+        // 3. Retired human_said / ask_lead and rejected signals stay plain SignalRows.
+        val retiredAndRejected = listOf("human_said", "ask_lead", "ask", "respond", "dismiss_question", "reopen_question", "withdraw_question")
+            .mapIndexed { idx, name ->
+                FeedEntry(
+                    "s-$idx",
+                    "2026-10-20T09:0$idx:00Z",
+                    "coder",
+                    emptyList(),
+                    FeedContent.Signal(name, buildJsonObject { put("text", "ignored special-case") }),
+                )
+            }
+        val signalProj = MissionProjector.projectFeed(null, MissionFeedState("m-1", entries = retiredAndRejected), zoneId = ZoneOffset.UTC)
+        assertEquals(retiredAndRejected.size, signalProj.rows.size)
+        assertTrue(signalProj.rows.all { it is MissionFeedRow.SignalRow })
+    }
+
+    @Test
+    fun chronologicalLifecycleFoldingHandlesNonHumanAnswersDismissReopenWithdrawReplaceAndPartialPages() {
+        val q1Ask = FeedEntry("e1", "2026-10-20T09:01:00Z", "router", emptyList(), FeedContent.Ask("q1", "Ship?", listOf("Yes", "No")))
+        val spoofedAnswer = FeedEntry("e2", "2026-10-20T09:02:00Z", "coder", emptyList(), FeedContent.Answer("q1", "Yes"))
+        val upperHumanSpoof = FeedEntry("e2b", "2026-10-20T09:02:30Z", "Human", emptyList(), FeedContent.Answer("q1", "Yes"))
+        val dismissQ1 = FeedEntry("e3", "2026-10-20T09:03:00Z", "human", emptyList(), FeedContent.QuestionUpdate("q1", QuestionUpdateStatus.Dismissed))
+        val reopenQ1 = FeedEntry("e4", "2026-10-20T09:04:00Z", "human", emptyList(), FeedContent.QuestionUpdate("q1", QuestionUpdateStatus.Reopened))
+        val replaceQ1 = FeedEntry(
+            "e5",
+            "2026-10-20T09:05:00Z",
+            "lead",
+            emptyList(),
+            FeedContent.Ask("q2", "Ship after QA?", listOf("Yes", "Hold"), replaces = "q1", reason = "clarified"),
+        )
+        val q3Ask = FeedEntry(
+            "e6",
+            "2026-10-20T09:06:00Z",
+            "qa",
+            emptyList(),
+            FeedContent.Ask("q3", "Run smoke?", null, outcome = QuestionOutcome.Dismissed),
+        )
+        val q3Reopen = FeedEntry("e7", "2026-10-20T09:07:00Z", "human", emptyList(), FeedContent.QuestionUpdate("q3", QuestionUpdateStatus.Reopened))
+        val q4Ask = FeedEntry("e8", "2026-10-20T09:08:00Z", "qa", emptyList(), FeedContent.Ask("q4", "Need logs?", null))
+        val q4Withdraw = FeedEntry("e9", "2026-10-20T09:09:00Z", "qa", emptyList(), FeedContent.QuestionUpdate("q4", QuestionUpdateStatus.Withdrawn, reason = "found them"))
+
+        val mission = sampleMission(
+            asks = listOf(
+                Ask("q-offpage", "reviewer", "Approve older migration?", listOf("Approve")),
+                Ask("q1", "coder", "Ship?", listOf("Yes", "No")), // stale overview entry + router fallback!
+                Ask("q4", "qa", "Need logs?", null), // stale overview entry already withdrawn!
+            ),
+        )
+
+        // 1. Before dismiss: non-human Answers render as muted SignalRows and do NOT resolve q1; router falls back to coder.
+        val spoofCheck = MissionProjector.projectFeed(
+            mission = mission,
+            feedState = MissionFeedState("m-1", entries = listOf(q1Ask, spoofedAnswer, upperHumanSpoof)),
+            zoneId = ZoneOffset.UTC,
+        )
+        assertEquals(3, spoofCheck.rows.size)
+        val q1Pending = spoofCheck.rows[0] as MissionFeedRow.PendingAskRow
+        assertEquals("coder", q1Pending.from)
+        assertTrue(spoofCheck.rows[1] is MissionFeedRow.SignalRow)
+        assertTrue(spoofCheck.rows[2] is MissionFeedRow.SignalRow)
+        assertEquals(listOf("q-offpage", "q4", "q1"), spoofCheck.pendingAsks.map { it.questionId })
+        assertTrue(spoofCheck.pendingAsks[0].isOffPage)
+        assertTrue(spoofCheck.pendingAsks[1].isOffPage)
+        assertFalse(spoofCheck.pendingAsks[2].isOffPage)
+
+        // 2. Full chronological stream:
+        //    - q1: Dismissed -> Reopened (silent!) -> Replaced by q2 (row key points to q2)
+        //    - q2: Pending
+        //    - q3: wire outcome Dismissed -> Reopened in place -> Pending!
+        //    - q4: Withdrawn ("found them") -> NEVER promoted into pendingAsks even though stale mission.asks has it!
+        val full = MissionProjector.projectFeed(
+            mission = mission,
+            feedState = MissionFeedState(
+                "m-1",
+                entries = listOf(q1Ask, spoofedAnswer, dismissQ1, reopenQ1, replaceQ1, q3Ask, q3Reopen, q4Ask, q4Withdraw),
+            ),
+            zoneId = ZoneOffset.UTC,
+        )
+        val q1Row = full.rows.filterIsInstance<MissionFeedRow.ResolvedAskRow>().single { it.questionId == "q1" }
+        assertEquals(ResolvedQuestionOutcome.Replaced("q2", "clarified"), q1Row.outcome)
+        assertEquals("ask:e5", full.questionRowKeys["q2"])
+
+        val q2Row = full.rows.filterIsInstance<MissionFeedRow.PendingAskRow>().single { it.questionId == "q2" }
+        assertEquals("lead", q2Row.from)
+
+        val q3Row = full.rows.filterIsInstance<MissionFeedRow.PendingAskRow>().single { it.questionId == "q3" }
+        assertEquals("qa", q3Row.from)
+
+        val q4Row = full.rows.filterIsInstance<MissionFeedRow.ResolvedAskRow>().single { it.questionId == "q4" }
+        assertEquals(ResolvedQuestionOutcome.Withdrawn("found them"), q4Row.outcome)
+
+        // Reopened must never emit a separate visible row.
+        assertEquals(listOf("q-offpage", "q2", "q3"), full.pendingAsks.map { it.questionId })
+
+        // Replacement lookup STILL works after q2 resolves!
+        val afterQ2Answered = MissionProjector.projectFeed(
+            mission = mission,
+            feedState = MissionFeedState(
+                "m-1",
+                entries = listOf(
+                    q1Ask,
+                    replaceQ1,
+                    FeedEntry("e10", "2026-10-20T09:10:00Z", "human", emptyList(), FeedContent.Answer("q2", "Yes", "looks good")),
+                ),
+            ),
+            zoneId = ZoneOffset.UTC,
+        )
+        assertEquals("ask:e5", afterQ2Answered.questionRowKeys["q2"])
+        val resolvedQ2 = afterQ2Answered.rows.filterIsInstance<MissionFeedRow.ResolvedAskRow>().single { it.questionId == "q2" }
+        assertEquals("Yes — looks good", (resolvedQ2.outcome as ResolvedQuestionOutcome.Answered).formattedText)
+
+        // 3. Partial pages: standalone Answer and standalone QuestionUpdate(Dismissed/Withdrawn) render cleanly without duplication after loadOlderFeed.
+        val partialAns = FeedEntry("pa1", "2026-10-20T09:11:00Z", "human", emptyList(), FeedContent.Answer("q-old-ans", "Approve", "with tests"))
+        val partialDismiss = FeedEntry(
+            "pd1",
+            "2026-10-20T09:12:00Z",
+            "human",
+            emptyList(),
+            FeedContent.QuestionUpdate("q-old-dis", QuestionUpdateStatus.Dismissed, asker = "reviewer", prompt = "Drop cache?"),
+        )
+        val partialWithdraw = FeedEntry(
+            "pw1",
+            "2026-10-20T09:13:00Z",
+            "qa",
+            emptyList(),
+            FeedContent.QuestionUpdate("q-old-wd", QuestionUpdateStatus.Withdrawn, reason = "fixed", asker = "qa", prompt = "Retry?"),
+        )
+        val partialProj = MissionProjector.projectFeed(
+            mission = sampleMission(asks = listOf(Ask("q-old-dis", "reviewer", "Drop cache?", null))),
+            feedState = MissionFeedState("m-1", beforeCursor = "pa1", entries = listOf(partialAns, partialDismiss, partialWithdraw)),
+            zoneId = ZoneOffset.UTC,
+        )
+        assertTrue("Closed off-page ask must not be promoted into pendingAsks", partialProj.pendingAsks.isEmpty())
+        val standaloneAnsRow = partialProj.rows[0] as MissionFeedRow.AnswerRow
+        assertEquals("Approve", standaloneAnsRow.choice)
+        assertEquals("with tests", standaloneAnsRow.note)
+        assertEquals("Approve — with tests", standaloneAnsRow.text)
+        val standaloneDisRow = partialProj.rows[1] as MissionFeedRow.ResolvedAskRow
+        assertEquals("reviewer", standaloneDisRow.from)
+        assertEquals("Drop cache?", standaloneDisRow.prompt)
+        assertEquals(ResolvedQuestionOutcome.Dismissed, standaloneDisRow.outcome)
+        val standaloneWdRow = partialProj.rows[2] as MissionFeedRow.ResolvedAskRow
+        assertEquals("qa", standaloneWdRow.from)
+        assertEquals("Retry?", standaloneWdRow.prompt)
+        assertEquals(ResolvedQuestionOutcome.Withdrawn("fixed"), standaloneWdRow.outcome)
+
+        // Once loadOlderFeed prepends the original Ask entries, duplicates vanish and each question renders ONCE!
+        val olderAsks = listOf(
+            FeedEntry("oa1", "2026-10-20T08:50:00Z", "coder", emptyList(), FeedContent.Ask("q-old-ans", "Merge?", listOf("Approve"))),
+            FeedEntry("oa2", "2026-10-20T08:51:00Z", "reviewer", emptyList(), FeedContent.Ask("q-old-dis", "Drop cache?", null)),
+            FeedEntry("oa3", "2026-10-20T08:52:00Z", "qa", emptyList(), FeedContent.Ask("q-old-wd", "Retry?", null)),
+        )
+        val mergedProj = MissionProjector.projectFeed(
+            mission = sampleMission(),
+            feedState = MissionFeedState("m-1", beforeCursor = null, entries = olderAsks + listOf(partialAns, partialDismiss, partialWithdraw)),
+            zoneId = ZoneOffset.UTC,
+        )
+        assertEquals(3, mergedProj.rows.size)
+        assertTrue(mergedProj.rows.all { it is MissionFeedRow.ResolvedAskRow })
+        assertTrue(mergedProj.rows.none { it is MissionFeedRow.AnswerRow })
+    }
+
+    @Test
+    fun missionSwitcherComputesPendingCountAndOtherViewNeedsYouAcrossFeedAndAgents() {
+        val pendingAsks = listOf(
+            PendingAskSummary("q-1", "lead", "Ship?", listOf("Yes"), "9:44", isOffPage = false, rowKey = "ask:e1"),
+            PendingAskSummary("q-2", "qa", "Tag?", listOf("Yes"), "9:45", isOffPage = false, rowKey = "ask:e2"),
+        )
+        val mission = sampleMission(
+            asks = listOf(
+                Ask("q-1", "lead", "Ship?", listOf("Yes")),
+                Ask("q-2", "qa", "Tag?", listOf("Yes")),
+            ),
+        )
         val overview = sampleOverview(
             mission = mission,
             leadStatus = Status.Working,
@@ -206,23 +441,24 @@ class MissionProjectionTest {
             reviewerStatus = Status.Idle,
         )
         val pres = MissionPresentation.project(overviewLoaded = true, missionId = "m-1", mission = mission)
-        val docked = listOf(DockedAskItem("q-1", "lead", "Ship?", listOf("Yes"), "9:44"))
 
-        // On Feed while @coder needs approval -> amber dot appears.
-        val onFeed = MissionProjector.projectSwitcher(mission, overview, pres, MissionViewMode.Feed, docked)
+        // On Feed with 2 pending asks while @coder needs approval -> pendingAskCount == 2 and otherViewNeedsYou == true.
+        val onFeed = MissionProjector.projectSwitcher(mission, overview, pres, MissionViewMode.Feed, pendingAsks)
         assertTrue(onFeed.feedSelected)
         assertNull(onFeed.activeMember)
         assertTrue(onFeed.otherViewNeedsYou)
+        assertEquals(2, onFeed.pendingAskCount)
         assertEquals(Status.NeedsYou, onFeed.headerStatus)
 
-        // On @coder while Feed still has pending ask -> amber dot appears for Feed!
-        val onCoder = MissionProjector.projectSwitcher(mission, overview, pres, MissionViewMode.Agent("s-coder"), docked)
+        // On @coder while Feed still has 2 pending asks -> pendingAskCount == 2 and otherViewNeedsYou == true!
+        val onCoder = MissionProjector.projectSwitcher(mission, overview, pres, MissionViewMode.Agent("s-coder"), pendingAsks)
         assertFalse(onCoder.feedSelected)
         assertEquals("coder", onCoder.activeMember?.handle)
         assertTrue(onCoder.otherViewNeedsYou)
+        assertEquals(2, onCoder.pendingAskCount)
         assertEquals(Status.NeedsYou, onCoder.headerStatus)
 
-        // On @coder when NO ask is pending and no other agent needs input -> amber dot is false.
+        // On @coder when NO ask is pending and no other agent needs input -> otherViewNeedsYou == false.
         val onCoderNoAsk = MissionProjector.projectSwitcher(
             mission.copy(asks = emptyList()),
             overview,
@@ -231,8 +467,9 @@ class MissionProjectionTest {
             emptyList(),
         )
         assertFalse(onCoderNoAsk.otherViewNeedsYou)
+        assertEquals(0, onCoderNoAsk.pendingAskCount)
 
-        // On @reviewer when @coder needs input -> amber dot is true!
+        // On @reviewer when @coder needs input -> otherViewNeedsYou == true!
         val onReviewer = MissionProjector.projectSwitcher(
             mission.copy(asks = emptyList()),
             overview,
@@ -264,32 +501,44 @@ class MissionProjectionTest {
     }
 
     @Test
-    fun hostStoreRetainsMissionDraftsAcrossDisconnectAndClearsTextAfterSend() {
+    fun hostStoreRetainsMissionAndQuestionReplyDraftsAcrossDisconnect() {
         val scope = TestScope(StandardTestDispatcher())
         val store = HostStore(fingerprint = "fp-1", scope = scope)
 
         store.updateMissionDraft("m-1", "Check benchmarks", listOf("@coder", "reviewer"))
+        store.updateQuestionReplyDraft("m-1", "q-1", "Wait for nightly CI")
+        store.updateQuestionReplyDraft("m-1", "q-2", "Keep opt-in")
+
         val saved = store.missionDrafts.value["m-1"]
         assertEquals("Check benchmarks", saved?.text)
         assertEquals(listOf("coder", "reviewer"), saved?.recipients)
+        assertEquals("Wait for nightly CI", store.questionReplyDrafts.value["m-1" to "q-1"])
+        assertEquals("Keep opt-in", store.questionReplyDrafts.value["m-1" to "q-2"])
 
-        // Transport disconnect preserves unsent mission drafts.
+        // Transport disconnect preserves unsent mission and per-question reply drafts.
         store.unbindClient(preserveState = true)
         assertEquals("Check benchmarks", store.missionDrafts.value["m-1"]?.text)
-        assertEquals(listOf("coder", "reviewer"), store.missionDrafts.value["m-1"]?.recipients)
+        assertEquals("Wait for nightly CI", store.questionReplyDrafts.value["m-1" to "q-1"])
+        assertEquals("Keep opt-in", store.questionReplyDrafts.value["m-1" to "q-2"])
 
-        // Clearing text keeps selected recipients for follow-ups.
+        // Clearing one question draft leaves other question drafts untouched.
+        store.clearQuestionReplyDraft("m-1", "q-1")
+        assertNull(store.questionReplyDrafts.value["m-1" to "q-1"])
+        assertEquals("Keep opt-in", store.questionReplyDrafts.value["m-1" to "q-2"])
+
+        // Clearing composer text keeps selected recipients for follow-ups.
         store.clearMissionDraftText("m-1")
         assertEquals("", store.missionDrafts.value["m-1"]?.text)
         assertEquals(listOf("coder", "reviewer"), store.missionDrafts.value["m-1"]?.recipients)
 
-        // Full unbind without preserving clears drafts.
+        // Full unbind without preserving clears all drafts.
         store.unbindClient(preserveState = false)
         assertTrue(store.missionDrafts.value.isEmpty())
+        assertTrue(store.questionReplyDrafts.value.isEmpty())
     }
 
     @Test
-    fun stoppedMissionWithStoredRunningStateShowsResumeUntilMembersAreLive() {
+    fun stoppedMissionWithStoredRunningStateShowsResumeAndHidesPendingActionBadges() {
         val stoppedPhaseMission = sampleMission(
             state = MissionState.Running,
             phase = MissionPhase.Ended,
@@ -301,7 +550,6 @@ class MissionProjectionTest {
             reviewerStatus = Status.Stopped,
         )
 
-        // runnerd keeps stored mission.state == Running while phase == Ended and live_session_count == 0.
         val stoppedPres = MissionPresentation.project(
             overviewLoaded = true,
             missionId = "m-1",
@@ -316,15 +564,14 @@ class MissionProjectionTest {
             allStoppedOverview,
             stoppedPres,
             MissionViewMode.Feed,
-            emptyList(),
+            listOf(PendingAskSummary("q-old", "lead", "Old?", null, null, false, "ask:e1")),
         )
         assertEquals(Status.Stopped, stoppedSwitcher.headerStatus)
+        assertEquals(0, stoppedSwitcher.pendingAskCount)
 
-        // Even with phase == null, all member sessions Stopped means not running (resumable).
         val nullPhaseMission = sampleMission(state = MissionState.Running, phase = null)
         assertFalse(MissionPresentation.isMissionRunning(nullPhaseMission, allStoppedOverview.sessions))
 
-        // Once resumed with at least one live member session, it becomes stoppable again.
         val resumedMission = sampleMission(state = MissionState.Running, phase = MissionPhase.Working)
         val partialLiveOverview = sampleOverview(
             mission = resumedMission,
@@ -340,5 +587,6 @@ class MissionProjectionTest {
         )
         assertTrue(resumedPres.isRunning)
         assertEquals("running", resumedPres.stateLabel)
+        assertNotNull(resumedPres.crewName)
     }
 }

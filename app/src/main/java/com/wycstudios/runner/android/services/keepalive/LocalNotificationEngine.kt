@@ -282,6 +282,7 @@ class LocalNotificationEngine {
         for (entry in appended.entries) {
             when (val content = entry.content) {
                 is FeedContent.Ask -> {
+                    if (content.outcome != null) continue
                     val askKey = "${appended.mission}:${content.question}"
                     if (!state.seenAskQuestions.add(askKey)) continue
                     if (!prefs.notifyMissionAsk || hostMuted || viewingFeed) continue

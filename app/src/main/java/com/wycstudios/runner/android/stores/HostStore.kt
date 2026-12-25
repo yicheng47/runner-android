@@ -69,6 +69,8 @@ data class MissionFeedState(
     /** Entries normalized to canonical chronological (oldest-first) order. */
     val entries: List<FeedEntry> = emptyList(),
     val beforeCursor: String? = null,
+    val goal: String? = null,
+    val hasServerGoal: Boolean = false,
     val following: Boolean = false,
     val hasLoadedPage: Boolean = false,
 )
@@ -226,6 +228,9 @@ class HostStore(
 
     private val _missionDrafts = MutableStateFlow<Map<String, MissionComposeDraft>>(emptyMap())
     val missionDrafts: StateFlow<Map<String, MissionComposeDraft>> = _missionDrafts.asStateFlow()
+
+    private val _questionReplyDrafts = MutableStateFlow<Map<Pair<String, String>, String>>(emptyMap())
+    val questionReplyDrafts: StateFlow<Map<Pair<String, String>, String>> = _questionReplyDrafts.asStateFlow()
 
     private val _terminals = MutableStateFlow<Map<String, TerminalSessionState>>(emptyMap())
     val terminals: StateFlow<Map<String, TerminalSessionState>> = _terminals.asStateFlow()
@@ -509,6 +514,7 @@ class HostStore(
             _catalog.value = null
             _feeds.value = emptyMap()
             _missionDrafts.value = emptyMap()
+            _questionReplyDrafts.value = emptyMap()
         } else {
             resetTransportAttachmentsOnDisconnect()
         }
@@ -613,6 +619,17 @@ class HostStore(
                 map + (missionId to current.copy(text = ""))
             }
         }
+    }
+
+    fun updateQuestionReplyDraft(missionId: String, questionId: String, text: String) {
+        val key = missionId to questionId
+        _questionReplyDrafts.update { map ->
+            if (text.isEmpty()) map - key else map + (key to text)
+        }
+    }
+
+    fun clearQuestionReplyDraft(missionId: String, questionId: String) {
+        _questionReplyDrafts.update { it - (missionId to questionId) }
     }
 
     suspend fun refreshOverview(): Result<Overview> {
@@ -848,9 +865,17 @@ class HostStore(
                         )
                     }
                 }
+                val nextHasServerGoal = if (before == null) page.goal != null else existing.hasServerGoal
+                val nextGoal = if (before == null) {
+                    page.goal?.trim()?.takeIf { it.isNotEmpty() }
+                } else {
+                    existing.goal
+                }
                 current + (missionId to existing.copy(
                     entries = merged,
                     beforeCursor = nextCursor,
+                    goal = nextGoal,
+                    hasServerGoal = nextHasServerGoal,
                     hasLoadedPage = true,
                 ))
             }
@@ -898,6 +923,22 @@ class HostStore(
         val client = boundClient ?: return Result.failure(IllegalStateException("Host is not connected."))
         onActivity?.invoke()
         return client.request { id -> ClientMessage.Answer(AnswerRequest(id, missionId, questionId, text)) }.map { }
+    }
+
+    suspend fun dismissQuestion(missionId: String, questionId: String): Result<Unit> {
+        val client = boundClient ?: return Result.failure(IllegalStateException("Host is not connected."))
+        onActivity?.invoke()
+        return client.request { id ->
+            ClientMessage.Action(ActionRequest.DismissQuestion(id = id, mission = missionId, question = questionId))
+        }.map { }
+    }
+
+    suspend fun reopenQuestion(missionId: String, questionId: String): Result<Unit> {
+        val client = boundClient ?: return Result.failure(IllegalStateException("Host is not connected."))
+        onActivity?.invoke()
+        return client.request { id ->
+            ClientMessage.Action(ActionRequest.ReopenQuestion(id = id, mission = missionId, question = questionId))
+        }.map { }
     }
 
     suspend fun attachTerminal(

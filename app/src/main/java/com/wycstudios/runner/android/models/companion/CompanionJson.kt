@@ -18,6 +18,8 @@ import java.util.Base64
 
 const val PROTOCOL_VERSION: Int = 1
 const val TERMINAL_RESUME_FEATURE: String = "terminalResume"
+const val DISMISS_QUESTION_FEATURE: String = "dismissQuestion"
+const val REOPEN_QUESTION_FEATURE: String = "reopenQuestion"
 const val MAX_MESSAGE_SIZE: Int = 1024 * 1024
 const val TERMINAL_CHUNK_SIZE: Int = 32 * 1024
 const val DEFAULT_HISTORY: Long = 1_000L

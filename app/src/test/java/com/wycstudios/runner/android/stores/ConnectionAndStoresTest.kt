@@ -2039,6 +2039,80 @@ class ConnectionAndStoresTest {
         assertEquals(1, backgroundCount)
     }
 
+    @Test
+    fun hostStorePreservesFeedGoalAcrossLoadOlderFeedAndSendsDismissReopenQuestionRpcs(): Unit = runBlocking {
+        val scope = testScope()
+        val host = FakeRunnerHost()
+        host.onClientMessage = { msg, reply ->
+            when (msg) {
+                is ClientMessage.Feed -> {
+                    val page = if (msg.request.before == null) {
+                        FeedPage(
+                            entries = listOf(
+                                FeedEntry("e2", "2026-10-20T09:02:00Z", "coder", emptyList(), FeedContent.Message("latest")),
+                            ),
+                            before = "e2",
+                            goal = "  Ship parity cleanly  ",
+                        )
+                    } else {
+                        FeedPage(
+                            entries = listOf(
+                                FeedEntry("e1", "2026-10-20T09:01:00Z", "system", emptyList(), FeedContent.Signal("mission_start", kotlinx.serialization.json.buildJsonObject {})),
+                            ),
+                            before = null,
+                            goal = null,
+                        )
+                    }
+                    reply(HostMessage.Result(ResultMessage(msg.request.id, CompanionJson.encodeToJsonElement(page))))
+                }
+                else -> msg.requestId()?.let { id -> reply(HostMessage.Result(ResultMessage(id, JsonNull))) }
+            }
+        }
+        val dialer = object : WebSocketDialer {
+            override suspend fun connect(request: WebSocketDialRequest) =
+                WebSocketDialResult.Connected(host.acceptConnection(scope))
+        }
+        val routes = listOf(RouteTarget.Direct(RouteKind.Lan, DirectEndpoint("192.168.1.42", 41920)))
+        val keys = pairKeysFor(host)
+        val client = HostClient(host.fingerprint, dialer, scope, closeSettleTimeoutMs = 50L)
+        val store = HostStore(host.fingerprint, scope)
+        try {
+            store.bindClient(client)
+            client.connect(routes, keys).getOrThrow()
+
+            // Initial page populates trimmed goal and hasServerGoal=true.
+            store.loadFeedPage("m1").getOrThrow()
+            assertEquals("Ship parity cleanly", store.feeds.value["m1"]?.goal)
+            assertEquals(true, store.feeds.value["m1"]?.hasServerGoal)
+
+            // loadOlderFeed (before != null, page.goal == null) MUST NOT clobber goal or hasServerGoal!
+            store.loadOlderFeed("m1").getOrThrow()
+            assertEquals("Ship parity cleanly", store.feeds.value["m1"]?.goal)
+            assertEquals(true, store.feeds.value["m1"]?.hasServerGoal)
+            assertEquals(listOf("e1", "e2"), store.feeds.value["m1"]?.entries?.map { it.id })
+
+            // dismissQuestion & reopenQuestion wire requests
+            store.dismissQuestion("m1", "q-1").getOrThrow()
+            store.reopenQuestion("m1", "q-1").getOrThrow()
+            assertTrue(
+                host.receivedClientMessages.any {
+                    it is ClientMessage.Action && it.request is ActionRequest.DismissQuestion &&
+                        it.request.mission == "m1" && it.request.question == "q-1"
+                },
+            )
+            assertTrue(
+                host.receivedClientMessages.any {
+                    it is ClientMessage.Action && it.request is ActionRequest.ReopenQuestion &&
+                        it.request.mission == "m1" && it.request.question == "q-1"
+                },
+            )
+        } finally {
+            client.disconnect()
+            client.close()
+            scope.cancel()
+        }
+    }
+
     private suspend fun waitUntil(timeoutMs: Long = 2_000L, predicate: () -> Boolean) {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (!predicate()) {

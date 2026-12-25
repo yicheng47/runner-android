@@ -154,6 +154,14 @@ object RunnerIcons {
         moveTo(6f, 9f); lineTo(12f, 15f); lineTo(18f, 9f)
     }
 
+    val ChevronUp: ImageVector = lucideIcon("ChevronUp") {
+        moveTo(18f, 15f); lineTo(12f, 9f); lineTo(6f, 15f)
+    }
+
+    val ChevronLeft: ImageVector = lucideIcon("ChevronLeft") {
+        moveTo(15f, 18f); lineTo(9f, 12f); lineTo(15f, 6f)
+    }
+
     val ChevronRight: ImageVector = lucideIcon("ChevronRight") {
         moveTo(9f, 6f); lineTo(15f, 12f); lineTo(9f, 18f)
     }

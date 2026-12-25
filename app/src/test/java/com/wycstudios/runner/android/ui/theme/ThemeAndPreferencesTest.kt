@@ -250,6 +250,15 @@ class ThemeAndPreferencesTest {
                 "${spec.id} error status contrast < 4.5",
                 RunnerContrast.contrastRatio(colors.dangerText, colors.panel) >= 4.5,
             )
+            val warnBg = colors.warnTint.compositeOver(colors.panel)
+            assertTrue(
+                "${spec.id} warnText contrast on warnTint+panel < 4.6",
+                RunnerContrast.contrastRatio(colors.warnText, warnBg) >= 4.6,
+            )
+            assertTrue(
+                "${spec.id} warnText contrast on panel < 4.6",
+                RunnerContrast.contrastRatio(colors.warnText, colors.panel) >= 4.6,
+            )
         }
         for (spec in listOf(RunnerThemes.RunnerDark, RunnerThemes.RunnerLight)) {
             val colors = RunnerColors(spec)

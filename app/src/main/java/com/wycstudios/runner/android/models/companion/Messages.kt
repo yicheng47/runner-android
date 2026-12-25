@@ -47,6 +47,12 @@ data class Welcome(
 ) {
     val supportsTerminalResume: Boolean
         get() = TERMINAL_RESUME_FEATURE in features
+
+    val supportsDismissQuestion: Boolean
+        get() = DISMISS_QUESTION_FEATURE in features
+
+    val supportsReopenQuestion: Boolean
+        get() = REOPEN_QUESTION_FEATURE in features
 }
 
 @Serializable
@@ -249,16 +255,125 @@ internal object StatusPushSerializer : KSerializer<StatusPush> {
     }
 }
 
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class FeedPage(
     val entries: List<FeedEntry>,
     val before: String? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val goal: String? = null,
 )
 
 @Serializable
 data class FeedAppended(
     val mission: String,
     val entries: List<FeedEntry>,
+)
+
+@Serializable(with = QuestionOutcomeSerializer::class)
+sealed class QuestionOutcome {
+    data class Answered(
+        val choice: String,
+        val note: String? = null,
+    ) : QuestionOutcome()
+
+    data object Dismissed : QuestionOutcome()
+
+    data class Withdrawn(
+        val reason: String,
+    ) : QuestionOutcome()
+
+    data class Replaced(
+        val replacement: String,
+        val reason: String,
+    ) : QuestionOutcome()
+
+    data class Unknown(
+        val raw: JsonElement,
+    ) : QuestionOutcome()
+}
+
+internal object QuestionOutcomeSerializer : KSerializer<QuestionOutcome> {
+    override val descriptor: SerialDescriptor = buildClassSerialDescriptor("QuestionOutcome")
+
+    override fun serialize(encoder: Encoder, value: QuestionOutcome) {
+        val jsonEncoder = encoder as JsonEncoder
+        val element: JsonElement = when (value) {
+            is QuestionOutcome.Answered -> buildJsonObject {
+                put("kind", "answered")
+                put("choice", value.choice)
+                if (value.note != null) put("note", value.note)
+            }
+            QuestionOutcome.Dismissed -> buildJsonObject {
+                put("kind", "dismissed")
+            }
+            is QuestionOutcome.Withdrawn -> buildJsonObject {
+                put("kind", "withdrawn")
+                put("reason", value.reason)
+            }
+            is QuestionOutcome.Replaced -> buildJsonObject {
+                put("kind", "replaced")
+                put("replacement", value.replacement)
+                put("reason", value.reason)
+            }
+            is QuestionOutcome.Unknown -> value.raw
+        }
+        jsonEncoder.encodeJsonElement(element)
+    }
+
+    override fun deserialize(decoder: Decoder): QuestionOutcome {
+        val jsonDecoder = decoder as JsonDecoder
+        val element = jsonDecoder.decodeJsonElement()
+        val obj = element as? JsonObject ?: return QuestionOutcome.Unknown(element)
+        return when ((obj["kind"] as? JsonPrimitive)?.takeIf { it.isString }?.content) {
+            "answered" -> {
+                val choice = (obj["choice"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                    ?: return QuestionOutcome.Unknown(element)
+                val noteElem = obj["note"]
+                val note = when {
+                    noteElem == null || noteElem is JsonNull -> null
+                    noteElem is JsonPrimitive && noteElem.isString -> noteElem.content
+                    else -> return QuestionOutcome.Unknown(element)
+                }
+                QuestionOutcome.Answered(choice = choice, note = note)
+            }
+            "dismissed" -> QuestionOutcome.Dismissed
+            "withdrawn" -> {
+                val reason = (obj["reason"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                    ?: return QuestionOutcome.Unknown(element)
+                QuestionOutcome.Withdrawn(reason = reason)
+            }
+            "replaced" -> {
+                val replacement = (obj["replacement"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                    ?: return QuestionOutcome.Unknown(element)
+                val reason = (obj["reason"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                    ?: return QuestionOutcome.Unknown(element)
+                QuestionOutcome.Replaced(replacement = replacement, reason = reason)
+            }
+            else -> QuestionOutcome.Unknown(element)
+        }
+    }
+}
+
+@Serializable(with = QuestionUpdateStatusSerializer::class)
+sealed interface QuestionUpdateStatus {
+    val wireValue: String
+
+    data object Dismissed : QuestionUpdateStatus { override val wireValue = "dismissed" }
+    data object Reopened : QuestionUpdateStatus { override val wireValue = "reopened" }
+    data object Withdrawn : QuestionUpdateStatus { override val wireValue = "withdrawn" }
+    data class Unrecognized(override val wireValue: String) : QuestionUpdateStatus
+}
+
+internal object QuestionUpdateStatusSerializer : WireEnumSerializer<QuestionUpdateStatus>(
+    serialName = "QuestionUpdateStatus",
+    known = listOf(
+        QuestionUpdateStatus.Dismissed,
+        QuestionUpdateStatus.Reopened,
+        QuestionUpdateStatus.Withdrawn,
+    ).associateBy { it.wireValue },
+    toWire = { it.wireValue },
+    unrecognized = { QuestionUpdateStatus.Unrecognized(it) },
 )
 
 @Serializable(with = FeedEntrySerializer::class)
@@ -280,11 +395,23 @@ sealed class FeedContent {
         val question: String,
         val prompt: String,
         val choices: List<String>? = null,
+        val replaces: String? = null,
+        val reason: String? = null,
+        val outcome: QuestionOutcome? = null,
     ) : FeedContent()
 
     data class Answer(
         val question: String,
         val text: String,
+        val note: String? = null,
+    ) : FeedContent()
+
+    data class QuestionUpdate(
+        val question: String,
+        val status: QuestionUpdateStatus,
+        val reason: String? = null,
+        val asker: String? = null,
+        val prompt: String? = null,
     ) : FeedContent()
 
     data class Signal(
@@ -304,10 +431,30 @@ internal object FeedEntrySerializer : KSerializer<FeedEntry> {
     private data class MessageFields(val text: String, val attachmentCount: Int = 0)
 
     @Serializable
-    private data class AskFields(val question: String, val prompt: String, val choices: List<String>? = null)
+    private data class AskFields(
+        val question: String,
+        val prompt: String,
+        val choices: List<String>? = null,
+        val replaces: String? = null,
+        val reason: String? = null,
+        val outcome: QuestionOutcome? = null,
+    )
 
     @Serializable
-    private data class AnswerFields(val question: String, val text: String)
+    private data class AnswerFields(
+        val question: String,
+        val text: String,
+        val note: String? = null,
+    )
+
+    @Serializable
+    private data class QuestionUpdateFields(
+        val question: String,
+        val status: QuestionUpdateStatus,
+        val reason: String? = null,
+        val asker: String? = null,
+        val prompt: String? = null,
+    )
 
     @Serializable
     private data class SignalFields(val signal: String, val payload: JsonElement)
@@ -332,11 +479,23 @@ internal object FeedEntrySerializer : KSerializer<FeedEntry> {
                     put("question", c.question)
                     put("prompt", c.prompt)
                     put("choices", jsonEncoder.json.encodeToJsonElement(c.choices))
+                    if (c.replaces != null) put("replaces", c.replaces)
+                    if (c.reason != null) put("reason", c.reason)
+                    if (c.outcome != null) put("outcome", jsonEncoder.json.encodeToJsonElement(c.outcome))
                 }
                 is FeedContent.Answer -> {
                     put("kind", "answer")
                     put("question", c.question)
                     put("text", c.text)
+                    if (c.note != null) put("note", c.note)
+                }
+                is FeedContent.QuestionUpdate -> {
+                    put("kind", "questionUpdate")
+                    put("question", c.question)
+                    put("status", jsonEncoder.json.encodeToJsonElement(c.status))
+                    if (c.reason != null) put("reason", c.reason)
+                    if (c.asker != null) put("asker", c.asker)
+                    if (c.prompt != null) put("prompt", c.prompt)
                 }
                 is FeedContent.Signal -> {
                     put("kind", "signal")
@@ -375,11 +534,15 @@ internal object FeedEntrySerializer : KSerializer<FeedEntry> {
             }
             "ask" -> {
                 val f = jsonDecoder.json.decodeFromJsonElement<AskFields>(remainder)
-                FeedContent.Ask(f.question, f.prompt, f.choices)
+                FeedContent.Ask(f.question, f.prompt, f.choices, f.replaces, f.reason, f.outcome)
             }
             "answer" -> {
                 val f = jsonDecoder.json.decodeFromJsonElement<AnswerFields>(remainder)
-                FeedContent.Answer(f.question, f.text)
+                FeedContent.Answer(f.question, f.text, f.note)
+            }
+            "questionUpdate" -> {
+                val f = jsonDecoder.json.decodeFromJsonElement<QuestionUpdateFields>(remainder)
+                FeedContent.QuestionUpdate(f.question, f.status, f.reason, f.asker, f.prompt)
             }
             "signal" -> {
                 val f = jsonDecoder.json.decodeFromJsonElement<SignalFields>(remainder)
@@ -748,6 +911,8 @@ sealed class ClientMessage {
                 CompanionJson.decodeFromJsonElement<ActionRequest.AddMissionRole>(body)
             }
             "removeMissionRole" -> CompanionJson.decodeFromJsonElement<ActionRequest.RemoveMissionRole>(body)
+            "dismissQuestion" -> CompanionJson.decodeFromJsonElement<ActionRequest.DismissQuestion>(body)
+            "reopenQuestion" -> CompanionJson.decodeFromJsonElement<ActionRequest.ReopenQuestion>(body)
             "worktreeCheckout" -> CompanionJson.decodeFromJsonElement<ActionRequest.WorktreeCheckout>(body)
             "worktreeList" -> CompanionJson.decodeFromJsonElement<ActionRequest.WorktreeList>(body)
             "worktreeBranches" -> CompanionJson.decodeFromJsonElement<ActionRequest.WorktreeBranches>(body)
@@ -916,6 +1081,8 @@ internal object ClientMessageSerializer : KSerializer<ClientMessage> {
             is ActionRequest.UnlinkMission -> json.encodeToJsonElement(action).jsonObject
             is ActionRequest.AddMissionRole -> json.encodeToJsonElement(action).jsonObject
             is ActionRequest.RemoveMissionRole -> json.encodeToJsonElement(action).jsonObject
+            is ActionRequest.DismissQuestion -> json.encodeToJsonElement(action).jsonObject
+            is ActionRequest.ReopenQuestion -> json.encodeToJsonElement(action).jsonObject
             is ActionRequest.WorktreeCheckout -> json.encodeToJsonElement(action).jsonObject
             is ActionRequest.WorktreeList -> json.encodeToJsonElement(action).jsonObject
             is ActionRequest.WorktreeBranches -> json.encodeToJsonElement(action).jsonObject

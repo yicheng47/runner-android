@@ -6,6 +6,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -20,9 +22,11 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -35,6 +39,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -49,6 +54,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -59,7 +65,6 @@ import com.wycstudios.runner.android.models.companion.ActionTarget
 import com.wycstudios.runner.android.models.companion.Controller
 import com.wycstudios.runner.android.models.companion.Mission
 import com.wycstudios.runner.android.models.companion.Session
-import com.wycstudios.runner.android.models.companion.Status
 import com.wycstudios.runner.android.services.connection.HostConnectionState
 import com.wycstudios.runner.android.stores.AppPreferences
 import com.wycstudios.runner.android.stores.HostStore
@@ -114,12 +119,14 @@ internal fun MissionScreen(
     val overview by hostStore.overview.collectAsState()
     val feeds by hostStore.feeds.collectAsState()
     val drafts by hostStore.missionDrafts.collectAsState()
+    val questionReplyDrafts by hostStore.questionReplyDrafts.collectAsState()
     val connection by hostStore.connectionState.collectAsState()
 
     val mission = overview?.missions?.firstOrNull { it.id == missionId }
     val feedState = feeds[missionId]
     val composeDraft = drafts[missionId] ?: MissionComposeDraft()
     val online = connection is HostConnectionState.Connected
+    val welcome = (connection as? HostConnectionState.Connected)?.welcome
 
     val cache = remember(missionId) { MissionMetadataCache() }
     if (mission != null) {
@@ -132,8 +139,9 @@ internal fun MissionScreen(
     var actionError by remember(missionId) { mutableStateOf<String?>(null) }
     var loadingOlder by remember(missionId) { mutableStateOf(false) }
     var sendingMessage by remember(missionId) { mutableStateOf(false) }
-    var answeringAsk by remember(missionId) { mutableStateOf(false) }
-    var optimisticallyAnswered by remember(missionId) { mutableStateOf(emptySet<String>()) }
+    var inFlightQuestionIds by remember(missionId) { mutableStateOf<Map<String, QuestionMutation>>(emptyMap()) }
+    var optimisticOutcomes by remember(missionId) { mutableStateOf<Map<String, ResolvedQuestionOutcome>>(emptyMap()) }
+    var optimisticReopenedIds by remember(missionId) { mutableStateOf<Set<String>>(emptySet()) }
     var switcherOpen by remember(missionId) { mutableStateOf(false) }
     var overflowOpen by remember(missionId) { mutableStateOf(false) }
 
@@ -210,28 +218,50 @@ internal fun MissionScreen(
         refreshFailed = refreshFailed,
     )
 
-    val feedProjection = remember(mission, overview?.sessions, feedState, optimisticallyAnswered) {
+    val feedProjection = remember(mission, overview?.sessions, feedState, optimisticOutcomes, optimisticReopenedIds) {
         MissionProjector.projectFeed(
             mission = mission,
             feedState = feedState,
             sessions = overview?.sessions,
-            optimisticallyAnsweredIds = optimisticallyAnswered,
+            optimisticallyResolvedOutcomes = optimisticOutcomes,
+            optimisticallyReopenedIds = optimisticReopenedIds,
         )
+    }
+
+    LaunchedEffect(feedProjection.serverResolvedQuestionIds, feedProjection.serverPendingQuestionIds, mission?.asks) {
+        val activeOverviewAskIds = mission?.asks.orEmpty().mapTo(HashSet()) { it.question }
+        val nextOutcomes = optimisticOutcomes.filterKeys { qid ->
+            qid !in feedProjection.serverResolvedQuestionIds &&
+                (qid in feedProjection.serverPendingQuestionIds || qid in activeOverviewAskIds)
+        }
+        if (nextOutcomes.size != optimisticOutcomes.size) {
+            optimisticOutcomes = nextOutcomes
+        }
+        val nextReopened = optimisticReopenedIds.filterTo(HashSet()) { qid ->
+            qid !in feedProjection.serverPendingQuestionIds && qid !in activeOverviewAskIds
+        }
+        if (nextReopened.size != optimisticReopenedIds.size) {
+            optimisticReopenedIds = nextReopened
+        }
     }
 
     val activeView: MissionViewMode = remember(selectedAgentSessionId) {
         selectedAgentSessionId?.let { MissionViewMode.Agent(it) } ?: MissionViewMode.Feed
     }
 
-    val switcher = remember(mission, overview, presentation, activeView, feedProjection.dockedAsks) {
+    val switcher = remember(mission, overview, presentation, activeView, feedProjection.pendingAsks) {
         MissionProjector.projectSwitcher(
             mission = mission,
             overview = overview,
             presentation = presentation,
             selectedView = activeView,
-            dockedAsks = feedProjection.dockedAsks,
+            pendingAsks = feedProjection.pendingAsks,
         )
     }
+
+    val canDismissQuestions = online && presentation.isRunning && welcome?.supportsDismissQuestion == true
+    val canReopenQuestions = online && presentation.isRunning && welcome?.supportsReopenQuestion == true
+    val canAnswerQuestions = online && presentation.isRunning
 
     fun selectView(mode: MissionViewMode) {
         switcherOpen = false
@@ -256,6 +286,80 @@ internal fun MissionScreen(
         }
     }
 
+    fun refreshAfterQuestionMutation() {
+        scope.launch { hostStore.refreshOverview() }
+        scope.launch { hostStore.loadFeedPage(missionId) }
+    }
+
+    fun handleAnswerQuestion(questionId: String, answerText: String) {
+        if (!canAnswerQuestions || questionId in inFlightQuestionIds) return
+        val trimmed = answerText.trim()
+        if (trimmed.isEmpty()) return
+        inFlightQuestionIds = inFlightQuestionIds + (questionId to QuestionMutation.Answering)
+        actionError = null
+        scope.launch {
+            try {
+                hostStore.answerMission(missionId, questionId, trimmed)
+                    .onSuccess {
+                        optimisticReopenedIds = optimisticReopenedIds - questionId
+                        optimisticOutcomes = optimisticOutcomes + (questionId to ResolvedQuestionOutcome.Answered(trimmed))
+                        hostStore.clearQuestionReplyDraft(missionId, questionId)
+                        refreshAfterQuestionMutation()
+                    }
+                    .onFailure { err ->
+                        actionError = err.message ?: "Failed to answer ask."
+                        refreshAfterQuestionMutation()
+                    }
+            } finally {
+                inFlightQuestionIds = inFlightQuestionIds - questionId
+            }
+        }
+    }
+
+    fun handleDismissQuestion(questionId: String) {
+        if (!canDismissQuestions || questionId in inFlightQuestionIds) return
+        inFlightQuestionIds = inFlightQuestionIds + (questionId to QuestionMutation.Dismissing)
+        actionError = null
+        scope.launch {
+            try {
+                hostStore.dismissQuestion(missionId, questionId)
+                    .onSuccess {
+                        optimisticReopenedIds = optimisticReopenedIds - questionId
+                        optimisticOutcomes = optimisticOutcomes + (questionId to ResolvedQuestionOutcome.Dismissed)
+                        refreshAfterQuestionMutation()
+                    }
+                    .onFailure { err ->
+                        actionError = err.message ?: "Failed to dismiss question."
+                        refreshAfterQuestionMutation()
+                    }
+            } finally {
+                inFlightQuestionIds = inFlightQuestionIds - questionId
+            }
+        }
+    }
+
+    fun handleReopenQuestion(questionId: String) {
+        if (!canReopenQuestions || questionId in inFlightQuestionIds) return
+        inFlightQuestionIds = inFlightQuestionIds + (questionId to QuestionMutation.Reopening)
+        actionError = null
+        scope.launch {
+            try {
+                hostStore.reopenQuestion(missionId, questionId)
+                    .onSuccess {
+                        optimisticOutcomes = optimisticOutcomes - questionId
+                        optimisticReopenedIds = optimisticReopenedIds + questionId
+                        refreshAfterQuestionMutation()
+                    }
+                    .onFailure { err ->
+                        actionError = err.message ?: "Failed to reopen question."
+                        refreshAfterQuestionMutation()
+                    }
+            } finally {
+                inFlightQuestionIds = inFlightQuestionIds - questionId
+            }
+        }
+    }
+
     val activeAgentId = selectedAgentSessionId
     val activeAgentController = activeAgentId?.let { sid ->
         remember(hostStore, sid) { hostStore.openTerminal(sid) }
@@ -274,7 +378,6 @@ internal fun MissionScreen(
             .fillMaxSize()
             .background(colors.bg),
     ) {
-        // Compact 50 dp header with Back, Mission View Switcher, and Overflow actions.
         MissionHeaderBar(
             switcher = switcher,
             switcherOpen = switcherOpen,
@@ -317,20 +420,25 @@ internal fun MissionScreen(
         if (activeView is MissionViewMode.Feed) {
             MissionFeedBody(
                 hostName = hostName,
+                missionId = missionId,
                 mission = mission,
                 presentation = presentation,
                 projection = feedProjection,
                 switcher = switcher,
                 connection = connection,
                 online = online,
+                canAnswerQuestions = canAnswerQuestions,
+                canDismissQuestions = canDismissQuestions,
+                canReopenQuestions = canReopenQuestions,
                 listState = feedListState,
                 didInitialScroll = didInitialFeedScroll,
                 onInitialScrollDone = { didInitialFeedScroll = true },
                 loadingOlder = loadingOlder,
                 actionError = actionError,
                 composeDraft = composeDraft,
+                questionReplyDrafts = questionReplyDrafts,
                 sendingMessage = sendingMessage,
-                answeringAsk = answeringAsk,
+                inFlightQuestionIds = inFlightQuestionIds,
                 onDismissError = { actionError = null },
                 onReconnect = onReconnect,
                 onBack = { router.popBack() },
@@ -346,26 +454,17 @@ internal fun MissionScreen(
                         }
                     }
                 },
-                onAnswerAsk = { questionId, answerText ->
-                    if (answeringAsk || !online) return@MissionFeedBody
-                    val trimmed = answerText.trim()
-                    if (trimmed.isEmpty()) return@MissionFeedBody
-                    answeringAsk = true
-                    actionError = null
-                    optimisticallyAnswered = optimisticallyAnswered + questionId
-                    scope.launch {
-                        try {
-                            hostStore.answerMission(missionId, questionId, trimmed)
-                                .onFailure { err ->
-                                    optimisticallyAnswered = optimisticallyAnswered - questionId
-                                    actionError = err.message ?: "Failed to answer ask."
-                                }
-                                .onSuccess {
-                                    hostStore.refreshOverview()
-                                }
-                        } finally {
-                            answeringAsk = false
-                        }
+                onAnswerAsk = ::handleAnswerQuestion,
+                onDismissAsk = ::handleDismissQuestion,
+                onReopenAsk = ::handleReopenQuestion,
+                onUpdateQuestionReplyDraft = { qid, text ->
+                    hostStore.updateQuestionReplyDraft(missionId, qid, text)
+                },
+                onReplacementNotLoaded = {
+                    if (online) {
+                        scope.launch { hostStore.loadFeedPage(missionId) }
+                    } else {
+                        actionError = "Replacement question is not loaded on this page."
                     }
                 },
                 onUpdateDraft = { text, recipients ->
@@ -427,6 +526,45 @@ internal fun MissionScreen(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun PendingAskCountIndicator(
+    count: Int,
+    modifier: Modifier = Modifier,
+) {
+    if (count <= 0) return
+    val colors = RunnerThemeTokens.colors
+    if (count >= 2) {
+        Row(
+            modifier = modifier
+                .clip(CircleShape)
+                .background(colors.warnTint.compositeOver(colors.panel))
+                .border(1.dp, colors.warnBorder, CircleShape)
+                .padding(horizontal = 6.dp, vertical = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                imageVector = RunnerIcons.Hand,
+                contentDescription = "$count pending questions",
+                tint = colors.warnText,
+                modifier = Modifier.size(12.dp),
+            )
+            Text(
+                text = count.toString(),
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                color = colors.warnText,
+            )
+        }
+    } else {
+        Icon(
+            imageVector = RunnerIcons.Hand,
+            contentDescription = "1 pending question",
+            tint = colors.warnText,
+            modifier = modifier.size(15.dp),
+        )
     }
 }
 
@@ -509,7 +647,9 @@ private fun MissionHeaderBar(
                     tint = colors.fg2,
                     modifier = Modifier.size(14.dp),
                 )
-                if (switcher.otherViewNeedsYou) {
+                if (switcher.pendingAskCount > 0) {
+                    PendingAskCountIndicator(count = switcher.pendingAskCount)
+                } else if (switcher.otherViewNeedsYou) {
                     Box(
                         modifier = Modifier
                             .size(7.dp)
@@ -517,11 +657,13 @@ private fun MissionHeaderBar(
                             .background(colors.warn),
                     )
                 }
-                StatusGlyph(
-                    status = switcher.headerStatus,
-                    unread = switcher.headerUnread,
-                    size = 16.dp,
-                )
+                if (activeMember != null || switcher.pendingAskCount == 0) {
+                    StatusGlyph(
+                        status = switcher.headerStatus,
+                        unread = switcher.headerUnread,
+                        size = 16.dp,
+                    )
+                }
             }
 
             DropdownMenu(
@@ -593,10 +735,11 @@ private fun MissionHeaderBar(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
+                    if (switcher.pendingAskCount > 0) {
+                        PendingAskCountIndicator(count = switcher.pendingAskCount)
+                    }
                     if (switcher.feedSelected) {
                         Icon(RunnerIcons.Check, "Selected", tint = colors.accent, modifier = Modifier.size(17.dp))
-                    } else if (switcher.feedHasPendingAsk) {
-                        Icon(RunnerIcons.Hand, "Ask waiting", tint = colors.warn, modifier = Modifier.size(17.dp))
                     }
                 }
 
@@ -709,32 +852,45 @@ private fun MissionHeaderBar(
 @Composable
 private fun MissionFeedBody(
     hostName: String,
+    missionId: String,
     mission: Mission?,
     presentation: MissionPresentation,
     projection: MissionFeedProjection,
     switcher: MissionSwitcherProjection,
     connection: HostConnectionState,
     online: Boolean,
+    canAnswerQuestions: Boolean,
+    canDismissQuestions: Boolean,
+    canReopenQuestions: Boolean,
     listState: LazyListState,
     didInitialScroll: Boolean,
     onInitialScrollDone: () -> Unit,
     loadingOlder: Boolean,
     actionError: String?,
     composeDraft: MissionComposeDraft,
+    questionReplyDrafts: Map<Pair<String, String>, String>,
     sendingMessage: Boolean,
-    answeringAsk: Boolean,
+    inFlightQuestionIds: Map<String, QuestionMutation>,
     onDismissError: () -> Unit,
     onReconnect: () -> Unit,
     onBack: () -> Unit,
     onLoadOlder: () -> Unit,
     onAnswerAsk: (String, String) -> Unit,
+    onDismissAsk: (String) -> Unit,
+    onReopenAsk: (String) -> Unit,
+    onUpdateQuestionReplyDraft: (String, String) -> Unit,
+    onReplacementNotLoaded: () -> Unit,
     onUpdateDraft: (String, List<String>) -> Unit,
     onSendMessage: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colors = RunnerThemeTokens.colors
+    val scope = rememberCoroutineScope()
     val leadingItems = (if (presentation.isEnded) 1 else 0) + (if (projection.hasOlderHistory) 1 else 0)
     val lastRowKey = projection.rows.lastOrNull()?.key
+    val rowIndexByKey = remember(projection.rows) {
+        projection.rows.withIndex().associate { it.value.key to it.index }
+    }
 
     LaunchedEffect(lastRowKey, leadingItems) {
         if (projection.rows.isEmpty()) return@LaunchedEffect
@@ -744,6 +900,49 @@ private fun MissionFeedBody(
         if (nearBottom) {
             listState.scrollToItem(targetIndex)
             if (!didInitialScroll) onInitialScrollDone()
+        }
+    }
+
+    val pendingAsks = projection.pendingAsks
+    val shouldShowStickyBar by remember(pendingAsks, presentation.isRunning, presentation.isEnded, listState) {
+        derivedStateOf {
+            if (presentation.isEnded || !presentation.isRunning || pendingAsks.isEmpty()) return@derivedStateOf false
+            val visibleKeys = listState.layoutInfo.visibleItemsInfo.mapTo(HashSet()) { it.key }
+            pendingAsks.any { ask -> ask.isOffPage || ask.rowKey == null || ask.rowKey !in visibleKeys }
+        }
+    }
+
+    var selectedPendingIndex by remember(missionId) { mutableIntStateOf(0) }
+    var expandedOffPageQuestionId by remember(missionId) { mutableStateOf<String?>(null) }
+    var pendingScrollQuestionId by remember(missionId) { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(pendingAsks.map { it.questionId }) {
+        if (pendingAsks.isEmpty()) {
+            selectedPendingIndex = 0
+            expandedOffPageQuestionId = null
+        } else {
+            if (selectedPendingIndex > pendingAsks.lastIndex) {
+                selectedPendingIndex = pendingAsks.lastIndex
+            }
+            if (expandedOffPageQuestionId != null && pendingAsks.none { it.questionId == expandedOffPageQuestionId && it.isOffPage }) {
+                expandedOffPageQuestionId = null
+            }
+        }
+    }
+
+    fun scrollToRowKey(rowKey: String): Boolean {
+        val rowIndex = rowIndexByKey[rowKey] ?: return false
+        scope.launch {
+            listState.animateScrollToItem(leadingItems + rowIndex)
+        }
+        return true
+    }
+
+    LaunchedEffect(projection.questionRowKeys, pendingScrollQuestionId) {
+        val targetQid = pendingScrollQuestionId ?: return@LaunchedEffect
+        val targetKey = projection.questionRowKeys[targetQid] ?: return@LaunchedEffect
+        if (scrollToRowKey(targetKey)) {
+            pendingScrollQuestionId = null
         }
     }
 
@@ -763,7 +962,7 @@ private fun MissionFeedBody(
                 }
                 Text(
                     text = msg,
-                    color = if (!online) colors.warn else colors.danger,
+                    color = if (!online) colors.warnText else colors.dangerText,
                     fontSize = 13.sp,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
@@ -776,6 +975,51 @@ private fun MissionFeedBody(
                 }
             }
             HorizontalDivider(thickness = 1.dp, color = colors.line)
+        }
+
+        // Top sticky pending bar mounted above the feed LazyColumn so zero feed rows are obscured.
+        if (shouldShowStickyBar && pendingAsks.isNotEmpty()) {
+            val safeIdx = selectedPendingIndex.coerceIn(0, pendingAsks.lastIndex)
+            val activeAsk = pendingAsks[safeIdx]
+            val targetItemIndex = activeAsk.rowKey?.let { rowIndexByKey[it] }?.let { leadingItems + it }
+            val jumpPointsUp by remember(targetItemIndex, listState) {
+                derivedStateOf {
+                    val firstVisible = listState.layoutInfo.visibleItemsInfo.firstOrNull()?.index ?: 0
+                    targetItemIndex != null && targetItemIndex < firstVisible
+                }
+            }
+            val offPageExpanded = activeAsk.isOffPage && expandedOffPageQuestionId == activeAsk.questionId
+
+            StickyPendingAskBar(
+                asks = pendingAsks,
+                activeIndex = safeIdx,
+                jumpPointsUp = jumpPointsUp,
+                offPageExpanded = offPageExpanded,
+                canAnswer = canAnswerQuestions,
+                canDismiss = canDismissQuestions,
+                canLoadOlder = online && !loadingOlder && projection.hasOlderHistory,
+                loadingOlder = loadingOlder,
+                isInFlight = activeAsk.questionId in inFlightQuestionIds,
+                replyDraft = questionReplyDrafts[missionId to activeAsk.questionId].orEmpty(),
+                onStepPrev = {
+                    selectedPendingIndex = if (safeIdx > 0) safeIdx - 1 else pendingAsks.lastIndex
+                    expandedOffPageQuestionId = null
+                },
+                onStepNext = {
+                    selectedPendingIndex = (safeIdx + 1) % pendingAsks.size
+                    expandedOffPageQuestionId = null
+                },
+                onJump = {
+                    activeAsk.rowKey?.let { scrollToRowKey(it) }
+                },
+                onToggleReview = {
+                    expandedOffPageQuestionId = if (offPageExpanded) null else activeAsk.questionId
+                },
+                onLoadOlder = onLoadOlder,
+                onDismissAsk = { onDismissAsk(activeAsk.questionId) },
+                onAnswerAsk = { answer -> onAnswerAsk(activeAsk.questionId, answer) },
+                onUpdateReplyDraft = { text -> onUpdateQuestionReplyDraft(activeAsk.questionId, text) },
+            )
         }
 
         LazyColumn(
@@ -859,22 +1103,40 @@ private fun MissionFeedBody(
             items(projection.rows, key = { it.key }) { row ->
                 when (row) {
                     is MissionFeedRow.MessageRow -> FeedMessageCard(row = row)
+                    is MissionFeedRow.PendingAskRow -> {
+                        val busy = row.questionId in inFlightQuestionIds
+                        FeedPendingAskCard(
+                            row = row,
+                            canAnswer = canAnswerQuestions && !busy,
+                            canDismiss = canDismissQuestions,
+                            dismissEnabled = canDismissQuestions && !busy,
+                            replyDraft = questionReplyDrafts[missionId to row.questionId].orEmpty(),
+                            onUpdateReplyDraft = { onUpdateQuestionReplyDraft(row.questionId, it) },
+                            onAnswer = { answer -> onAnswerAsk(row.questionId, answer) },
+                            onDismiss = { onDismissAsk(row.questionId) },
+                        )
+                    }
+                    is MissionFeedRow.ResolvedAskRow -> {
+                        val busy = row.questionId in inFlightQuestionIds
+                        FeedResolvedAskCard(
+                            row = row,
+                            canReopen = canReopenQuestions,
+                            reopenEnabled = canReopenQuestions && !busy,
+                            onReopen = { onReopenAsk(row.questionId) },
+                            onViewReplacement = { replacementQuestionId ->
+                                val targetKey = projection.questionRowKeys[replacementQuestionId]
+                                if (targetKey == null || !scrollToRowKey(targetKey)) {
+                                    pendingScrollQuestionId = replacementQuestionId
+                                    onReplacementNotLoaded()
+                                }
+                            },
+                        )
+                    }
                     is MissionFeedRow.AnswerRow -> FeedAnswerCard(row = row)
-                    is MissionFeedRow.ResolvedAskRow -> FeedResolvedAskCard(row = row)
                     is MissionFeedRow.SignalRow -> FeedSignalRow(row = row)
                     is MissionFeedRow.UnknownRow -> FeedUnknownRow(row = row)
                 }
             }
-        }
-
-        // Docked Ask Card above the composer when an unanswered ask exists.
-        if (projection.dockedAsks.isNotEmpty()) {
-            DockedAskCardSection(
-                asks = projection.dockedAsks,
-                enabled = online && !answeringAsk,
-                onAnswer = onAnswerAsk,
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-            )
         }
 
         // Composer + Recipient Picker
@@ -887,6 +1149,585 @@ private fun MissionFeedBody(
                 onSend = onSendMessage,
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
             )
+        }
+    }
+}
+
+@Composable
+private fun StickyPendingAskBar(
+    asks: List<PendingAskSummary>,
+    activeIndex: Int,
+    jumpPointsUp: Boolean,
+    offPageExpanded: Boolean,
+    canAnswer: Boolean,
+    canDismiss: Boolean,
+    canLoadOlder: Boolean,
+    loadingOlder: Boolean,
+    isInFlight: Boolean,
+    replyDraft: String,
+    onStepPrev: () -> Unit,
+    onStepNext: () -> Unit,
+    onJump: () -> Unit,
+    onToggleReview: () -> Unit,
+    onLoadOlder: () -> Unit,
+    onDismissAsk: () -> Unit,
+    onAnswerAsk: (String) -> Unit,
+    onUpdateReplyDraft: (String) -> Unit,
+) {
+    val colors = RunnerThemeTokens.colors
+    val ask = asks[activeIndex]
+    val senderColor = Color(PixelAvatarSpec.resolveColorHex(ask.from, colors.spec.avatar))
+    val preview = remember(ask.prompt) {
+        ask.prompt.replace('\n', ' ').replace(Regex("\\s+"), " ").trim()
+    }
+    val barBg = colors.warnTint.compositeOver(colors.panel)
+    val singleLoaded = asks.size == 1 && !ask.isOffPage
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(barBg),
+    ) {
+        if (singleLoaded) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = RunnerIcons.Hand,
+                    contentDescription = null,
+                    tint = colors.warnText,
+                    modifier = Modifier.size(15.dp),
+                )
+                Text(
+                    text = MissionProjector.formatSenderLabel(ask.from),
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                    color = senderColor,
+                    maxLines = 1,
+                )
+                Text(
+                    text = preview,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.fg2,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                StickyJumpPill(
+                    pointsUp = jumpPointsUp,
+                    onClick = onJump,
+                )
+            }
+        } else {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(
+                        imageVector = RunnerIcons.Hand,
+                        contentDescription = null,
+                        tint = colors.warnText,
+                        modifier = Modifier.size(15.dp),
+                    )
+                    Text(
+                        text = "${asks.size} pending",
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                        color = colors.warnText,
+                        maxLines = 1,
+                    )
+                    if (asks.size >= 2) {
+                        Row(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(colors.panel)
+                                .border(1.dp, colors.warnBorder, CircleShape)
+                                .padding(horizontal = 2.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .clickable(onClick = onStepPrev)
+                                    .padding(horizontal = 5.dp, vertical = 2.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = RunnerIcons.ChevronLeft,
+                                    contentDescription = "Previous pending question",
+                                    tint = colors.warnText,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            }
+                            Text(
+                                text = "${activeIndex + 1}/${asks.size}",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = colors.warnText,
+                                modifier = Modifier.padding(horizontal = 3.dp),
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .clickable(onClick = onStepNext)
+                                    .padding(horizontal = 5.dp, vertical = 2.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = RunnerIcons.ChevronRight,
+                                    contentDescription = "Next pending question",
+                                    tint = colors.warnText,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.weight(1f))
+                    if (ask.isOffPage) {
+                        Row(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(colors.panel)
+                                .border(1.dp, colors.warnBorder, CircleShape)
+                                .clickable(onClick = onToggleReview)
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(
+                                text = if (offPageExpanded) "Hide" else "Review",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = colors.warnText,
+                            )
+                            Icon(
+                                imageVector = if (offPageExpanded) RunnerIcons.ChevronUp else RunnerIcons.ChevronDown,
+                                contentDescription = null,
+                                tint = colors.warnText,
+                                modifier = Modifier.size(13.dp),
+                            )
+                        }
+                    } else {
+                        StickyJumpPill(
+                            pointsUp = jumpPointsUp,
+                            onClick = onJump,
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = MissionProjector.formatSenderLabel(ask.from),
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = senderColor,
+                        maxLines = 1,
+                    )
+                    if (ask.isOffPage) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(colors.panel)
+                                .border(1.dp, colors.warnBorder, RoundedCornerShape(6.dp))
+                                .padding(horizontal = 6.dp, vertical = 1.dp),
+                        ) {
+                            Text(
+                                text = "Earlier page",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                                color = colors.warnText,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                    Text(
+                        text = preview,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.fg2,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+
+        if (offPageExpanded) {
+            HorizontalDivider(thickness = 1.dp, color = colors.warnBorder)
+            OffPageAskReviewCard(
+                ask = ask,
+                canAnswer = canAnswer && !isInFlight,
+                canDismiss = canDismiss,
+                dismissEnabled = canDismiss && !isInFlight,
+                canLoadOlder = canLoadOlder,
+                loadingOlder = loadingOlder,
+                replyDraft = replyDraft,
+                onLoadOlder = onLoadOlder,
+                onDismiss = onDismissAsk,
+                onAnswer = onAnswerAsk,
+                onUpdateReplyDraft = onUpdateReplyDraft,
+            )
+        }
+
+        HorizontalDivider(thickness = 1.dp, color = colors.warnBorder)
+    }
+}
+
+@Composable
+private fun StickyJumpPill(
+    pointsUp: Boolean,
+    onClick: () -> Unit,
+) {
+    val colors = RunnerThemeTokens.colors
+    Row(
+        modifier = Modifier
+            .clip(CircleShape)
+            .background(colors.panel)
+            .border(1.dp, colors.warnBorder, CircleShape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Icon(
+            imageVector = if (pointsUp) RunnerIcons.ArrowUp else RunnerIcons.ArrowDown,
+            contentDescription = null,
+            tint = colors.warnText,
+            modifier = Modifier.size(13.dp),
+        )
+        Text(
+            text = "Jump",
+            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+            color = colors.warnText,
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun OffPageAskReviewCard(
+    ask: PendingAskSummary,
+    canAnswer: Boolean,
+    canDismiss: Boolean,
+    dismissEnabled: Boolean,
+    canLoadOlder: Boolean,
+    loadingOlder: Boolean,
+    replyDraft: String,
+    onLoadOlder: () -> Unit,
+    onDismiss: () -> Unit,
+    onAnswer: (String) -> Unit,
+    onUpdateReplyDraft: (String) -> Unit,
+) {
+    val colors = RunnerThemeTokens.colors
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(max = 320.dp)
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            if (canLoadOlder || loadingOlder) {
+                Row(
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(colors.panel)
+                        .border(1.dp, colors.lineStrong, CircleShape)
+                        .clickable(enabled = canLoadOlder, onClick = onLoadOlder)
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(
+                        imageVector = RunnerIcons.ArrowUp,
+                        contentDescription = null,
+                        tint = colors.fg2,
+                        modifier = Modifier.size(13.dp),
+                    )
+                    Text(
+                        text = if (loadingOlder) "Loading earlier…" else "Load older",
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                        color = colors.fg,
+                    )
+                }
+            }
+            if (canDismiss) {
+                DismissQuestionPill(
+                    enabled = dismissEnabled,
+                    onClick = onDismiss,
+                )
+            }
+        }
+
+        MarkdownContent(
+            markdown = ask.prompt,
+            baseTextStyle = MaterialTheme.typography.bodyMedium,
+            textColor = colors.fg,
+        )
+
+        AskAnswerControls(
+            questionId = ask.questionId,
+            choices = ask.choices,
+            enabled = canAnswer,
+            replyDraft = replyDraft,
+            onUpdateReplyDraft = onUpdateReplyDraft,
+            onAnswer = onAnswer,
+        )
+    }
+}
+
+@Composable
+private fun DismissQuestionPill(
+    enabled: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = RunnerThemeTokens.colors
+    val tint = if (enabled) colors.warnText else colors.fg3
+    Row(
+        modifier = modifier
+            .clip(CircleShape)
+            .background(colors.panel)
+            .border(1.dp, colors.warnBorder, CircleShape)
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Icon(
+            imageVector = RunnerIcons.Close,
+            contentDescription = null,
+            tint = tint,
+            modifier = Modifier.size(13.dp),
+        )
+        Text(
+            text = "Dismiss",
+            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+            color = tint,
+            maxLines = 1,
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun FeedPendingAskCard(
+    row: MissionFeedRow.PendingAskRow,
+    canAnswer: Boolean,
+    canDismiss: Boolean,
+    dismissEnabled: Boolean,
+    replyDraft: String,
+    onUpdateReplyDraft: (String) -> Unit,
+    onAnswer: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = RunnerThemeTokens.colors
+    val senderColor = Color(PixelAvatarSpec.resolveColorHex(row.from, colors.spec.avatar))
+    val shape = RoundedCornerShape(16.dp)
+    val cardBg = colors.warnTint.compositeOver(colors.panel)
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(cardBg)
+            .border(1.dp, colors.warnBorder, shape)
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        // Two-line header: Row 1 keeps @asker and Option A × Dismiss cleanly aligned;
+        // Row 2 wraps "Needs your input" + timestamp below so long handles and 20 sp text never clip.
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    RoleAvatar(seed = row.from, size = 22.dp)
+                    Text(
+                        text = MissionProjector.formatSenderLabel(row.from),
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = senderColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (canDismiss) {
+                    DismissQuestionPill(
+                        enabled = dismissEnabled,
+                        onClick = onDismiss,
+                    )
+                }
+            }
+
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+                itemVerticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(colors.warnTint)
+                        .border(1.dp, colors.warnBorder, RoundedCornerShape(8.dp))
+                        .padding(horizontal = 8.dp, vertical = 2.dp),
+                ) {
+                    Text(
+                        text = "Needs your input",
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                        color = colors.warnText,
+                    )
+                }
+                if (row.timestampLabel.isNotEmpty()) {
+                    Text(
+                        text = row.timestampLabel,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.fg3,
+                    )
+                }
+            }
+        }
+
+        MarkdownContent(
+            markdown = row.prompt,
+            baseTextStyle = MaterialTheme.typography.bodyMedium,
+            textColor = colors.fg,
+        )
+
+        AskAnswerControls(
+            questionId = row.questionId,
+            choices = row.choices,
+            enabled = canAnswer,
+            replyDraft = replyDraft,
+            onUpdateReplyDraft = onUpdateReplyDraft,
+            onAnswer = onAnswer,
+        )
+    }
+}
+
+@Composable
+private fun AskAnswerControls(
+    questionId: String,
+    choices: List<String>?,
+    enabled: Boolean,
+    replyDraft: String,
+    onUpdateReplyDraft: (String) -> Unit,
+    onAnswer: (String) -> Unit,
+) {
+    val colors = RunnerThemeTokens.colors
+    var showCustomInput by remember(questionId) {
+        mutableStateOf(choices.isNullOrEmpty() || replyDraft.isNotEmpty())
+    }
+    val customVisible = showCustomInput || replyDraft.isNotEmpty()
+
+    if (!choices.isNullOrEmpty()) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            choices.forEachIndexed { idx, choice ->
+                val primary = idx == 0
+                val btnShape = RoundedCornerShape(12.dp)
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 44.dp)
+                        .clip(btnShape)
+                        .background(
+                            when {
+                                primary && enabled -> colors.accentButtonBg
+                                primary -> colors.accentButtonBg.copy(alpha = 0.45f)
+                                else -> colors.raised
+                            },
+                        )
+                        .let {
+                            if (primary) it else it.border(1.dp, colors.lineStrong, btnShape)
+                        }
+                        .clickable(enabled = enabled) { onAnswer(choice) }
+                        .padding(horizontal = 16.dp, vertical = 11.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = choice,
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = if (primary) colors.accentInk else if (enabled) colors.fg else colors.fg3,
+                    )
+                }
+            }
+        }
+        if (!customVisible) {
+            Text(
+                text = "Or type a custom reply…",
+                style = MaterialTheme.typography.labelMedium,
+                color = colors.fg2,
+                modifier = Modifier
+                    .clickable(enabled = enabled) { showCustomInput = true }
+                    .padding(vertical = 2.dp),
+            )
+        }
+    }
+
+    if (customVisible) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(colors.panel)
+                .border(1.dp, colors.lineStrong, RoundedCornerShape(12.dp))
+                .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            BasicTextField(
+                value = replyDraft,
+                onValueChange = onUpdateReplyDraft,
+                enabled = enabled,
+                textStyle = TextStyle(color = colors.fg, fontSize = 14.sp, lineHeight = 19.sp),
+                cursorBrush = SolidColor(colors.accent),
+                maxLines = 3,
+                modifier = Modifier.weight(1f),
+                decorationBox = { inner ->
+                    Box {
+                        if (replyDraft.isEmpty()) {
+                            Text("Type your answer…", style = MaterialTheme.typography.bodyMedium, color = colors.fg3)
+                        }
+                        inner()
+                    }
+                },
+            )
+            val canSendAnswer = enabled && replyDraft.isNotBlank()
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(if (canSendAnswer) colors.accentButtonBg else colors.raised)
+                    .clickable(enabled = canSendAnswer) {
+                        onAnswer(replyDraft.trim())
+                    }
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
+            ) {
+                Text(
+                    text = "Reply",
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                    color = if (canSendAnswer) colors.accentInk else colors.fg3,
+                )
+            }
         }
     }
 }
@@ -960,7 +1801,7 @@ private fun FeedMessageCard(row: MissionFeedRow.MessageRow) {
                                 .border(1.dp, colors.accentBorder, RoundedCornerShape(6.dp))
                                 .padding(horizontal = 6.dp, vertical = 1.dp),
                         ) {
-                            Text("Goal", style = MaterialTheme.typography.labelSmall, color = colors.accent)
+                            Text("Goal", style = MaterialTheme.typography.labelSmall, color = colors.accentText)
                         }
                     }
                 }
@@ -1004,10 +1845,27 @@ private fun FeedMessageCard(row: MissionFeedRow.MessageRow) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun FeedResolvedAskCard(row: MissionFeedRow.ResolvedAskRow) {
+private fun FeedResolvedAskCard(
+    row: MissionFeedRow.ResolvedAskRow,
+    canReopen: Boolean,
+    reopenEnabled: Boolean,
+    onReopen: () -> Unit,
+    onViewReplacement: (String) -> Unit,
+) {
     val colors = RunnerThemeTokens.colors
     val senderColor = Color(PixelAvatarSpec.resolveColorHex(row.from, colors.spec.avatar))
+    val askerMention = "@${row.from.removePrefix("@")}"
+
+    val chipLabel = when (row.outcome) {
+        is ResolvedQuestionOutcome.Answered -> "Answered"
+        ResolvedQuestionOutcome.Dismissed -> "Dismissed by you"
+        is ResolvedQuestionOutcome.Withdrawn -> "Withdrawn"
+        is ResolvedQuestionOutcome.Replaced -> "Replaced"
+        is ResolvedQuestionOutcome.Unknown -> "Updated"
+    }
+    val isAnswered = row.outcome is ResolvedQuestionOutcome.Answered
 
     Row(
         modifier = Modifier
@@ -1021,31 +1879,154 @@ private fun FeedResolvedAskCard(row: MissionFeedRow.ResolvedAskRow) {
     ) {
         RoleAvatar(seed = row.from, size = 24.dp, modifier = Modifier.padding(top = 1.dp))
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+                itemVerticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
                     text = MissionProjector.formatSenderLabel(row.from),
                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                     color = senderColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(6.dp))
-                        .background(colors.raised)
-                        .border(1.dp, colors.line, RoundedCornerShape(6.dp))
+                        .background(if (isAnswered) colors.accentTint else colors.raised)
+                        .border(1.dp, if (isAnswered) colors.accentBorder else colors.line, RoundedCornerShape(6.dp))
                         .padding(horizontal = 6.dp, vertical = 1.dp),
                 ) {
-                    Text("Answered", style = MaterialTheme.typography.labelSmall, color = colors.fg2)
+                    Text(
+                        text = chipLabel,
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                        color = if (isAnswered) colors.accentText else colors.fg2,
+                    )
                 }
-                Spacer(modifier = Modifier.weight(1f))
                 if (row.timestampLabel.isNotEmpty()) {
-                    Text(row.timestampLabel, style = MaterialTheme.typography.labelMedium, color = colors.fg3)
+                    Text(
+                        text = row.timestampLabel,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.fg3,
+                    )
                 }
             }
-            MarkdownContent(markdown = row.prompt)
+
+            if (row.prompt.isNotBlank()) {
+                MarkdownContent(markdown = row.prompt)
+            }
+
+            when (val outcome = row.outcome) {
+                is ResolvedQuestionOutcome.Answered -> {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(colors.raised)
+                            .border(1.dp, colors.line, RoundedCornerShape(10.dp))
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                        verticalAlignment = Alignment.Top,
+                    ) {
+                        Icon(
+                            imageVector = RunnerIcons.Check,
+                            contentDescription = null,
+                            tint = colors.accentText,
+                            modifier = Modifier.padding(top = 2.dp).size(15.dp),
+                        )
+                        Text(
+                            text = outcome.formattedText,
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                            color = colors.fg,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+
+                ResolvedQuestionOutcome.Dismissed -> {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "No reply sent to $askerMention.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.fg2,
+                        )
+                        if (canReopen) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(colors.raised)
+                                    .border(1.dp, colors.lineStrong, CircleShape)
+                                    .clickable(enabled = reopenEnabled, onClick = onReopen)
+                                    .padding(horizontal = 11.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Icon(
+                                    imageVector = RunnerIcons.RotateCcw,
+                                    contentDescription = null,
+                                    tint = if (reopenEnabled) colors.fg else colors.fg3,
+                                    modifier = Modifier.size(13.dp),
+                                )
+                                Text(
+                                    text = "Reopen",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = if (reopenEnabled) colors.fg else colors.fg3,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                is ResolvedQuestionOutcome.Withdrawn -> {
+                    val detail = outcome.reason.trim().takeIf { it.isNotEmpty() }
+                        ?.let { "$askerMention · $it" }
+                        ?: askerMention
+                    Text(
+                        text = detail,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.fg2,
+                    )
+                }
+
+                is ResolvedQuestionOutcome.Replaced -> {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        val detail = outcome.reason.trim().takeIf { it.isNotEmpty() }
+                            ?.let { "$askerMention · $it" }
+                            ?: askerMention
+                        Text(
+                            text = detail,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.fg2,
+                        )
+                        Row(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(colors.raised)
+                                .border(1.dp, colors.lineStrong, CircleShape)
+                                .clickable { onViewReplacement(outcome.replacementQuestionId) }
+                                .padding(horizontal = 11.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Icon(
+                                imageVector = RunnerIcons.ArrowDown,
+                                contentDescription = null,
+                                tint = colors.fg,
+                                modifier = Modifier.size(13.dp),
+                            )
+                            Text(
+                                text = "View new question",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = colors.fg,
+                            )
+                        }
+                    }
+                }
+
+                is ResolvedQuestionOutcome.Unknown -> Unit
+            }
         }
     }
 }
@@ -1154,177 +2135,6 @@ private fun FeedUnknownRow(row: MissionFeedRow.UnknownRow) {
 }
 
 @Composable
-private fun DockedAskCardSection(
-    asks: List<DockedAskItem>,
-    enabled: Boolean,
-    onAnswer: (String, String) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val colors = RunnerThemeTokens.colors
-    var activeIndex by remember(asks.map { it.questionId }) { mutableIntStateOf(0) }
-    val safeIndex = activeIndex.coerceIn(0, asks.lastIndex)
-    val ask = asks[safeIndex]
-    val senderColor = Color(PixelAvatarSpec.resolveColorHex(ask.from, colors.spec.avatar))
-
-    var freeText by remember(ask.questionId) { mutableStateOf("") }
-    var showCustomInput by remember(ask.questionId) { mutableStateOf(ask.choices.isNullOrEmpty()) }
-
-    val shape = RoundedCornerShape(18.dp)
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .background(colors.warnTint)
-            .border(1.dp, colors.warnBorder, shape)
-            .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            RoleAvatar(seed = ask.from, size = 20.dp)
-            Text(
-                text = MissionProjector.formatSenderLabel(ask.from),
-                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                color = senderColor,
-            )
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(colors.warnTint)
-                    .border(1.dp, colors.warnBorder, RoundedCornerShape(8.dp))
-                    .padding(horizontal = 8.dp, vertical = 2.dp),
-            ) {
-                Text(
-                    text = "Needs your input",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = colors.warn,
-                )
-            }
-            Spacer(modifier = Modifier.weight(1f))
-            if (asks.size > 1) {
-                Text(
-                    text = "${safeIndex + 1}/${asks.size}",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = colors.warn,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable { activeIndex = (safeIndex + 1) % asks.size }
-                        .padding(horizontal = 4.dp, vertical = 2.dp),
-                )
-            } else if (!ask.timestampLabel.isNullOrEmpty()) {
-                Text(
-                    text = ask.timestampLabel,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = colors.fg3,
-                )
-            }
-        }
-
-        MarkdownContent(
-            markdown = ask.prompt,
-            baseTextStyle = MaterialTheme.typography.bodyMedium,
-            textColor = colors.fg,
-        )
-
-        if (!ask.choices.isNullOrEmpty()) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                ask.choices.forEachIndexed { idx, choice ->
-                    val primary = idx == 0
-                    val btnShape = RoundedCornerShape(12.dp)
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 44.dp)
-                            .clip(btnShape)
-                            .background(
-                                when {
-                                    primary && enabled -> colors.accent
-                                    primary -> colors.accent.copy(alpha = 0.45f)
-                                    else -> colors.raised
-                                },
-                            )
-                            .let {
-                                if (primary) it else it.border(1.dp, colors.lineStrong, btnShape)
-                            }
-                            .clickable(enabled = enabled) { onAnswer(ask.questionId, choice) }
-                            .padding(horizontal = 16.dp, vertical = 11.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = choice,
-                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                            color = if (primary) colors.accentInk else colors.fg,
-                        )
-                    }
-                }
-            }
-            if (!showCustomInput) {
-                Text(
-                    text = "Or type a custom reply…",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = colors.fg2,
-                    modifier = Modifier
-                        .clickable(enabled = enabled) { showCustomInput = true }
-                        .padding(vertical = 2.dp),
-                )
-            }
-        }
-
-        if (showCustomInput) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(colors.panel)
-                    .border(1.dp, colors.lineStrong, RoundedCornerShape(12.dp))
-                    .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                BasicTextField(
-                    value = freeText,
-                    onValueChange = { freeText = it },
-                    enabled = enabled,
-                    textStyle = TextStyle(color = colors.fg, fontSize = 14.sp, lineHeight = 19.sp),
-                    cursorBrush = SolidColor(colors.accent),
-                    maxLines = 3,
-                    modifier = Modifier.weight(1f),
-                    decorationBox = { inner ->
-                        Box {
-                            if (freeText.isEmpty()) {
-                                Text("Type your answer…", style = MaterialTheme.typography.bodyMedium, color = colors.fg3)
-                            }
-                            inner()
-                        }
-                    },
-                )
-                val canSendAnswer = enabled && freeText.isNotBlank()
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(if (canSendAnswer) colors.accent else colors.raised)
-                        .clickable(enabled = canSendAnswer) {
-                            val reply = freeText.trim()
-                            freeText = ""
-                            onAnswer(ask.questionId, reply)
-                        }
-                        .padding(horizontal = 12.dp, vertical = 7.dp),
-                ) {
-                    Text(
-                        text = "Reply",
-                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                        color = if (canSendAnswer) colors.accentInk else colors.fg3,
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
 private fun MissionComposerBar(
     members: List<MissionMemberOption>,
     draft: MissionComposeDraft,
@@ -1367,13 +2177,13 @@ private fun MissionComposerBar(
                 Text(
                     text = pillLabel,
                     style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                    color = if (targeted) colors.accent else colors.fg,
+                    color = if (targeted) colors.accentText else colors.fg,
                     maxLines = 1,
                 )
                 Icon(
                     imageVector = RunnerIcons.ChevronDown,
                     contentDescription = "Choose recipient",
-                    tint = if (targeted) colors.accent else colors.fg2,
+                    tint = if (targeted) colors.accentText else colors.fg2,
                     modifier = Modifier.size(14.dp),
                 )
             }
@@ -1482,7 +2292,7 @@ private fun MissionComposerBar(
             modifier = Modifier
                 .size(36.dp)
                 .clip(CircleShape)
-                .background(if (canSend) colors.accent else colors.raised)
+                .background(if (canSend) colors.accentButtonBg else colors.raised)
                 .clickable(enabled = canSend, onClick = onSend),
             contentAlignment = Alignment.Center,
         ) {
