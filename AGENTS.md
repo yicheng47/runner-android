@@ -31,7 +31,7 @@ Build a native Android app. Kotlin and Jetpack Compose own the app, UI, navigati
 - `app/src/androidTest/` is the destination for instrumented UI and foldable posture tests as they land.
 - Design sources live in Pencil (`runner/android/runner_android.pen` in the project's private design repository), holding the single-pane Compact Android baseline, Android-specific keep-alive/notification screens, and future foldable frames.
 - `docs/`: laid out like Runner; see [docs/README.md](docs/README.md).
-- `.agents/skills/`: repo skills `feature` and `bug` for filing and managing GitHub issues. `.claude/skills/` symlinks to them.
+- `.agents/skills/`: repo skills `feature`, `bug`, and `release` for managing GitHub issues and cutting releases. `.claude/skills/` symlinks to them.
 
 ## Development Commands
 
@@ -113,6 +113,6 @@ Keep the whole crew in that worktree. Use Runner messages for handoffs. A linked
 3. After clean review, QA verifies the same candidate using the [QA procedure](docs/tests/README.md), including the [macOS emulator setup](docs/tests/README.md#built-in-computer-use-on-macos) for built-in computer use, and returns evidence and gaps. If the check requires the dev Runner, QA asks the operator to provide it. The operator owns the desktop lock and app lifecycle.
 4. Return failures to the coder, repeat affected review and checks, and report unresolved gaps. After clean review and QA, keep implementation, spec, brief, and test evidence together on the branch, fold any brief-only commit cleanly, push, open a non-draft PR linking the issue, and drive CI green before stopping.
 
-## Release documentation
+## Release process
 
-At a production release or requested cleanup, follow the [docs retention rules](docs/README.md#release-sweep). Preserve validation history and promote durable decisions to the architecture reference.
+Production releases follow the [release skill](.agents/skills/release/SKILL.md): sweep shipped docs per [docs/README.md](docs/README.md#release-sweep), tag and push `vX.Y.Z` on `main` to build and publish the signed APK and `SHA256SUMS.txt`, update the GitHub Release with bilingual release notes, and draft the WeChat/linux.do, Discord, and X announcement pack under `runner/releases/android-<version>/` in the maintainer's `social` repository (publishing to any platform remains the maintainer's action). Only cut or tag a release when explicitly authorized.

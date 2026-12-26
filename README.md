@@ -2,7 +2,7 @@
 
 The native open-source Android companion to [Runner](https://github.com/yicheng47/runner): see what the agents on your Runner computers are doing, follow missions, answer or message crews, and control live terminals from standard Android phones and foldables such as the Samsung Galaxy Z Fold 8.
 
-![Runner Android: Computers Connection Map, Sessions, Mission Feed, and live Ghostty VT terminal](assets/android-showcase-0.1.1.png)
+![Runner Android 0.1.2: Mission Feed with Goal and question lifecycle, Simplified Chinese Sessions, Host Switcher, and live Ghostty VT terminal](assets/android-showcase-0.1.2.png)
 
 ## Current state
 
