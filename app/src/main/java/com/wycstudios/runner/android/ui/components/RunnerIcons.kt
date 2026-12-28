@@ -152,19 +152,6 @@ object RunnerIcons {
         moveTo(18.4f, 5.6f); curveTo(21.9f, 9.1f, 21.9f, 14.9f, 18.4f, 18.4f)
     }
 
-    val Paperclip: ImageVector = lucideIcon("Paperclip") {
-        moveTo(21.44f, 11.05f); lineTo(12.25f, 20.24f)
-        curveTo(9.9f, 22.59f, 6.1f, 22.59f, 3.75f, 20.24f)
-        curveTo(1.4f, 17.89f, 1.4f, 14.09f, 3.75f, 11.74f)
-        lineTo(12.94f, 2.55f)
-        curveTo(14.5f, 0.99f, 17.04f, 0.99f, 18.6f, 2.55f)
-        curveTo(20.16f, 4.11f, 20.16f, 6.65f, 18.6f, 8.21f)
-        lineTo(9.41f, 17.4f)
-        curveTo(8.63f, 18.18f, 7.36f, 18.18f, 6.58f, 17.4f)
-        curveTo(5.8f, 16.62f, 5.8f, 15.35f, 6.58f, 14.57f)
-        lineTo(15.07f, 6.08f)
-    }
-
     val Close: ImageVector = lucideIcon("Close") {
         moveTo(18f, 6f); lineTo(6f, 18f)
         moveTo(6f, 6f); lineTo(18f, 18f)

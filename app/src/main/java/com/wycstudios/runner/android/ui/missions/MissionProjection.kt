@@ -448,7 +448,6 @@ sealed class MissionFeedRow {
         val isHuman: Boolean,
         val recipients: List<String>,
         val text: String,
-        val attachmentCount: Int,
         val timestampLabel: String,
         val isGoal: Boolean = false,
     ) : MissionFeedRow()
@@ -727,6 +726,7 @@ object MissionProjector {
             val tsLabel = formatTimestamp(entry.ts, zoneId, language, is24Hour)
             when (val content = entry.content) {
                 is FeedContent.Message -> {
+                    if (content.attachmentCount > 0 && content.text.isBlank()) continue
                     rows.add(
                         MissionFeedRow.MessageRow(
                             key = "msg:${entry.id}",
@@ -735,7 +735,6 @@ object MissionProjector {
                             isHuman = isHumanHandle(entry.from),
                             recipients = entry.to,
                             text = content.text,
-                            attachmentCount = content.attachmentCount,
                             timestampLabel = tsLabel,
                         ),
                     )
@@ -876,7 +875,6 @@ object MissionProjector {
                                     isHuman = isHumanHandle(entry.from),
                                     recipients = extractSignalRecipients(obj) ?: entry.to,
                                     text = goalText,
-                                    attachmentCount = 0,
                                     timestampLabel = tsLabel,
                                     isGoal = true,
                                 ),
@@ -911,7 +909,6 @@ object MissionProjector {
                                     isHuman = true,
                                     recipients = emptyList(),
                                     text = normalizedServerGoal,
-                                    attachmentCount = 0,
                                     timestampLabel = tsLabel,
                                     isGoal = true,
                                 ),
@@ -946,7 +943,6 @@ object MissionProjector {
                     isHuman = true,
                     recipients = emptyList(),
                     text = normalizedServerGoal,
-                    attachmentCount = 0,
                     timestampLabel = "",
                     isGoal = true,
                 ),

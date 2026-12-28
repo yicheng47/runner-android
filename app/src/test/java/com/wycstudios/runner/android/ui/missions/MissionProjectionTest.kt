@@ -176,7 +176,7 @@ class MissionProjectionTest {
         assertEquals(7, projected.rows.size)
         val humanMsg = projected.rows[0] as MissionFeedRow.MessageRow
         assertTrue(humanMsg.isHuman)
-        assertEquals(2, humanMsg.attachmentCount)
+        assertEquals("Profile cold search.", humanMsg.text)
         assertEquals("9:02", humanMsg.timestampLabel)
 
         val sig = projected.rows[1] as MissionFeedRow.SignalRow
@@ -218,6 +218,23 @@ class MissionProjectionTest {
         assertTrue(afterOptimistic.pendingAsks.isEmpty())
         val optimisticResolved = afterOptimistic.rows[5] as MissionFeedRow.ResolvedAskRow
         assertEquals(ResolvedQuestionOutcome.Answered("Enable it"), optimisticResolved.outcome)
+    }
+
+    @Test
+    fun skipsAttachmentOnlyPostsAndKeepsCaptionsInOrder() {
+        val feed = MissionFeedState(
+            missionId = "m-1",
+            entries = listOf(
+                FeedEntry("e1", "2026-10-20T09:00:00Z", "coder", emptyList(), FeedContent.Message("Before")),
+                FeedEntry("e2", "2026-10-20T09:01:00Z", "human", emptyList(), FeedContent.Message("", attachmentCount = 1)),
+                FeedEntry("e3", "2026-10-20T09:02:00Z", "coder", emptyList(), FeedContent.Message("  ", attachmentCount = 2)),
+                FeedEntry("e4", "2026-10-20T09:03:00Z", "human", emptyList(), FeedContent.Message("**After**", attachmentCount = 1)),
+            ),
+        )
+
+        val rows = MissionProjector.projectFeed(null, feed, zoneId = ZoneOffset.UTC).rows
+        assertEquals(listOf("msg:e1", "msg:e4"), rows.map { it.key })
+        assertEquals("**After**", (rows.last() as MissionFeedRow.MessageRow).text)
     }
 
     @Test

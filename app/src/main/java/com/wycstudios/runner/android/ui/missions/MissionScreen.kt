@@ -1858,34 +1858,6 @@ private fun FeedMessageCard(
             if (row.text.isNotBlank()) {
                 MarkdownContent(markdown = row.text)
             }
-
-            if (row.attachmentCount > 0) {
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(colors.raised)
-                        .border(1.dp, colors.line, RoundedCornerShape(8.dp))
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(
-                        imageVector = RunnerIcons.Paperclip,
-                        contentDescription = null,
-                        tint = colors.fg2,
-                        modifier = Modifier.size(13.dp),
-                    )
-                    Text(
-                        text = pluralStringResource(
-                            R.plurals.mission_attachments_count,
-                            row.attachmentCount,
-                            row.attachmentCount,
-                        ),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = colors.fg2,
-                    )
-                }
-            }
         }
     }
 }

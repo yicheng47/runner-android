@@ -455,9 +455,6 @@
     <plurals name="mission_pending_questions_cd">
         <item quantity="other">%1$d 个待处理问题</item>
     </plurals>
-    <plurals name="mission_attachments_count">
-        <item quantity="other">%1$d 个附件</item>
-    </plurals>
     <plurals name="mission_agents_count">
         <item quantity="other">%1$d 个智能体</item>
     </plurals>
