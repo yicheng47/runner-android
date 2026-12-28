@@ -456,10 +456,6 @@
         <item quantity="one">%1$d pending question</item>
         <item quantity="other">%1$d pending questions</item>
     </plurals>
-    <plurals name="mission_attachments_count">
-        <item quantity="one">%1$d attachment</item>
-        <item quantity="other">%1$d attachments</item>
-    </plurals>
     <plurals name="mission_agents_count">
         <item quantity="one">%1$d agent</item>
         <item quantity="other">%1$d agents</item>
