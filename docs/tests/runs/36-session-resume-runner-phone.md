@@ -14,7 +14,7 @@ All selected live checks passed on the reviewed candidate over direct LAN.
 | Reviewed APK | Installed with `make emu DEVICE=emulator-5582`. The APK read back from the guest matched the reviewed Debug SHA-256 `b9fee67865338e2bd1342185f89b0db14018353db1db883e4821f7074f8322a6`. |
 | Android | `runner_phone` Pixel 9 in Compact portrait, Android 17 API 37, ARM64 with 16,384-byte pages, 1080 × 2424 at 420 dpi. Separate clean guest data for the base and candidate. |
 | Host | Disposable macOS dev Runner 0.23.0, build `776a2a0a5`, under the operator-held shared desktop lock. Host CLI independently verified direct LAN. |
-| Runtime | Real Codex CLI 0.180.0 with an isolated deterministic local Responses provider. It echoes test markers from user messages in its request. Test prompts went only to that local fixture. |
+| Runtime | Real Codex CLI 0.180.0 supplied the terminal and saved conversation. The isolated deterministic local Responses fixture supplied model replies and echoed test markers from user messages in its request. Test prompts went only to that local fixture. |
 
 ### Baseline
 
@@ -36,7 +36,7 @@ All selected live checks passed on the reviewed candidate over direct LAN.
 | Ended shell | Passed | Android attached to a disposable shell before its scheduled normal exit. It changed to “Session ended” with Back. The overflow offered neither Stop nor Resume, and the shell no longer appeared in Projects. See `candidate-shell-running.png`, `candidate-shell-ended.png`, `candidate-shell-ended-menu.png`, and `candidate-shell-ended-projects.png`. |
 | Non-resumable crashed conversation | Passed | A disposable Codex chat was killed before any turn. The host confirmed Error, no saved conversation key and `resumable=false`. Projects kept its error glyph and offered neither Stop nor Resume. Opening showed “Session ended” with Back and retained the error glyph. See `candidate-nonresumable-projects.png`, `candidate-nonresumable-no-action.png`, and `candidate-nonresumable-ended.png`. |
 
-The live process exits used a verified disposable Codex child or a scheduled normal shell exit. Exact RPC ordering, duplicate request coalescing, forced `notRunning` and `notFound` attach races, refresh failure, stale host results and split-pane reorder coverage were exercised in the coder's deterministic JVM checks. Physical devices, the foldable AVD and Relay were outside the selected live scope.
+The live emulator checks used real process exits and verified the resulting Android controls and conversation continuity. Exact RPC ordering, duplicate request coalescing, forced `notRunning` and `notFound` attach races, refresh failure, stale host results and split-pane reorder were JVM-only cases in the coder's passing 289-test suite. Physical devices, the foldable AVD and Relay were outside the selected live scope.
 
 ### Setup attempts
 
@@ -44,4 +44,6 @@ The first disposable emulator launch rejected an unsupported SD-card flag. The n
 
 ### Cleanup
 
-Stopped the test mission and archived it and all three QA chats. The dev CLI listed all three archived chats before the disposable roles, crew and project were removed. The chats then disappeared from the CLI archive list. Four synthetic Codex conversation files remained on the disposable host, and the redacted QA evidence was retained separately. Revoked both test grants, cleared the separate candidate guest's Android app data, stopped both QA emulator launches, unregistered the temporary macOS bundle, and removed the guest directories and pairing transcripts. Verified zero live QA sessions, grants or QA emulator processes. The operator owns desktop host teardown and lock release.
+Stopped the test mission and archived it and all three QA chats. The dev CLI listed all three archived chats before the disposable roles, crew and project were removed. The chats then disappeared from the CLI archive list. Four synthetic Codex conversation files were present before operator teardown, and the redacted QA evidence was retained separately. Revoked both test grants, cleared the separate candidate guest's Android app data, stopped both QA emulator launches, unregistered the temporary macOS bundle, and removed the guest directories and pairing transcripts. Verified zero live QA sessions, grants or QA emulator processes.
+
+The operator confirmed the isolated host had zero sessions, active missions, projects and grants. The disposable desktop app, daemon, LAN listener and local Responses fixture were stopped. The desktop wrapper was unregistered and the QA lock was released.
