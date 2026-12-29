@@ -125,6 +125,11 @@ class SecureChannel private constructor(
 
     fun sending(): Boolean = (state as? State.Established)?.records?.sending ?: false
 
+    fun hasPendingCredit(): Boolean = (state as? State.Established)?.records?.hasPendingCredit() ?: false
+
+    fun canStartMessage(messageSize: Int): Boolean =
+        (state as? State.Established)?.records?.canStartMessage(messageSize) ?: false
+
     fun outputPaced(nowMs: Long = System.currentTimeMillis()): Boolean =
         (state as? State.Established)?.records?.outputPaced(nowMs) ?: false
 

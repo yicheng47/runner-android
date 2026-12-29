@@ -18,6 +18,7 @@ import android.view.Menu
 import android.view.MenuItem
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
@@ -25,11 +26,11 @@ import android.widget.OverScroller
 import androidx.core.content.getSystemService
 import androidx.core.graphics.withTranslation
 import com.wycstudios.runner.android.stores.AppPreferences
-import com.wycstudios.runner.android.terminal.Grid
 import com.wycstudios.runner.android.terminal.TerminalController
 import com.wycstudios.runner.android.terminal.TerminalKey
+import com.wycstudios.runner.android.terminal.TerminalScrollFlingDriver
+import com.wycstudios.runner.android.terminal.TerminalScrollGestureMachine
 import com.wycstudios.runner.android.ui.theme.RunnerThemeSpec
-import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -83,13 +84,36 @@ internal class TerminalView(context: Context, private val controller: TerminalCo
     private var selection: IntRange? = null
         set(value) {
             field = value
+            if (value != null) scrollGesture.cancel(discardPendingRemote = true)
             invalidate()
         }
     private var anchor = 0
     private var actions: ActionMode? = null
-    private val scroller = OverScroller(context)
-    private var lastY = 0
-    private var remainder = 0f
+    private var ignorePointersUntilUp = false
+    private val flingDriver = object : TerminalScrollFlingDriver {
+        private val scroller = OverScroller(context)
+        override val isFinished: Boolean get() = scroller.isFinished
+        override val currentY: Int get() = scroller.currY
+        override fun fling(velocityY: Int) {
+            scroller.forceFinished(true)
+            scroller.fling(0, 0, 0, velocityY, 0, 0, Int.MIN_VALUE, Int.MAX_VALUE)
+        }
+        override fun computeScrollOffset(nowMs: Long): Boolean = scroller.computeScrollOffset()
+        override fun forceFinished() = scroller.forceFinished(true)
+    }
+    private val scrollGesture = TerminalScrollGestureMachine(
+        flingDriver = flingDriver,
+        minFlingVelocityPxPerSec = ViewConfiguration.get(context).scaledMinimumFlingVelocity.toFloat(),
+        resolveContext = { col, row -> controller.resolveScrollContext(col, row) },
+        currentCancelToken = { controller.scrollCancellation.value },
+        onLocalScroll = { delta ->
+            engine.scroll(delta)
+            refresh()
+        },
+        onRemoteScroll = { ctx, up, steps -> controller.enqueueScroll(ctx, up, steps) },
+        onDiscardPendingRemote = { controller.discardPendingWheel() },
+        onScheduleNextFrame = { postInvalidateOnAnimation() },
+    )
     private var activeInput: TerminalInput? = null
     var live = false
         set(value) {
@@ -122,13 +146,17 @@ internal class TerminalView(context: Context, private val controller: TerminalCo
         cellWidth = paint.measureText("M")
         cellHeight = (paint.textSize * next.terminalLineHeight).roundToInt().toFloat()
         baseline = (cellHeight - paint.ascent() - paint.descent()) / 2f
+        scrollGesture.cancel(discardPendingRemote = true)
         engine.theme(spec, next.terminalCursorStyle, next.terminalCursorBlink)
         viewport()
         force = true
         refresh()
     }
 
-    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) = viewport()
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        if (w != oldw || h != oldh) scrollGesture.cancel(discardPendingRemote = true)
+        viewport()
+    }
 
     fun viewport() {
         if (prefs == null) return
@@ -156,6 +184,7 @@ internal class TerminalView(context: Context, private val controller: TerminalCo
         val frame = engine.frame(force) ?: return
         header = frame[0]!!
         if (cols != header[0] || rows.size != frame.size - 1) {
+            scrollGesture.cancel(discardPendingRemote = true)
             actions?.finish()
             selection = null
             cols = header[0]
@@ -220,6 +249,9 @@ internal class TerminalView(context: Context, private val controller: TerminalCo
             cellWidth = cellWidth,
             cellHeight = cellHeight,
         ) ?: return
+        if (scrollGesture.hasActiveGesture && (visibleRows != transform.visibleRows || scale != transform.scale)) {
+            scrollGesture.cancel(discardPendingRemote = true)
+        }
         visibleRows = transform.visibleRows
         scale = transform.scale
         originX = transform.originX
@@ -323,32 +355,15 @@ internal class TerminalView(context: Context, private val controller: TerminalCo
     private fun MotionEvent.row() = TerminalViewportLayout.rowAt(y, originY, scale, cellHeight, visibleRows)
     private fun MotionEvent.cell() = row().toInt() * cols + col().toInt()
 
-    private fun scrollByPixels(distance: Float, col: Float, row: Float, fling: Boolean = false) {
-        val scaledCellHeight = scale * cellHeight
-        if (!scaledCellHeight.isFinite() || scaledCellHeight <= 0f) return
-        remainder += distance / scaledCellHeight
-        val delta = remainder.toInt()
-        if (delta == 0) return
-        remainder -= delta
-        val wheel = if (controller.interactive) engine.wheel(delta < 0, col, row) else null
-        if (wheel == null) {
-            engine.scroll(delta)
-            refresh()
-        } else if (fling) {
-            scroller.forceFinished(true)
-        } else if (wheel.isNotEmpty()) {
-            controller.send(ByteArray(wheel.size * abs(delta).coerceAtMost(24)) { wheel[it % wheel.size] })
-        }
+    fun onControllerScrollCancelled(cancelToken: Long) {
+        scrollGesture.onControllerCancelled(cancelToken)
     }
 
     private val gestures = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
-        override fun onDown(e: MotionEvent): Boolean {
-            scroller.forceFinished(true)
-            remainder = 0f
-            return true
-        }
+        override fun onDown(e: MotionEvent): Boolean = true
 
         override fun onSingleTapUp(e: MotionEvent): Boolean {
+            if (scrollGesture.shouldSuppressTapOrSelection()) return true
             val x = e.col().toInt()
             val y = e.row().toInt()
             val uri = if (actions == null) {
@@ -382,19 +397,34 @@ internal class TerminalView(context: Context, private val controller: TerminalCo
         }
 
         override fun onScroll(e1: MotionEvent?, e2: MotionEvent, distanceX: Float, distanceY: Float): Boolean {
-            scrollByPixels(distanceY, e2.col(), e2.row())
+            if (selection != null) return true
+            scrollGesture.onDrag(
+                distanceY = distanceY,
+                fallbackCol = e1?.col() ?: e2.col(),
+                fallbackRow = e1?.row() ?: e2.row(),
+                scaledCellHeight = scale * cellHeight,
+                eventTimeMs = e2.eventTime,
+            )
             return true
         }
 
         override fun onFling(e1: MotionEvent?, e2: MotionEvent, velocityX: Float, velocityY: Float): Boolean {
-            if (controller.interactive && engine.wheel(true, e2.col(), e2.row()) != null) return false
-            lastY = 0
-            scroller.fling(0, 0, 0, -velocityY.toInt(), 0, 0, Int.MIN_VALUE, Int.MAX_VALUE)
-            postInvalidateOnAnimation()
-            return true
+            if (selection != null) return false
+            val visibleCount = if (visibleRows.isEmpty()) 0 else visibleRows.last - visibleRows.first + 1
+            return scrollGesture.onFling(
+                velocityY = velocityY,
+                fallbackCol = e1?.col() ?: e2.col(),
+                fallbackRow = e1?.row() ?: e2.row(),
+                scaledCellHeight = scale * cellHeight,
+                visibleRowCount = visibleCount,
+                eventTimeMs = e2.eventTime,
+                coastNowMs = SystemClock.uptimeMillis(),
+            )
         }
 
         override fun onLongPress(e: MotionEvent) {
+            if (scrollGesture.shouldSuppressTapOrSelection()) return
+            scrollGesture.cancel(discardPendingRemote = true)
             val y = e.row().toInt()
             val row = rows[y] ?: return
             val x = e.col().toInt()
@@ -432,29 +462,90 @@ internal class TerminalView(context: Context, private val controller: TerminalCo
             }
             return true
         }
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                ignorePointersUntilUp = false
+                scrollGesture.onTouchDown(event.col(), event.row())
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                if (!ignorePointersUntilUp) {
+                    ignorePointersUntilUp = true
+                    scrollGesture.onMultiTouchCancel()
+                    val cancelEvent = MotionEvent.obtain(event)
+                    cancelEvent.action = MotionEvent.ACTION_CANCEL
+                    gestures.onTouchEvent(cancelEvent)
+                    cancelEvent.recycle()
+                }
+                return true
+            }
+            MotionEvent.ACTION_UP -> {
+                if (ignorePointersUntilUp) {
+                    ignorePointersUntilUp = false
+                    scrollGesture.onTouchUpOrCancel(isCancel = true)
+                    return true
+                }
+                val handled = gestures.onTouchEvent(event)
+                scrollGesture.onTouchUpOrCancel(isCancel = false)
+                return handled
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                ignorePointersUntilUp = false
+                scrollGesture.onTouchUpOrCancel(isCancel = true)
+                return gestures.onTouchEvent(event)
+            }
+            else -> {
+                if (event.pointerCount > 1 && !ignorePointersUntilUp) {
+                    ignorePointersUntilUp = true
+                    scrollGesture.onMultiTouchCancel()
+                    val cancelEvent = MotionEvent.obtain(event)
+                    cancelEvent.action = MotionEvent.ACTION_CANCEL
+                    gestures.onTouchEvent(cancelEvent)
+                    cancelEvent.recycle()
+                    return true
+                }
+                if (ignorePointersUntilUp) return true
+            }
+        }
         return gestures.onTouchEvent(event)
     }
 
     override fun onGenericMotionEvent(event: MotionEvent): Boolean {
         if (event.action == MotionEvent.ACTION_SCROLL && rows.isNotEmpty()) {
-            scrollByPixels(-event.getAxisValue(MotionEvent.AXIS_VSCROLL) * cellHeight * scale, event.col(), event.row())
+            if (selection != null) return true
+            scrollGesture.onDiscreteWheel(
+                distanceY = -event.getAxisValue(MotionEvent.AXIS_VSCROLL) * cellHeight * scale,
+                col = event.col(),
+                row = event.row(),
+                scaledCellHeight = scale * cellHeight,
+            )
             return true
         }
         return super.onGenericMotionEvent(event)
     }
 
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        if (visibility != VISIBLE) scrollGesture.cancel(discardPendingRemote = true)
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        if (visibility != VISIBLE) scrollGesture.cancel(discardPendingRemote = true)
+    }
+
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        if (!hasWindowFocus) scrollGesture.cancel(discardPendingRemote = true)
+    }
+
     override fun onDetachedFromWindow() {
         actions?.finish()
-        scroller.forceFinished(true)
+        scrollGesture.cancel(discardPendingRemote = true)
         super.onDetachedFromWindow()
     }
 
     override fun computeScroll() {
-        if (scroller.computeScrollOffset()) {
-            scrollByPixels((scroller.currY - lastY).toFloat(), 0f, 0f, fling = true)
-            lastY = scroller.currY
-            postInvalidateOnAnimation()
-        }
+        scrollGesture.onCoastTick(SystemClock.uptimeMillis(), scale * cellHeight)
     }
 
     private val selectionActions = object : ActionMode.Callback {
