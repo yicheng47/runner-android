@@ -43,6 +43,12 @@ import com.wycstudios.runner.android.ui.missions.MissionProjector
 import com.wycstudios.runner.android.ui.missions.MissionStrings
 import com.wycstudios.runner.android.ui.navigation.AppRouter
 import com.wycstudios.runner.android.ui.navigation.Destination
+import com.wycstudios.runner.android.ui.sessions.ActionConfirmation
+import com.wycstudios.runner.android.ui.sessions.ActionConfirmationDialog
+import com.wycstudios.runner.android.ui.sessions.SessionRowActions
+import com.wycstudios.runner.android.ui.sessions.ValidatedWireAction
+import com.wycstudios.runner.android.ui.sessions.dispatchValidatedAction
+import com.wycstudios.runner.android.ui.sessions.isChatStoppedForAction
 import com.wycstudios.runner.android.ui.theme.RunnerThemeTokens
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -50,6 +56,7 @@ import kotlinx.coroutines.launch
 
 @Composable
 internal fun TerminalScreen(
+    hostName: String,
     host: HostStore,
     onReconnect: () -> Unit,
     destination: Destination.Terminal,
@@ -79,8 +86,20 @@ internal fun TerminalScreen(
     }.collectAsState(initial = null)
     val connection by host.connectionState.collectAsState()
     val session = overview?.sessions?.get(id)
-    val tab = overview?.tabs?.firstOrNull { it.id == destination.tabId && id in it.panes.sessionIds() }
-        ?: overview?.tabs?.firstOrNull { id in it.panes.sessionIds() }
+    val tab = resolveTerminalTab(overview, id, destination.tabId)
+    val owningTab = remember(overview, id, destination.tabId) {
+        resolveOwningTerminalTab(overview, id, destination.tabId)
+    }
+    val paneIds = remember(tab, overview) {
+        tab?.let { liveTabPaneIds(it, overview?.sessions.orEmpty()) }.orEmpty()
+    }
+    val features = remember(connection) {
+        (connection as? HostConnectionState.Connected)?.welcome?.features.orEmpty().toSet()
+    }
+    val resolvedHostName = hostName.ifBlank {
+        (connection as? HostConnectionState.Connected)?.welcome?.name
+            ?: stringResource(R.string.common_computer_fallback)
+    }
     var lastSession by remember { mutableStateOf<Session?>(null) }
     var lastTitle by remember { mutableStateOf<String?>(null) }
     var absent by remember { mutableStateOf(false) }
@@ -88,7 +107,8 @@ internal fun TerminalScreen(
     var busy by remember { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
     var panes by remember { mutableStateOf(false) }
-    var rename by remember { mutableStateOf<String?>(null) }
+    var rename by remember { mutableStateOf<PinnedTerminalRename?>(null) }
+    var pendingConfirmation by remember { mutableStateOf<ActionConfirmation?>(null) }
     var adding by remember { mutableStateOf(false) }
 
     LaunchedEffect(session, tab) {
@@ -116,6 +136,55 @@ internal fun TerminalScreen(
     val online = connection is HostConnectionState.Connected
     val owner = state?.controller
     val readOnly = online && state?.attached == true && owner != Controller.You && overlay == null
+    val canAddPane = remember(id, owningTab, overview, features, online) {
+        canAddPaneToTerminalTab(id, owningTab, overview, features, online)
+    }
+    val menuActions = remember(id, overview, features, online, readOnly, overlay, state?.closedReason) {
+        resolveTerminalMenuActions(
+            sessionId = id,
+            overview = overview,
+            features = features,
+            online = online,
+            readOnly = readOnly,
+            overlay = overlay,
+            closedReason = state?.closedReason,
+        )
+    }
+
+    LaunchedEffect(online, menuActions) {
+        if (menu && (!online || menuActions.isEmpty())) {
+            menu = false
+        }
+    }
+
+    LaunchedEffect(adding, canAddPane) {
+        if (adding && !canAddPane) {
+            adding = false
+        }
+    }
+
+    LaunchedEffect(rename, id, destination.tabId, overview, features, online) {
+        val activeRename = rename ?: return@LaunchedEffect
+        if (!isTerminalRenameTargetValid(activeRename.target, id, destination.tabId, overview, features, online)) {
+            rename = null
+        }
+    }
+
+    LaunchedEffect(pendingConfirmation, overview, features, online, state?.closedReason) {
+        val pending = pendingConfirmation ?: return@LaunchedEffect
+        val alreadyArchived = pending is ActionConfirmation.ArchiveChat && state?.closedReason == ClosedReason.Archived
+        if (alreadyArchived ||
+            SessionRowActions.validateConfirmation(
+                confirmation = pending,
+                activeHostFingerprint = destination.hostFingerprint,
+                overview = overview,
+                features = features,
+                online = online,
+            ) == null
+        ) {
+            pendingConfirmation = null
+        }
+    }
 
     fun action(block: suspend () -> Result<Unit>) {
         if (busy) return
@@ -125,6 +194,45 @@ internal fun TerminalScreen(
             try {
                 block().onFailure { controller.error.value = it.message ?: currentContext.getString(R.string.common_action_failed) }
                     .onSuccess { host.refreshOverview() }
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    fun removeSessionAndNavigate(wireAction: ValidatedWireAction, fallbackErrorResId: Int) {
+        if (busy) return
+        busy = true
+        controller.error.value = null
+        val originDestination = destination
+        val originTabId = owningTab?.id ?: tab?.id ?: destination.tabId
+        val removedSessionId = when (wireAction) {
+            is ValidatedWireAction.ArchiveSession -> wireAction.sessionId
+            is ValidatedWireAction.CloseShell -> wireAction.sessionId
+            else -> id
+        }
+        scope.launch {
+            try {
+                host.dispatchValidatedAction(wireAction)
+                    .onFailure {
+                        controller.error.value = it.message ?: currentContext.getString(fallbackErrorResId)
+                    }
+                    .onSuccess {
+                        val refreshed = host.refreshOverview().getOrNull() ?: host.overview.value
+                        when (
+                            val nav = resolvePostRemovalNavigation(
+                                currentDestination = router.state.value.current,
+                                originDestination = originDestination,
+                                removedSessionId = removedSessionId,
+                                originTabId = originTabId,
+                                refreshedOverview = refreshed,
+                            )
+                        ) {
+                            PostRemovalNavigation.None -> Unit
+                            PostRemovalNavigation.PopBack -> router.popBack()
+                            is PostRemovalNavigation.SwitchToPane -> router.replaceTop(nav.destination)
+                        }
+                    }
             } finally {
                 busy = false
             }
@@ -160,7 +268,7 @@ internal fun TerminalScreen(
                 }
                 DropdownMenu(expanded = panes, onDismissRequest = { panes = false },
                     modifier = Modifier.width(306.dp), containerColor = colors.panel, shape = RoundedCornerShape(18.dp)) {
-                    tab?.panes?.sessionIds()?.forEach { sid ->
+                    paneIds.forEach { sid ->
                         val pane = overview?.sessions?.get(sid)
                         DropdownMenuItem(
                             text = {
@@ -200,39 +308,127 @@ internal fun TerminalScreen(
                         )
                     }
                     HorizontalDivider(color = colors.lineStrong)
-                    DropdownMenuItem(text = { Text(stringResource(R.string.terminal_add_pane_ellipsis)) }, enabled = online && !busy,
+                    DropdownMenuItem(text = { Text(stringResource(R.string.terminal_add_pane_ellipsis)) }, enabled = canAddPane && !busy,
                         leadingIcon = { Icon(RunnerIcons.Plus, null) }, onClick = { panes = false; adding = true })
                 }
             }
             Box {
-                IconButton(onClick = { menu = true }) {
-                    Icon(RunnerIcons.MoreVert, stringResource(R.string.terminal_menu_cd), Modifier.size(20.dp), tint = colors.fg)
+                IconButton(
+                    onClick = { menu = true },
+                    enabled = menuActions.isNotEmpty() && !busy,
+                ) {
+                    Icon(
+                        RunnerIcons.MoreVert,
+                        stringResource(R.string.terminal_menu_cd),
+                        Modifier.size(20.dp),
+                        tint = if (menuActions.isNotEmpty() && !busy) colors.fg else colors.fg3,
+                    )
                 }
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }, containerColor = colors.panel) {
-                    if (readOnly) DropdownMenuItem(text = { Text(stringResource(R.string.terminal_take_control)) },
-                        onClick = { menu = false; action { controller.takeControl() } })
-                    DropdownMenuItem(text = { Text(stringResource(R.string.common_rename)) }, enabled = online && session != null,
-                        onClick = { menu = false; rename = presentation.title })
-                    if (overlay != TerminalOverlay.Ended) {
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    if (overlay == null) stringResource(R.string.common_stop)
-                                    else stringResource(R.string.common_resume),
-                                )
-                            },
-                            enabled = online && session != null && !busy,
-                            onClick = {
-                                menu = false
-                                action { if (overlay == null) host.stopSession(id) else controller.resume() }
-                            },
-                        )
+                    menuActions.forEach { menuAction ->
+                        when (menuAction) {
+                            TerminalMenuAction.TakeControl -> DropdownMenuItem(
+                                text = { Text(stringResource(R.string.terminal_take_control)) },
+                                enabled = online && !busy,
+                                onClick = { menu = false; action { controller.takeControl() } },
+                            )
+                            TerminalMenuAction.Rename -> DropdownMenuItem(
+                                text = { Text(stringResource(R.string.common_rename)) },
+                                enabled = online && session != null && !busy,
+                                onClick = {
+                                    menu = false
+                                    val liveOverview = host.overview.value
+                                    if (online && "rename" in features && liveOverview?.sessions?.get(id) != null) {
+                                        val liveTab = resolveOwningTerminalTab(liveOverview, id, destination.tabId)
+                                        rename = PinnedTerminalRename(
+                                            target = resolveTerminalRenameTarget(id, liveTab),
+                                            text = presentation.title,
+                                        )
+                                    }
+                                },
+                            )
+                            TerminalMenuAction.Stop -> DropdownMenuItem(
+                                text = { Text(stringResource(R.string.common_stop)) },
+                                enabled = online && session != null && !busy,
+                                onClick = {
+                                    menu = false
+                                    action {
+                                        val live = host.overview.value?.sessions?.get(id)
+                                        if (live != null && !isChatStoppedForAction(live)) {
+                                            host.stopSession(id)
+                                        } else {
+                                            Result.success(Unit)
+                                        }
+                                    }
+                                },
+                            )
+                            TerminalMenuAction.Resume -> DropdownMenuItem(
+                                text = { Text(stringResource(R.string.common_resume)) },
+                                enabled = online && session != null && !busy,
+                                onClick = {
+                                    menu = false
+                                    action {
+                                        val live = host.overview.value?.sessions?.get(id)
+                                        if (live != null && isChatStoppedForAction(live)) {
+                                            controller.resume()
+                                        } else {
+                                            Result.success(Unit)
+                                        }
+                                    }
+                                },
+                            )
+                            TerminalMenuAction.ArchiveChat -> DropdownMenuItem(
+                                text = { Text(stringResource(R.string.common_archive), color = colors.danger) },
+                                enabled = online && session != null && !busy,
+                                onClick = {
+                                    menu = false
+                                    val liveOverview = host.overview.value
+                                    val liveTab = resolveOwningTerminalTab(liveOverview, id, destination.tabId)
+                                    when (
+                                        val decision = resolveTerminalArchiveDecision(
+                                            sessionId = id,
+                                            hostFingerprint = destination.hostFingerprint,
+                                            hostName = resolvedHostName,
+                                            tab = liveTab,
+                                            overview = liveOverview,
+                                            features = features,
+                                            online = online,
+                                            fallbackTitle = presentation.title,
+                                            closedReason = state?.closedReason,
+                                        )
+                                    ) {
+                                        TerminalArchiveDecision.Ignore -> Unit
+                                        is TerminalArchiveDecision.Immediate -> removeSessionAndNavigate(
+                                            wireAction = ValidatedWireAction.ArchiveSession(decision.sessionId),
+                                            fallbackErrorResId = R.string.sessions_archive_failed,
+                                        )
+                                        is TerminalArchiveDecision.Confirm -> {
+                                            pendingConfirmation = decision.confirmation
+                                        }
+                                    }
+                                },
+                            )
+                            TerminalMenuAction.CloseTerminal -> DropdownMenuItem(
+                                text = { Text(stringResource(R.string.sessions_action_close_terminal), color = colors.danger) },
+                                enabled = online && session != null && !busy,
+                                onClick = {
+                                    menu = false
+                                    val liveOverview = host.overview.value
+                                    val liveTab = resolveOwningTerminalTab(liveOverview, id, destination.tabId)
+                                    pendingConfirmation = resolveTerminalCloseConfirmation(
+                                        sessionId = id,
+                                        hostFingerprint = destination.hostFingerprint,
+                                        hostName = resolvedHostName,
+                                        tab = liveTab,
+                                        overview = liveOverview,
+                                        features = features,
+                                        online = online,
+                                        fallbackTitle = presentation.title,
+                                    )
+                                },
+                            )
+                        }
                     }
-                    DropdownMenuItem(text = { Text(stringResource(R.string.common_close), color = colors.danger) }, enabled = online && session != null,
-                        onClick = {
-                            menu = false
-                            action { host.closeSession(id).onSuccess { router.popBack() } }
-                        })
                 }
             }
         }
@@ -253,46 +449,107 @@ internal fun TerminalScreen(
         )
     }
 
-    if (rename != null) {
-        AlertDialog(onDismissRequest = { rename = null }, title = { Text(stringResource(R.string.common_rename)) },
-            text = { OutlinedTextField(value = rename.orEmpty(), onValueChange = { rename = it }, singleLine = true) },
-            confirmButton = {
-                TextButton(enabled = !rename.isNullOrBlank(), onClick = {
-                    val name = rename.orEmpty().trim()
-                    rename = null
-                    val target = if (tab == null) ActionTarget(ActionKind.Session, id) else ActionTarget(ActionKind.Tab, tab.id)
-                    action { host.renameTarget(target, name) }
-                }) { Text(stringResource(R.string.common_save)) }
-            }, dismissButton = { TextButton(onClick = { rename = null }) { Text(stringResource(R.string.common_cancel)) } })
+    val activeConfirmation = pendingConfirmation
+    if (activeConfirmation != null) {
+        ActionConfirmationDialog(
+            confirmation = activeConfirmation,
+            confirmEnabled = !busy,
+            onDismiss = { pendingConfirmation = null },
+            onConfirm = {
+                pendingConfirmation = null
+                val validated = SessionRowActions.validateConfirmation(
+                    confirmation = activeConfirmation,
+                    activeHostFingerprint = destination.hostFingerprint,
+                    overview = host.overview.value,
+                    features = features,
+                    online = online,
+                ) ?: return@ActionConfirmationDialog
+                val fallbackRes = when (validated) {
+                    is ValidatedWireAction.CloseShell -> R.string.sessions_close_terminal_failed
+                    else -> R.string.sessions_archive_failed
+                }
+                removeSessionAndNavigate(validated, fallbackRes)
+            },
+        )
     }
-    if (adding && tab != null) {
-        AlertDialog(onDismissRequest = { adding = false }, title = { Text(stringResource(R.string.terminal_add_pane_title)) },
-            text = { Text(stringResource(R.string.terminal_add_pane_body, tab.name.ifBlank { presentation.title })) },
+
+    val activeRename = rename
+    if (activeRename != null) {
+        AlertDialog(
+            onDismissRequest = { rename = null },
+            title = { Text(stringResource(R.string.common_rename)) },
+            text = {
+                OutlinedTextField(
+                    value = activeRename.text,
+                    onValueChange = { rename = activeRename.copy(text = it) },
+                    singleLine = true,
+                )
+            },
             confirmButton = {
-                TextButton(onClick = {
-                    adding = false
-                    action {
-                        runCatching {
-                            val created = host.startShell(tab.project, session?.cwd).getOrThrow().session
-                            val current = host.refreshOverview().getOrThrow().tabs.firstOrNull { it.id == tab.id }
-                                ?: error(currentContext.getString(R.string.terminal_tab_closed_error))
-                            check(id in current.panes.sessionIds()) {
-                                currentContext.getString(R.string.terminal_pane_closed_error)
-                            }
-                            host.updateTab(
-                                current,
-                                current.panes.splitWith(
-                                    selected = id,
-                                    shell = created,
-                                    unknownLayoutMessage = currentContext.getString(R.string.terminal_pane_unknown_layout),
-                                ),
-                            ).getOrThrow()
-                            host.refreshOverview().getOrThrow()
-                            switchTo(created)
+                TextButton(
+                    enabled = online && !busy && activeRename.text.trim().isNotEmpty(),
+                    onClick = {
+                        rename = null
+                        val validated = validateTerminalRename(
+                            pinned = activeRename,
+                            sessionId = id,
+                            destinationTabId = destination.tabId,
+                            overview = host.overview.value,
+                            features = features,
+                            online = online,
+                        ) ?: return@TextButton
+                        action { host.dispatchValidatedAction(validated) }
+                    },
+                ) { Text(stringResource(R.string.common_save)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { rename = null }) { Text(stringResource(R.string.common_cancel)) }
+            },
+        )
+    }
+    if (adding && owningTab != null && canAddPane) {
+        AlertDialog(
+            onDismissRequest = { adding = false },
+            title = { Text(stringResource(R.string.terminal_add_pane_title)) },
+            text = { Text(stringResource(R.string.terminal_add_pane_body, owningTab.name.ifBlank { presentation.title })) },
+            confirmButton = {
+                TextButton(
+                    enabled = canAddPane && !busy,
+                    onClick = {
+                        adding = false
+                        val liveOverview = host.overview.value
+                        val liveTab = resolveOwningTerminalTab(liveOverview, id, destination.tabId)
+                        if (!canAddPaneToTerminalTab(id, liveTab, liveOverview, features, online) || liveTab == null) {
+                            return@TextButton
                         }
-                    }
-                }) { Text(stringResource(R.string.terminal_new_shell)) }
-            }, dismissButton = { TextButton(onClick = { adding = false }) { Text(stringResource(R.string.common_cancel)) } })
+                        val liveSession = liveOverview?.sessions?.get(id)
+                        action {
+                            runCatching {
+                                val created = host.startShell(liveTab.project, liveSession?.cwd).getOrThrow().session
+                                val current = host.refreshOverview().getOrThrow().tabs.firstOrNull { it.id == liveTab.id }
+                                    ?: error(currentContext.getString(R.string.terminal_tab_closed_error))
+                                check(!current.hasLocalFiles && current.shells.isEmpty() && id in current.panes.sessionIds()) {
+                                    currentContext.getString(R.string.terminal_pane_closed_error)
+                                }
+                                host.updateTab(
+                                    current,
+                                    current.panes.splitWith(
+                                        selected = id,
+                                        shell = created,
+                                        unknownLayoutMessage = currentContext.getString(R.string.terminal_pane_unknown_layout),
+                                    ),
+                                ).getOrThrow()
+                                host.refreshOverview().getOrThrow()
+                                switchTo(created)
+                            }
+                        }
+                    },
+                ) { Text(stringResource(R.string.terminal_new_shell)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { adding = false }) { Text(stringResource(R.string.common_cancel)) }
+            },
+        )
     }
 }
 

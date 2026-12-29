@@ -1,0 +1,30 @@
+# Archive chats and close shells on Android
+
+## Starting point
+
+[Runner Android #37](https://github.com/yicheng47/runner-android/issues/37) describes the reproduced request mismatch. Branch `fix/37-archive-close` starts at `origin/main` commit `da2a2dc0fcebd2357def2b15865bfc711ccfe913`. Work only in the mission's absolute working directory, the linked Android worktree `.worktrees/fix-37-archive-close` (`git rev-parse --show-toplevel`). Read AGENTS.md and docs/tests/README.md. A separate crew owns #36 on the same base. Keep changes focused and compatible. Leave their checkout and the root checkout untouched. Coordinate any integration needs through the operator.
+
+## Approved behavior
+
+The maintainer selected Option A with iOS build 16 confirmation rules. This resolves #37's open design question. Use Pencil to inspect `runner/android/specs/37-split-tab-actions.pen` in the project design repository. Frame `FqFvQ` is the final design. The original comparison `EORfl` gives context only. Follow existing Android Material conventions and localization.
+
+- A split tab's long-press sheet has tab actions only. Show Rename, Pin or Unpin, and Move to project when supported. Never infer a primary pane for Stop, Resume, Archive or Close here. Do not introduce a pane picker in Projects. Use the existing pane switcher inside the tab, then the selected pane's overflow menu. Preserve sibling panes and host-only Files panes, including when the host exposes only part of the layout. Never rewrite the layout or delete the tab to remove a session.
+- The Move request already exists in Android. Keep scope to the tab action in the approved sheet. Follow iOS for the available projects, current checkmark, No project, host feature gating, tab target and destination order including pinned tabs. Do not add unrelated project management.
+- Single chat row and direct chat terminal offer Archive. Send `archive` to the correct session ID with kind `session`, leaving linked missions and history available. Sessions always asks for confirmation. In the terminal, confirm for a running chat, explaining that archiving stops it and where to restore it on the host. Inside a stopped chat the action is immediate. Never send shell Close for a chat.
+- Single shell row and selected shell menu offer Close terminal. Always confirm with the shell identity and permanent effect on that host. Send `close` with that session ID. No chat Archive, Stop or Resume for shells. Keep mission archive targeting the mission, pinning targeting the tab and unaffected actions intact.
+- Keep the target stable across refresh, switch, disconnect and confirmation. Avoid double submission, stale actions and unintended navigation. Cancel sends nothing. Surface failures and refresh correctly on success. Keep the remaining panes reachable. Reuse existing patterns. No conversation recovery changes (#36), host changes, protocol extensions, broad menu redesign or unrelated parity work.
+
+## Read first
+
+In Android inspect `ui/sessions/SessionsProjection.kt`, `ui/sessions/SessionsScreen.kt`, `ui/terminal/TerminalScreen.kt`, `stores/HostStore.kt`, companion actions, overview and tests. Compare Runner iOS tag `ios/0.1.0-16` in `Runner/Models/SessionSidebar.swift` (actions, sessionMenu, moveOrder), `Runner/Views/{SidebarSessionRow,ChatView,TerminalView,GlassMenu}.swift` and HostStore. Verify the desktop dispatch and state contract linked in #37. If the intended behavior requires an additional design decision, ask the operator.
+
+## Verification and handoff
+
+1. Coder verifies the current failure and adds JVM coverage of actual menu decisions, wire requests and targets from both entry points. Include split tabs and incomplete pane information, pinned and unpinned moves, mission and linked-chat cases, stopped vs running chat, shell, cancellation, stale or changed targets, failure and success. Run `make verify` and `bash scripts/verify-16k-apk.sh app/build/outputs/apk/debug/app-debug.apk` with installed tools.
+2. Send the exact candidate (base, revision, diff hash, manifest including new files, APK hash and outstanding gaps) via Runner to reviewer. Reviewer checks routing, permissions, confirmations, layout and navigation safety, localization and regressions. Name live scenarios. Only coder fixes product code. Return findings and repeat affected review and checks.
+3. After clean review QA asks the operator via a Runner mission question to provide the shared dev Runner and reserve the emulator. Wait for the operator before launching any AVD or touching dev Runner. #36 shares the QA resources. The operator owns the lock and dev host. Use Compact `runner_phone` (Pixel 9, API 37, 16 KB), `make emu DEVICE=<emulator-serial>` and docs/tests/README.md including disposable macOS emulator app setup for built-in computer use. Never touch installed Runner, personal accounts, existing sessions or physical devices.
+4. QA tests that reviewed candidate against a real dev host on a direct route with disposable chat, shell, project and mission fixtures. Exercise both entry points and confirm/cancel. Verify desktop recovery of archived chats, linked mission survival, shell termination and mission archive. Test a split tab's sheet, pin and move, selected non-primary pane, unaffected neighbors and a host-only Files pane where available. Check back navigation, refresh and stale confirmations. Record each attempt, identity, pass/fail and skips in `docs/tests/runs/37-archive-close-runner-phone.md`. Keep redacted raw evidence under a private temporary directory. Clean up only QA fixtures, grants and emulator resources. Signal teardown via a mission question so the operator can retire the host and release the lock.
+
+## Authorization
+
+The maintainer approved Runner `neon trio` and Option A for #37. Follow the repository workflow through clean review and QA, a focused branch commit including the brief and test record, push, a non-draft PR fixing #37 and green CI. Keep private machine paths and data out of public material. Stop before merge or release.

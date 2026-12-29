@@ -2,9 +2,12 @@ package com.wycstudios.runner.android.ui.terminal
 
 import android.content.Context
 import com.wycstudios.runner.android.R
+import com.wycstudios.runner.android.models.companion.ActionKind
 import com.wycstudios.runner.android.models.companion.ActionPane
+import com.wycstudios.runner.android.models.companion.ActionTarget
 import com.wycstudios.runner.android.models.companion.Checkout
 import com.wycstudios.runner.android.models.companion.ClosedReason
+import com.wycstudios.runner.android.models.companion.Overview
 import com.wycstudios.runner.android.models.companion.Pane
 import com.wycstudios.runner.android.models.companion.Session
 import com.wycstudios.runner.android.models.companion.SessionKind
@@ -12,6 +15,15 @@ import com.wycstudios.runner.android.models.companion.SplitDirection
 import com.wycstudios.runner.android.models.companion.Status
 import com.wycstudios.runner.android.models.companion.Tab
 import com.wycstudios.runner.android.services.connection.HostConnectionState
+import com.wycstudios.runner.android.ui.missions.MissionProjector
+import com.wycstudios.runner.android.ui.navigation.Destination
+import com.wycstudios.runner.android.ui.sessions.ActionConfirmation
+import com.wycstudios.runner.android.ui.sessions.ValidatedWireAction
+import com.wycstudios.runner.android.ui.sessions.containsUnknown
+import com.wycstudios.runner.android.ui.sessions.isChatStoppedForAction
+import com.wycstudios.runner.android.ui.sessions.isDirectChatSession
+import com.wycstudios.runner.android.ui.sessions.isShellSession
+import com.wycstudios.runner.android.ui.sessions.isSplitTab
 
 internal data class TerminalStrings(
     val endedSession: String = "Ended session",
@@ -129,4 +141,256 @@ internal fun Pane.splitWith(
         a.splitWith(selected, shell, "${id}a", unknownLayoutMessage),
         b.splitWith(selected, shell, "${id}b", unknownLayoutMessage))
     is Pane.Unknown -> error(unknownLayoutMessage)
+}
+
+internal enum class TerminalMenuAction {
+    TakeControl,
+    Rename,
+    Stop,
+    Resume,
+    ArchiveChat,
+    CloseTerminal,
+}
+
+internal sealed interface TerminalArchiveDecision {
+    data object Ignore : TerminalArchiveDecision
+    data class Immediate(val sessionId: String) : TerminalArchiveDecision
+    data class Confirm(val confirmation: ActionConfirmation.ArchiveChat) : TerminalArchiveDecision
+}
+
+internal sealed interface PostRemovalNavigation {
+    data object None : PostRemovalNavigation
+    data object PopBack : PostRemovalNavigation
+    data class SwitchToPane(val destination: Destination.Terminal) : PostRemovalNavigation
+}
+
+internal fun tabAllSessionIds(tab: Tab): List<String> =
+    (tab.panes.sessionIds() + tab.shells).distinct()
+
+internal fun liveTabPaneIds(tab: Tab, sessions: Map<String, Session>): List<String> =
+    tabAllSessionIds(tab).filter { it in sessions }
+
+internal fun resolveOwningTerminalTab(
+    overview: Overview?,
+    sessionId: String,
+    destinationTabId: String?,
+): Tab? {
+    val ov = overview ?: return null
+    return ov.tabs.firstOrNull { it.id == destinationTabId && sessionId in tabAllSessionIds(it) }
+        ?: ov.tabs.firstOrNull { sessionId in tabAllSessionIds(it) }
+}
+
+internal fun resolveTerminalTab(
+    overview: Overview?,
+    sessionId: String,
+    destinationTabId: String?,
+): Tab? {
+    val ov = overview ?: return null
+    return resolveOwningTerminalTab(ov, sessionId, destinationTabId)
+        ?: destinationTabId?.let { tid ->
+            ov.tabs.firstOrNull { it.id == tid && liveTabPaneIds(it, ov.sessions).isNotEmpty() }
+        }
+}
+
+internal fun paneIdentityTitle(
+    session: Session,
+    tab: Tab?,
+    fallbackTitle: String,
+): String {
+    val split = tab != null && isSplitTab(tab)
+    return if (split) {
+        session.title.ifBlank { null }
+            ?: tab?.name?.ifBlank { null }
+            ?: session.cwd?.ifBlank { null }
+            ?: fallbackTitle
+    } else {
+        tab?.name?.ifBlank { null }
+            ?: session.title.ifBlank { null }
+            ?: session.cwd?.ifBlank { null }
+            ?: fallbackTitle
+    }
+}
+
+internal data class PinnedTerminalRename(
+    val target: ActionTarget,
+    val text: String,
+)
+
+internal fun resolveTerminalRenameTarget(sessionId: String, tab: Tab?): ActionTarget =
+    if (tab == null) ActionTarget(ActionKind.Session, sessionId) else ActionTarget(ActionKind.Tab, tab.id)
+
+internal fun isTerminalRenameTargetValid(
+    pinnedTarget: ActionTarget,
+    sessionId: String,
+    destinationTabId: String?,
+    overview: Overview?,
+    features: Set<String>,
+    online: Boolean,
+): Boolean {
+    if (!online || overview == null || "rename" !in features) return false
+    if (overview.sessions[sessionId] == null) return false
+    val currentTab = resolveOwningTerminalTab(overview, sessionId, destinationTabId)
+    return resolveTerminalRenameTarget(sessionId, currentTab) == pinnedTarget
+}
+
+internal fun validateTerminalRename(
+    pinned: PinnedTerminalRename,
+    sessionId: String,
+    destinationTabId: String?,
+    overview: Overview?,
+    features: Set<String>,
+    online: Boolean,
+): ValidatedWireAction.Rename? {
+    val trimmed = pinned.text.trim()
+    if (trimmed.isEmpty()) return null
+    if (!isTerminalRenameTargetValid(pinned.target, sessionId, destinationTabId, overview, features, online)) {
+        return null
+    }
+    return ValidatedWireAction.Rename(pinned.target, trimmed)
+}
+
+internal fun canAddPaneToTerminalTab(
+    sessionId: String,
+    tab: Tab?,
+    overview: Overview?,
+    features: Set<String>,
+    online: Boolean,
+): Boolean {
+    if (!online || tab == null || overview == null) return false
+    if ("layout" !in features || "startShell" !in features) return false
+    if (tab.hasLocalFiles || tab.shells.isNotEmpty() || tab.panes.containsUnknown()) return false
+    if (overview.sessions[sessionId] == null) return false
+    return sessionId in tab.panes.sessionIds()
+}
+
+internal fun resolveTerminalMenuActions(
+    sessionId: String,
+    overview: Overview?,
+    features: Set<String>,
+    online: Boolean,
+    readOnly: Boolean,
+    overlay: TerminalOverlay?,
+    closedReason: ClosedReason? = null,
+): List<TerminalMenuAction> {
+    val actions = ArrayList<TerminalMenuAction>(4)
+    if (readOnly && online) {
+        actions.add(TerminalMenuAction.TakeControl)
+    }
+    val ov = overview ?: return actions
+    val session = ov.sessions[sessionId] ?: return actions
+    if (!online) return actions
+
+    if ("rename" in features) {
+        actions.add(TerminalMenuAction.Rename)
+    }
+
+    when (session.kind) {
+        SessionKind.Shell -> {
+            if ("close" in features) {
+                actions.add(TerminalMenuAction.CloseTerminal)
+            }
+        }
+        SessionKind.Chat -> {
+            val isDirect = isDirectChatSession(sessionId, ov)
+            if (overlay != TerminalOverlay.Ended) {
+                val stopped = isChatStoppedForAction(session)
+                if (stopped) {
+                    if ("resume" in features) actions.add(TerminalMenuAction.Resume)
+                } else {
+                    if ("stop" in features) actions.add(TerminalMenuAction.Stop)
+                }
+            }
+            if (isDirect && closedReason != ClosedReason.Archived && "archive" in features) {
+                actions.add(TerminalMenuAction.ArchiveChat)
+            }
+        }
+        SessionKind.Agent -> {
+            if (overlay != TerminalOverlay.Ended) {
+                val stopped = isChatStoppedForAction(session)
+                if (stopped) {
+                    if ("resume" in features) actions.add(TerminalMenuAction.Resume)
+                } else {
+                    if ("stop" in features) actions.add(TerminalMenuAction.Stop)
+                }
+            }
+        }
+        is SessionKind.Unrecognized -> Unit
+    }
+    return actions
+}
+
+internal fun resolveTerminalArchiveDecision(
+    sessionId: String,
+    hostFingerprint: String,
+    hostName: String,
+    tab: Tab?,
+    overview: Overview?,
+    features: Set<String>,
+    online: Boolean,
+    fallbackTitle: String,
+    closedReason: ClosedReason? = null,
+): TerminalArchiveDecision {
+    if (!online || overview == null || "archive" !in features || closedReason == ClosedReason.Archived) {
+        return TerminalArchiveDecision.Ignore
+    }
+    if (!isDirectChatSession(sessionId, overview)) return TerminalArchiveDecision.Ignore
+    val session = overview.sessions[sessionId] ?: return TerminalArchiveDecision.Ignore
+    // Use current overview run state so a stale ClosedReason.Stopped from before desktop resume cannot skip confirmation.
+    if (isChatStoppedForAction(session)) {
+        return TerminalArchiveDecision.Immediate(sessionId)
+    }
+    return TerminalArchiveDecision.Confirm(
+        ActionConfirmation.ArchiveChat(
+            hostFingerprint = hostFingerprint,
+            tabId = null,
+            sessionId = sessionId,
+            titleArg = paneIdentityTitle(session, tab, fallbackTitle),
+            runtimeDisplayName = MissionProjector.formatRuntimeDisplay(session.runtime),
+            isStopped = false,
+            hostName = hostName,
+        ),
+    )
+}
+
+internal fun resolveTerminalCloseConfirmation(
+    sessionId: String,
+    hostFingerprint: String,
+    hostName: String,
+    tab: Tab?,
+    overview: Overview?,
+    features: Set<String>,
+    online: Boolean,
+    fallbackTitle: String,
+): ActionConfirmation.CloseTerminal? {
+    if (!online || overview == null || "close" !in features) return null
+    if (!isShellSession(sessionId, overview)) return null
+    val session = overview.sessions[sessionId] ?: return null
+    return ActionConfirmation.CloseTerminal(
+        hostFingerprint = hostFingerprint,
+        tabId = null,
+        sessionId = sessionId,
+        titleArg = paneIdentityTitle(session, tab, fallbackTitle),
+        hostName = hostName,
+    )
+}
+
+internal fun resolvePostRemovalNavigation(
+    currentDestination: Destination,
+    originDestination: Destination.Terminal,
+    removedSessionId: String,
+    originTabId: String?,
+    refreshedOverview: Overview?,
+): PostRemovalNavigation {
+    if (currentDestination != originDestination) return PostRemovalNavigation.None
+    val tab = originTabId?.let { tid -> refreshedOverview?.tabs?.firstOrNull { it.id == tid } }
+    val remaining = tab?.let { liveTabPaneIds(it, refreshedOverview?.sessions.orEmpty()) }
+        .orEmpty()
+        .filter { it != removedSessionId }
+    return if (remaining.isNotEmpty() && tab != null) {
+        PostRemovalNavigation.SwitchToPane(
+            originDestination.copy(sessionId = remaining.first(), tabId = tab.id),
+        )
+    } else {
+        PostRemovalNavigation.PopBack
+    }
 }

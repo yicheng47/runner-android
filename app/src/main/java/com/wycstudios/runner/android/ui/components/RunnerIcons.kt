@@ -226,6 +226,40 @@ object RunnerIcons {
         moveTo(9f, 14f); lineTo(15f, 14f)
     }
 
+    val FolderInput: ImageVector = lucideIcon("FolderInput") {
+        moveTo(2f, 9f); lineTo(2f, 5f); curveTo(2f, 3.9f, 2.9f, 3f, 4f, 3f); lineTo(7.9f, 3f)
+        curveTo(8.57f, 3f, 9.2f, 3.33f, 9.56f, 3.89f); lineTo(10.44f, 5.11f)
+        curveTo(10.8f, 5.67f, 11.43f, 6f, 12.1f, 6f); lineTo(20f, 6f)
+        curveTo(21.1f, 6f, 22f, 6.9f, 22f, 8f); lineTo(22f, 18f)
+        curveTo(22f, 19.1f, 21.1f, 20f, 20f, 20f); lineTo(4f, 20f)
+        curveTo(2.9f, 20f, 2f, 19.1f, 2f, 18f)
+        moveTo(2f, 13f); lineTo(12f, 13f)
+        moveTo(9f, 10f); lineTo(12f, 13f); lineTo(9f, 16f)
+    }
+
+    val Columns2: ImageVector = lucideIcon("Columns2") {
+        moveTo(5f, 3f); lineTo(19f, 3f); curveTo(20.1f, 3f, 21f, 3.9f, 21f, 5f)
+        lineTo(21f, 19f); curveTo(21f, 20.1f, 20.1f, 21f, 19f, 21f)
+        lineTo(5f, 21f); curveTo(3.9f, 21f, 3f, 20.1f, 3f, 19f)
+        lineTo(3f, 5f); curveTo(3f, 3.9f, 3.9f, 3f, 5f, 3f); close()
+        moveTo(12f, 3f); lineTo(12f, 21f)
+    }
+
+    val History: ImageVector = lucideIcon("History") {
+        moveTo(3f, 12f); curveTo(3f, 17f, 7f, 21f, 12f, 21f)
+        curveTo(17f, 21f, 21f, 17f, 21f, 12f); curveTo(21f, 7f, 17f, 3f, 12f, 3f)
+        curveTo(9.5f, 3f, 7.1f, 4f, 5.26f, 5.74f); lineTo(3f, 8f)
+        moveTo(3f, 3f); lineTo(3f, 8f); lineTo(8f, 8f)
+        moveTo(12f, 7f); lineTo(12f, 12f); lineTo(16f, 14f)
+    }
+
+    val CircleX: ImageVector = lucideIcon("CircleX") {
+        moveTo(12f, 2f); arcTo(10f, 10f, 0f, true, false, 12f, 22f)
+        arcTo(10f, 10f, 0f, true, false, 12f, 2f)
+        moveTo(15f, 9f); lineTo(9f, 15f)
+        moveTo(9f, 9f); lineTo(15f, 15f)
+    }
+
     val Activity: ImageVector = lucideIcon("Activity") {
         moveTo(22f, 12f); lineTo(18f, 12f); lineTo(15f, 21f); lineTo(9f, 3f); lineTo(6f, 12f); lineTo(2f, 12f)
     }

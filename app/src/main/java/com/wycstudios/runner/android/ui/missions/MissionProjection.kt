@@ -1141,13 +1141,19 @@ object MissionProjector {
         is24Hour = is24Hour,
     )
 
-    fun formatRuntimeDisplay(runtime: String?): String? = when (runtime?.lowercase()) {
+    fun formatRuntimeDisplay(runtime: String?): String? = when (runtime?.trim()?.lowercase()) {
         null, "" -> null
         "claude", "claude-code", "claude code" -> "Claude Code"
         "codex" -> "Codex"
+        "copilot" -> "GitHub Copilot"
+        "trae" -> "Trae"
+        "cursor" -> "Cursor"
+        "grok" -> "Grok"
+        "omp", "oh-my-pi" -> "oh-my-pi"
         "antigravity" -> "Antigravity"
+        "opencode" -> "OpenCode"
         "pi" -> "Pi"
-        else -> runtime.replaceFirstChar { it.uppercase() }
+        else -> runtime.trim().replaceFirstChar { it.uppercase() }
     }
 
     fun formatStatusLabel(
