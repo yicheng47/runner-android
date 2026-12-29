@@ -36,6 +36,7 @@ data class MissionItem(
     val unread: Boolean,
     val pinned: Boolean,
     val running: Boolean,
+    val hasOpenError: Boolean = false,
     val askCount: Int,
     val memberCount: Int,
     val linkedChatSessionId: String?,
@@ -52,12 +53,15 @@ sealed interface SessionListItem {
     val unread: Boolean
     val pinned: Boolean
     val isStoppedForAction: Boolean
+    val canStopOrResume: Boolean
     val actionTarget: ActionTarget
 
     data class TabRow(
         val tabId: String,
         val primarySessionId: String?,
         val primarySessionStatus: Status,
+        val primarySessionPresent: Boolean = primarySessionId != null,
+        val primarySessionCanResume: Boolean = true,
         override val title: String,
         override val projectId: String?,
         override val projectName: String?,
@@ -81,7 +85,13 @@ sealed interface SessionListItem {
             get() = !isSplit &&
                 singleSessionId != null &&
                 kind == SessionKind.Chat &&
-                (primarySessionStatus.effective() == Status.Stopped || primarySessionStatus.effective() == Status.Error)
+                primarySessionStatus.hasNoLiveTerminal()
+        override val canStopOrResume: Boolean
+            get() = !isSplit &&
+                singleSessionId != null &&
+                kind == SessionKind.Chat &&
+                primarySessionPresent &&
+                (!isStoppedForAction || primarySessionCanResume)
     }
 
     data class MissionRow(
@@ -97,6 +107,8 @@ sealed interface SessionListItem {
         override val pinned: Boolean = mission.pinned
         override val isStoppedForAction: Boolean
             get() = !mission.running
+        override val canStopOrResume: Boolean
+            get() = true
         override val actionTarget: ActionTarget = mission.actionTarget
     }
 }
@@ -363,7 +375,7 @@ object SessionsProjector {
             val isActive = item.running ||
                 item.status.effective() == Status.NeedsYou ||
                 item.status.effective() == Status.Working ||
-                item.status.effective() == Status.Error ||
+                item.hasOpenError ||
                 item.unread
             if (!isActive && !item.pinned) continue
             val linkedSession = mission.linkedChat?.takeIf { !it.archived }?.sessionId
@@ -388,9 +400,11 @@ object SessionsProjector {
                 pinnedEntries.add(pOrder to row)
                 return@forEachIndexed
             }
-            val eff = row.status.effective()
-            val isLive = eff != Status.Stopped || row.unread || linked.isNotEmpty()
-            if (!isLive) return@forEachIndexed
+            val tabSessions = tab.panes.sessionIds().mapNotNull { overview.sessions[it] }
+            val hasLivePane = tabSessions.any { !it.hasNoLiveTerminal() }
+            val hasOpenErrorPane = tabSessions.any { it.hasOpenError() }
+            val isActiveTab = hasLivePane || hasOpenErrorPane || row.unread || linked.isNotEmpty()
+            if (!isActiveTab) return@forEachIndexed
             if (row.kind.effective() == SessionKind.Shell) {
                 terminals.add(row)
             } else {
@@ -527,6 +541,8 @@ object SessionsProjector {
             tabId = id,
             primarySessionId = primaryId,
             primarySessionStatus = primaryStatus,
+            primarySessionPresent = primary != null,
+            primarySessionCanResume = primary?.canResumeConversation() == true,
             title = displayTitle,
             projectId = project,
             projectName = project?.let { projectNames[it] },
@@ -552,9 +568,11 @@ object SessionsProjector {
         projectNames: Map<String, String>,
     ): MissionItem {
         val memberSessions = members.mapNotNull { sessions[it.session] }
+        val hasAnyMemberError = memberSessions.any { it.status.status.effective() == Status.Error }
+        val hasOpenMemberError = memberSessions.any { it.hasOpenError() }
         val derivedStatus = when {
             asks.isNotEmpty() || phase?.effective() == MissionPhase.NeedsYou -> Status.NeedsYou
-            phase?.effective() == MissionPhase.Failed -> Status.Error
+            phase?.effective() == MissionPhase.Failed || hasAnyMemberError -> Status.Error
             state.effective() == MissionState.Stopped || phase?.effective() == MissionPhase.Ended -> Status.Stopped
             phase?.effective() == MissionPhase.Working -> Status.Working
             else -> pickWorstStatus(memberSessions.map { it.status.status }) ?: Status.Idle
@@ -572,6 +590,7 @@ object SessionsProjector {
             unread = unread,
             pinned = pinned,
             running = MissionPresentation.isMissionRunning(this, sessions),
+            hasOpenError = phase?.effective() == MissionPhase.Failed || hasOpenMemberError,
             askCount = asks.size,
             memberCount = members.size,
             linkedChatSessionId = linkedChat?.takeIf { !it.archived }?.sessionId,

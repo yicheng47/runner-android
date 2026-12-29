@@ -1,13 +1,17 @@
 package com.wycstudios.runner.android.terminal
 
+import com.wycstudios.runner.android.models.companion.ClosedReason
+import com.wycstudios.runner.android.models.companion.CompanionErrorException
 import com.wycstudios.runner.android.models.companion.ControlMode
 import com.wycstudios.runner.android.models.companion.Controller
+import com.wycstudios.runner.android.models.companion.ErrorCode
 import com.wycstudios.runner.android.models.companion.TERMINAL_CHUNK_SIZE
 import com.wycstudios.runner.android.services.connection.HostConnectionState
 import com.wycstudios.runner.android.services.connection.OutboundWriteStatus
 import com.wycstudios.runner.android.services.connection.monotonicTimeMs
 import com.wycstudios.runner.android.stores.HostStore
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -71,9 +75,16 @@ internal class TerminalController(
     private var wheelExpiryJob: Job? = null
     private var wheelExpiryDeadlineMs: Long = Long.MAX_VALUE
 
+    private val lifecycleLock = Any()
     private var grid: Grid? = null
+    private var inFlightResume: CompletableDeferred<Result<Unit>>? = null
+    private var pendingAttachAfterResume = false
+    private val attachAttemptGen = AtomicLong(0L)
     @Volatile private var requested = false
     @Volatile private var disposed = false
+
+    val isDisposed: Boolean
+        get() = disposed
 
     val interactive: Boolean
         get() {
@@ -98,14 +109,35 @@ internal class TerminalController(
         }
 
     fun viewport(next: Grid) {
-        if (disposed || next == grid) return
-        grid = next
+        val shouldAttach = synchronized(lifecycleLock) {
+            if (disposed || next == grid) return
+            grid = next
+            if (pendingAttachAfterResume && inFlightResume == null && !requested) {
+                pendingAttachAfterResume = false
+                true
+            } else {
+                false
+            }
+        }
+        if (shouldAttach) {
+            attach()
+            return
+        }
         if (requested) store.scheduleViewportResize(session, next.cols, next.rows, next.cellWidth, next.cellHeight)
     }
 
-    fun attach() {
-        val size = grid ?: return
-        if (disposed || requested || store.connectionState.value !is HostConnectionState.Connected) return
+    fun attach() = attachInternal(allowWhileResuming = false)
+
+    private fun attachInternal(allowWhileResuming: Boolean) {
+        val size = synchronized(lifecycleLock) {
+            if (disposed || requested) return
+            if (!allowWhileResuming && inFlightResume != null) return
+            grid ?: return
+        }
+        if (store.connectionState.value !is HostConnectionState.Connected) return
+        if (!store.canAttachTerminal(session)) return
+        val connId = store.activeConnectionId()
+        val attemptGen = attachAttemptGen.incrementAndGet()
         requested = true
         error.value = null
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
@@ -117,11 +149,34 @@ internal class TerminalController(
                 cellHeight = size.cellHeight,
                 control = ControlMode.Take,
             )
-                .onFailure {
+                .onFailure { err ->
+                    if (disposed || attachAttemptGen.get() != attemptGen) return@onFailure
                     requested = false
-                    error.value = it.message
+                    val code = (err as? CompanionErrorException)?.error?.code?.effective()
+                    if (code == ErrorCode.NotRunning || code == ErrorCode.NotFound) {
+                        val refreshResult = store.refreshOverview()
+                        val resumingNow = synchronized(lifecycleLock) { inFlightResume != null }
+                        if (disposed ||
+                            attachAttemptGen.get() != attemptGen ||
+                            resumingNow ||
+                            (connId != 0L && store.activeConnectionId() != connId)
+                        ) {
+                            return@onFailure
+                        }
+                        refreshResult.onFailure { refreshErr ->
+                            if (store.connectionState.value is HostConnectionState.Connected) {
+                                error.value = refreshErr.message
+                            }
+                        }
+                    } else if (connId == 0L || store.activeConnectionId() == connId) {
+                        error.value = err.message
+                    }
                 }
-                .onSuccess { store.markViewed(session) }
+                .onSuccess {
+                    if (!disposed && attachAttemptGen.get() == attemptGen) {
+                        store.markViewed(session)
+                    }
+                }
         }
     }
 
@@ -138,22 +193,99 @@ internal class TerminalController(
     }
 
     fun closed() {
+        synchronized(lifecycleLock) {
+            pendingAttachAfterResume = false
+        }
         requested = false
         cancelScrolling(dropQueuedDiscrete = true)
     }
 
     suspend fun takeControl(): Result<Unit> {
-        val size = grid ?: return Result.failure(IllegalStateException("Waiting for terminal size"))
+        val size = synchronized(lifecycleLock) { grid }
+            ?: return Result.failure(IllegalStateException("Waiting for terminal size"))
         return store.takeControl(session, size.cols, size.rows, size.cellWidth, size.cellHeight)
     }
 
     suspend fun resume(): Result<Unit> {
-        val result = store.resumeSession(session, grid?.cols ?: 80, grid?.rows ?: 24)
-        if (result.isSuccess) {
-            requested = false
-            attach()
+        if (disposed) return Result.failure(IllegalStateException("Terminal controller is disposed."))
+        if (store.connectionState.value !is HostConnectionState.Connected) {
+            return Result.failure(IllegalStateException("Host is not connected."))
         }
-        return result
+        val state = store.terminals.value[session]
+        if (state?.closedReason == ClosedReason.Archived) {
+            return Result.failure(IllegalStateException("Session is no longer available."))
+        }
+        val known = store.overview.value?.sessions?.get(session)
+        if (known != null && !known.canResumeConversation()) {
+            return Result.failure(IllegalStateException("Session is not resumable."))
+        }
+        if (known != null && !known.hasNoLiveTerminal() && state?.closedReason == null) {
+            if (!requested && state?.attached != true) {
+                attach()
+            }
+            return Result.success(Unit)
+        }
+        val (owned, deferred, dims) = synchronized(lifecycleLock) {
+            if (disposed) return Result.failure(IllegalStateException("Terminal controller is disposed."))
+            val existing = inFlightResume
+            if (existing != null) {
+                Triple(false, existing, null)
+            } else {
+                val fresh = CompletableDeferred<Result<Unit>>()
+                inFlightResume = fresh
+                val size = grid
+                Triple(true, fresh, (size?.cols ?: 80) to (size?.rows ?: 24))
+            }
+        }
+        if (!owned) return deferred.await()
+
+        val (cols, rows) = dims!!
+        val connId = store.activeConnectionId()
+        attachAttemptGen.incrementAndGet()
+        error.value = null
+        var result: Result<Unit> = Result.failure(IllegalStateException("Resume cancelled."))
+        try {
+            result = store.resumeSession(session, cols, rows)
+            val shouldAttachNow = synchronized(lifecycleLock) {
+                val stillCurrent = !disposed && (connId == 0L || store.activeConnectionId() == connId)
+                if (result.isSuccess && stillCurrent) {
+                    requested = false
+                    error.value = null
+                    if (grid != null) {
+                        pendingAttachAfterResume = false
+                        true
+                    } else {
+                        pendingAttachAfterResume = true
+                        false
+                    }
+                } else {
+                    if (result.isFailure && stillCurrent) {
+                        error.value = result.exceptionOrNull()?.message
+                    }
+                    false
+                }
+            }
+            if (shouldAttachNow) {
+                attachInternal(allowWhileResuming = true)
+            }
+            return result
+        } finally {
+            val attachDeferredViewport = synchronized(lifecycleLock) {
+                if (inFlightResume === deferred) {
+                    inFlightResume = null
+                }
+                if (!disposed && pendingAttachAfterResume && grid != null && !requested) {
+                    pendingAttachAfterResume = false
+                    true
+                } else {
+                    false
+                }
+            }
+            deferred.complete(result)
+            if (attachDeferredViewport) {
+                attach()
+            }
+        }
     }
 
     fun resolveScrollContext(col: Float, row: Float): TerminalScrollContext? {
@@ -257,7 +389,11 @@ internal class TerminalController(
     }
 
     fun dispose() {
-        disposed = true
+        synchronized(lifecycleLock) {
+            disposed = true
+            pendingAttachAfterResume = false
+        }
+        attachAttemptGen.incrementAndGet()
         cancelScrolling(dropQueuedDiscrete = true)
         if (requested) scope.launch(start = CoroutineStart.UNDISPATCHED) { store.detachTerminal(session) }
         engine.close()

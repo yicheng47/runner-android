@@ -100,22 +100,22 @@ internal fun TerminalScreen(
         (connection as? HostConnectionState.Connected)?.welcome?.name
             ?: stringResource(R.string.common_computer_fallback)
     }
-    var lastSession by remember { mutableStateOf<Session?>(null) }
-    var lastTitle by remember { mutableStateOf<String?>(null) }
-    var absent by remember { mutableStateOf(false) }
-    var failed by remember { mutableStateOf(false) }
-    var busy by remember { mutableStateOf(false) }
-    var menu by remember { mutableStateOf(false) }
-    var panes by remember { mutableStateOf(false) }
-    var rename by remember { mutableStateOf<PinnedTerminalRename?>(null) }
-    var pendingConfirmation by remember { mutableStateOf<ActionConfirmation?>(null) }
-    var adding by remember { mutableStateOf(false) }
+    var lastSession by remember(host, id) { mutableStateOf<Session?>(null) }
+    var lastTitle by remember(host, id) { mutableStateOf<String?>(null) }
+    var absent by remember(host, id) { mutableStateOf(false) }
+    var failed by remember(host, id) { mutableStateOf(false) }
+    var busy by remember(host, id) { mutableStateOf(false) }
+    var menu by remember(host, id) { mutableStateOf(false) }
+    var panes by remember(host, id) { mutableStateOf(false) }
+    var rename by remember(host, id) { mutableStateOf<PinnedTerminalRename?>(null) }
+    var pendingConfirmation by remember(host, id) { mutableStateOf<ActionConfirmation?>(null) }
+    var adding by remember(host, id) { mutableStateOf(false) }
 
     LaunchedEffect(session, tab) {
         if (session != null) lastSession = session
         if (!tab?.name.isNullOrBlank()) lastTitle = tab?.name
     }
-    LaunchedEffect(connection is HostConnectionState.Connected) {
+    LaunchedEffect(host, id, connection is HostConnectionState.Connected) {
         if (connection is HostConnectionState.Connected && session == null && lastSession == null) {
             host.refreshOverview().onSuccess { absent = id !in it.sessions }.onFailure { failed = true }
         }
@@ -132,7 +132,8 @@ internal fun TerminalScreen(
         refreshFailed = failed,
         strings = terminalStrings,
     )
-    val overlay = presentation.overlay(state?.closedReason)
+    val overlay = presentation.overlay(state?.closedReason, attached = state?.attached == true)
+    val runAction = presentation.runAction(overlay, sessionPresent = session != null, attached = state?.attached == true)
     val online = connection is HostConnectionState.Connected
     val owner = state?.controller
     val readOnly = online && state?.attached == true && owner != Controller.You && overlay == null
@@ -189,11 +190,19 @@ internal fun TerminalScreen(
     fun action(block: suspend () -> Result<Unit>) {
         if (busy) return
         busy = true
-        controller.error.value = null
+        val targetController = controller
+        val targetHost = host
+        targetController.error.value = null
         scope.launch {
             try {
-                block().onFailure { controller.error.value = it.message ?: currentContext.getString(R.string.common_action_failed) }
-                    .onSuccess { host.refreshOverview() }
+                block()
+                    .onFailure {
+                        if (!targetController.isDisposed) {
+                            targetController.error.value =
+                                it.message ?: currentContext.getString(R.string.common_action_failed)
+                        }
+                    }
+                    .onSuccess { targetHost.refreshOverview() }
             } finally {
                 busy = false
             }
@@ -600,7 +609,12 @@ internal fun TerminalPaneBody(
         host.consumeClipboard(sessionId)?.let { clipboard?.setPrimaryClip(ClipData.newPlainText(clipboardLabel, it)) }
     }
 
-    val overlay = presentation.overlay(state?.closedReason)
+    val overlay = presentation.overlay(state?.closedReason, attached = state?.attached == true)
+    val bannerAction = presentation.bannerAction(
+        overlay = overlay,
+        sessionPresent = sessionPresent,
+        attached = state?.attached == true,
+    )
     val online = connection is HostConnectionState.Connected
     val enabled = online && overlay == null && controller.interactive
     val shell = presentation.kind == SessionKind.Shell
@@ -669,12 +683,12 @@ internal fun TerminalPaneBody(
                     TextButton(
                         onClick = {
                             controller.error.value = null
-                            if (overlay == null) controller.attach()
+                            if (bannerAction == TerminalBannerAction.RetryAttach) controller.attach()
                         },
                     ) {
                         Text(
-                            if (state?.attached == true) stringResource(R.string.common_dismiss)
-                            else stringResource(R.string.common_retry),
+                            if (bannerAction == TerminalBannerAction.RetryAttach) stringResource(R.string.common_retry)
+                            else stringResource(R.string.common_dismiss),
                         )
                     }
                 }

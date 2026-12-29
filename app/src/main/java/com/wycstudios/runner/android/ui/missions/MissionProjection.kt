@@ -358,7 +358,7 @@ data class MissionPresentation(
             if (sessions == null || mission.members.isEmpty()) return true
             val memberSessions = mission.members.mapNotNull { sessions[it.session] }
             if (memberSessions.isEmpty()) return false
-            return memberSessions.any { it.status.status.effective() != Status.Stopped }
+            return memberSessions.any { !it.hasNoLiveTerminal() }
         }
 
         fun project(

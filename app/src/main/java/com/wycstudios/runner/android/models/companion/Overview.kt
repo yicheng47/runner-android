@@ -455,7 +455,13 @@ data class Session(
     val resumable: Boolean? = null,
     val titlePinned: Boolean? = null,
     val defaultTitle: String? = null,
-)
+) {
+    fun hasNoLiveTerminal(): Boolean = status.status.hasNoLiveTerminal()
+
+    fun hasOpenError(): Boolean = status.status.effective() == Status.Error && !status.errorAcknowledged
+
+    fun canResumeConversation(): Boolean = kind.effective() != SessionKind.Shell && resumable != false
+}
 
 internal object SessionSerializer : KSerializer<Session> {
     @OptIn(ExperimentalSerializationApi::class)

@@ -50,6 +50,8 @@ internal data class TerminalPresentation(
     val isEnded: Boolean,
     val isLoading: Boolean,
     val isStopped: Boolean,
+    val hasNoLiveTerminal: Boolean,
+    val canResume: Boolean,
     val canToggleRunning: Boolean,
     val roleHandle: String?,
     val runtime: String?,
@@ -94,6 +96,8 @@ internal data class TerminalPresentation(
                 session == null -> "unavailable"
                 else -> status.wireValue
             }
+            val hasNoLiveTerminal = session != null && status.hasNoLiveTerminal()
+            val canResume = session?.canResumeConversation() == true
             return TerminalPresentation(
                 title = title,
                 kindLabel = effective?.kind?.wireValue,
@@ -103,7 +107,9 @@ internal data class TerminalPresentation(
                 isEnded = isEnded,
                 isLoading = isLoading,
                 isStopped = session != null && status.effective() == Status.Stopped,
-                canToggleRunning = session != null,
+                hasNoLiveTerminal = hasNoLiveTerminal,
+                canResume = canResume,
+                canToggleRunning = session != null && (!hasNoLiveTerminal || canResume),
                 roleHandle = effective?.roleHandle?.ifBlank { null },
                 runtime = effective?.runtime?.ifBlank { null },
                 model = effective?.model?.ifBlank { null },
@@ -117,15 +123,45 @@ internal data class TerminalPresentation(
 
 internal enum class TerminalOverlay { Stopped, Ended }
 
+internal enum class TerminalRunAction { Stop, Resume, None }
+
+internal enum class TerminalBannerAction { RetryAttach, Dismiss }
+
 internal fun HostConnectionState.canReconnectTerminal() =
     this is HostConnectionState.Disconnected || this is HostConnectionState.Error
 
-internal fun TerminalPresentation.overlay(reason: ClosedReason?): TerminalOverlay? = when {
+internal fun TerminalPresentation.overlay(
+    reason: ClosedReason?,
+    attached: Boolean = false,
+): TerminalOverlay? = when {
     isEnded || reason == ClosedReason.Archived -> TerminalOverlay.Ended
-    !isStopped && reason == null -> null
-    kind == SessionKind.Chat || kind == SessionKind.Agent -> TerminalOverlay.Stopped
+    attached && reason == null -> null
+    !hasNoLiveTerminal && reason == null -> null
+    canResume -> TerminalOverlay.Stopped
     else -> TerminalOverlay.Ended
 }
+
+internal fun TerminalPresentation.runAction(
+    overlay: TerminalOverlay?,
+    sessionPresent: Boolean,
+    attached: Boolean = false,
+): TerminalRunAction = when {
+    !sessionPresent -> TerminalRunAction.None
+    overlay == TerminalOverlay.Stopped && canResume -> TerminalRunAction.Resume
+    overlay == null && (!hasNoLiveTerminal || attached) -> TerminalRunAction.Stop
+    else -> TerminalRunAction.None
+}
+
+internal fun TerminalPresentation.bannerAction(
+    overlay: TerminalOverlay?,
+    sessionPresent: Boolean,
+    attached: Boolean,
+): TerminalBannerAction =
+    if (overlay == null && sessionPresent && !attached && !hasNoLiveTerminal) {
+        TerminalBannerAction.RetryAttach
+    } else {
+        TerminalBannerAction.Dismiss
+    }
 
 internal fun Pane.splitWith(
     selected: String,

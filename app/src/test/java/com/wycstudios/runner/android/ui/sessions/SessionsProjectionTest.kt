@@ -684,4 +684,192 @@ class SessionsProjectionTest {
             ),
         )
     }
+
+    @Test
+    fun crashedSessionsKeepErrorVisibleOfferResumeAndHandleActiveProjectsUnreadPinnedAndNonResumable() {
+        val projects = listOf(Project("p-main", "runner"))
+        val sessions = mapOf(
+            "s-err-open" to Session(
+                kind = SessionKind.Chat,
+                title = "Crashed open",
+                status = SessionStatus(status = Status.Error, unread = false, errorAcknowledged = false),
+                resumable = true,
+            ),
+            "s-err-ack" to Session(
+                kind = SessionKind.Chat,
+                title = "Crashed acknowledged",
+                status = SessionStatus(status = Status.Error, unread = false, errorAcknowledged = true),
+                resumable = true,
+            ),
+            "s-err-ack-unread" to Session(
+                kind = SessionKind.Chat,
+                title = "Crashed ack unread",
+                status = SessionStatus(status = Status.Error, unread = true, errorAcknowledged = true),
+                resumable = true,
+            ),
+            "s-err-pinned" to Session(
+                kind = SessionKind.Chat,
+                title = "Crashed pinned",
+                status = SessionStatus(status = Status.Error, unread = false, errorAcknowledged = true),
+                resumable = true,
+            ),
+            "s-err-nonresumable" to Session(
+                kind = SessionKind.Chat,
+                title = "Crashed non-resumable",
+                status = SessionStatus(status = Status.Error, unread = false, errorAcknowledged = false),
+                resumable = false,
+            ),
+            "s-shell-stopped" to Session(
+                kind = SessionKind.Shell,
+                title = "Ended shell",
+                status = SessionStatus(status = Status.Stopped, unread = false),
+            ),
+            "s-shell-err-open" to Session(
+                kind = SessionKind.Shell,
+                title = "Crashed shell open",
+                status = SessionStatus(status = Status.Error, unread = false, errorAcknowledged = false),
+            ),
+            "s-shell-err-ack" to Session(
+                kind = SessionKind.Shell,
+                title = "Crashed shell ack",
+                status = SessionStatus(status = Status.Error, unread = false, errorAcknowledged = true),
+            ),
+            "s-split-err" to Session(
+                kind = SessionKind.Chat,
+                title = "Split crashed pane",
+                status = SessionStatus(status = Status.Error, unread = false, errorAcknowledged = true),
+                resumable = true,
+            ),
+            "s-split-live" to Session(
+                kind = SessionKind.Chat,
+                title = "Split live pane",
+                status = SessionStatus(status = Status.Idle, unread = false),
+                resumable = true,
+            ),
+            "s-mission-crashed" to Session(
+                kind = SessionKind.Agent,
+                title = "coder",
+                status = SessionStatus(status = Status.Error, unread = false, errorAcknowledged = false),
+                resumable = true,
+            ),
+            "s-mission-ack" to Session(
+                kind = SessionKind.Agent,
+                title = "coder",
+                status = SessionStatus(status = Status.Error, unread = false, errorAcknowledged = true),
+                resumable = true,
+            ),
+        )
+        val tabs = listOf(
+            Tab("t-err-open", "p-main", "Crashed open", pinned = false, panes = Pane.Leaf("s-err-open"), shells = emptyList()),
+            Tab("t-err-ack", "p-main", "Crashed acknowledged", pinned = false, panes = Pane.Leaf("s-err-ack"), shells = emptyList()),
+            Tab("t-err-ack-unread", "p-main", "Crashed ack unread", pinned = false, panes = Pane.Leaf("s-err-ack-unread"), shells = emptyList()),
+            Tab("t-err-pinned", "p-main", "Crashed pinned", pinned = true, panes = Pane.Leaf("s-err-pinned"), shells = emptyList()),
+            Tab("t-err-nonres", "p-main", "Crashed non-resumable", pinned = false, panes = Pane.Leaf("s-err-nonresumable"), shells = emptyList()),
+            Tab("t-shell-stopped", "p-main", "Ended shell", pinned = false, panes = Pane.Leaf("s-shell-stopped"), shells = emptyList()),
+            Tab("t-shell-err-open", "p-main", "Crashed shell open", pinned = false, panes = Pane.Leaf("s-shell-err-open"), shells = emptyList()),
+            Tab("t-shell-err-ack", "p-main", "Crashed shell ack", pinned = false, panes = Pane.Leaf("s-shell-err-ack"), shells = emptyList()),
+            Tab(
+                "t-split",
+                "p-main",
+                "Split mixed",
+                pinned = false,
+                panes = Pane.Split(
+                    com.wycstudios.runner.android.models.companion.SplitDirection.Row,
+                    listOf(0.5, 0.5),
+                    Pane.Leaf("s-split-err"),
+                    Pane.Leaf("s-split-live"),
+                ),
+                shells = emptyList(),
+            ),
+        )
+        val missions = listOf(
+            Mission(
+                id = "m-all-crashed",
+                project = "p-main",
+                title = "All crashed mission",
+                crew = "neon trio",
+                state = MissionState.Running,
+                pinned = false,
+                members = listOf(Member("coder", "s-mission-crashed", lead = true)),
+                asks = emptyList(),
+                shells = emptyList(),
+                phase = MissionPhase.Ended,
+            ),
+            Mission(
+                id = "m-all-crashed-ack",
+                project = "p-main",
+                title = "All crashed ack mission",
+                crew = "neon trio",
+                state = MissionState.Running,
+                pinned = false,
+                members = listOf(Member("coder", "s-mission-ack", lead = true)),
+                asks = emptyList(),
+                shells = emptyList(),
+                phase = MissionPhase.Ended,
+            ),
+        )
+        val ov = Overview(projects = projects, tabs = tabs, missions = missions, sessions = sessions)
+
+        val proj = SessionsProjector.projectProjects(ov)
+        val allProjectItems = proj.pinned + proj.projects.single().items
+        val byKey = allProjectItems.associateBy { it.key }
+
+        // Unacknowledged and acknowledged resumable crashed chats preserve Error status and offer Resume (never Stop).
+        val errOpen = byKey["tab:t-err-open"] as SessionListItem.TabRow
+        assertEquals(Status.Error, errOpen.status)
+        assertTrue(errOpen.isStoppedForAction)
+        assertTrue(errOpen.canStopOrResume)
+
+        val errAck = byKey["tab:t-err-ack"] as SessionListItem.TabRow
+        assertEquals(Status.Error, errAck.status)
+        assertTrue(errAck.isStoppedForAction)
+        assertTrue(errAck.canStopOrResume)
+
+        // Non-resumable crashed chat keeps Error visible and hides Stop/Resume.
+        val errNonRes = byKey["tab:t-err-nonres"] as SessionListItem.TabRow
+        assertEquals(Status.Error, errNonRes.status)
+        assertTrue(errNonRes.isStoppedForAction)
+        assertFalse(errNonRes.canStopOrResume)
+
+        // Ended and crashed shells hide Stop/Resume.
+        for (shellKey in listOf("tab:t-shell-stopped", "tab:t-shell-err-open", "tab:t-shell-err-ack")) {
+            val shellRow = byKey[shellKey] as SessionListItem.TabRow
+            assertTrue(shellRow.isStoppedForAction)
+            assertFalse(shellRow.canStopOrResume)
+        }
+
+        // Split tab with acknowledged Error primary pane and live Idle sibling keeps Error badge and Resume on primary pane.
+        val splitRow = byKey["tab:t-split"] as SessionListItem.TabRow
+        assertEquals(Status.Error, splitRow.status)
+        assertEquals(Status.Error, splitRow.primarySessionStatus)
+        assertTrue(splitRow.isStoppedForAction)
+        assertTrue(splitRow.canStopOrResume)
+
+        // All-crashed mission with phase=Ended keeps Error visible and treats mission as stopped (Resume mission).
+        val crashedMission = byKey["mission:m-all-crashed"] as SessionListItem.MissionRow
+        assertEquals(Status.Error, crashedMission.status)
+        assertFalse(crashedMission.mission.running)
+        assertTrue(crashedMission.isStoppedForAction)
+        assertTrue(crashedMission.canStopOrResume)
+
+        // Active projection checks:
+        val active = SessionsProjector.projectActive(ov)
+        assertEquals(listOf("tab:t-err-pinned"), active.pinned.map { it.key })
+
+        val activeKeys = active.active.map { it.key }.toSet()
+        // Open error, unread ack'd error, split tab with live sibling, and open-error mission stay visible in Active.
+        assertTrue("tab:t-err-open" in activeKeys)
+        assertTrue("tab:t-err-ack-unread" in activeKeys)
+        assertTrue("tab:t-err-nonres" in activeKeys)
+        assertTrue("tab:t-split" in activeKeys)
+        assertTrue("mission:m-all-crashed" in activeKeys)
+        // Acknowledged read unpinned errors are NOT treated as running in Active (preserved in Projects).
+        assertFalse("tab:t-err-ack" in activeKeys)
+        assertFalse("mission:m-all-crashed-ack" in activeKeys)
+        // Pinned item is not duplicated in Active.
+        assertFalse("tab:t-err-pinned" in activeKeys)
+
+        // Terminals in Active include unacknowledged crashed shell, but exclude stopped and acknowledged crashed shells.
+        assertEquals(listOf("tab:t-shell-err-open"), active.terminals.map { it.key })
+    }
 }
