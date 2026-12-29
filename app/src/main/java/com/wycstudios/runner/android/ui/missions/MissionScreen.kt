@@ -133,6 +133,7 @@ internal fun MissionScreen(
     val missionId = destination.missionId
 
     val overview by hostStore.overview.collectAsState()
+    val unavailableSessions by hostStore.unavailableSessions.collectAsState()
     val feeds by hostStore.feeds.collectAsState()
     val drafts by hostStore.missionDrafts.collectAsState()
     val questionReplyDrafts by hostStore.questionReplyDrafts.collectAsState()
@@ -251,6 +252,7 @@ internal fun MissionScreen(
         missionId = missionId,
         mission = mission,
         sessions = overview?.sessions,
+        unavailableSessions = unavailableSessions,
         lastKnownMission = cache.mission,
         confirmedAbsent = confirmedAbsent,
         refreshFailed = refreshFailed,

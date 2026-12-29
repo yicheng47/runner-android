@@ -10,6 +10,7 @@ import com.wycstudios.runner.android.services.connection.HostConnectionState
 import com.wycstudios.runner.android.services.connection.OutboundWriteStatus
 import com.wycstudios.runner.android.services.connection.monotonicTimeMs
 import com.wycstudios.runner.android.stores.HostStore
+import com.wycstudios.runner.android.stores.TerminalUnavailableKind
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -212,14 +213,15 @@ internal class TerminalController(
             return Result.failure(IllegalStateException("Host is not connected."))
         }
         val state = store.terminals.value[session]
-        if (state?.closedReason == ClosedReason.Archived) {
+        val unavailable = store.unavailableSessions.value[session]
+        if (state?.closedReason == ClosedReason.Archived || unavailable == TerminalUnavailableKind.NotFound) {
             return Result.failure(IllegalStateException("Session is no longer available."))
         }
         val known = store.overview.value?.sessions?.get(session)
         if (known != null && !known.canResumeConversation()) {
             return Result.failure(IllegalStateException("Session is not resumable."))
         }
-        if (known != null && !known.hasNoLiveTerminal() && state?.closedReason == null) {
+        if (known != null && !known.hasNoLiveTerminal() && state?.closedReason == null && unavailable == null) {
             if (!requested && state?.attached != true) {
                 attach()
             }

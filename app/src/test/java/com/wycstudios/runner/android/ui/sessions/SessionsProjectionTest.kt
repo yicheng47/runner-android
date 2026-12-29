@@ -5,6 +5,7 @@ import com.wycstudios.runner.android.models.ComputerRoutePolicy
 import com.wycstudios.runner.android.models.DirectProbeFailureKind
 import com.wycstudios.runner.android.models.RouteKind
 import com.wycstudios.runner.android.services.connection.HostConnectionState
+import com.wycstudios.runner.android.stores.TerminalUnavailableKind
 import com.wycstudios.runner.android.ui.missions.MissionPresentation
 import com.wycstudios.runner.android.ui.navigation.SessionsView
 import com.wycstudios.runner.android.ui.terminal.TerminalPresentation
@@ -33,6 +34,7 @@ import com.wycstudios.runner.android.models.companion.Tab
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -871,5 +873,138 @@ class SessionsProjectionTest {
 
         // Terminals in Active include unacknowledged crashed shell, but exclude stopped and acknowledged crashed shells.
         assertEquals(listOf("tab:t-shell-err-open"), active.terminals.map { it.key })
+    }
+
+    @Test
+    fun contextSheetReResolvesLiveTargetAcrossCrashResumeNonResumableAndUnavailability() {
+        val projects = listOf(Project("p-main", "runner"))
+        val liveSession = Session(
+            kind = SessionKind.Chat,
+            title = "Live chat",
+            status = SessionStatus(status = Status.Working, unread = false),
+            resumable = true,
+        )
+        val liveMissionAgent = Session(
+            kind = SessionKind.Agent,
+            title = "coder",
+            status = SessionStatus(status = Status.Working, unread = false),
+            resumable = true,
+        )
+        val tab = Tab("t1", "p-main", "Live chat", pinned = false, panes = Pane.Leaf("s1"), shells = emptyList())
+        val mission = Mission(
+            id = "m1",
+            project = "p-main",
+            title = "Fix #36",
+            crew = "neon trio",
+            state = MissionState.Running,
+            pinned = false,
+            members = listOf(Member("coder", "s-agent", lead = true)),
+            asks = emptyList(),
+            shells = emptyList(),
+            phase = MissionPhase.Working,
+        )
+        val liveOverview = Overview(
+            projects = projects,
+            tabs = listOf(tab),
+            missions = listOf(mission),
+            sessions = mapOf("s1" to liveSession, "s-agent" to liveMissionAgent),
+        )
+
+        // 1. Live chat starts stoppable.
+        val resolvedLive = SessionsProjector.resolveItem(liveOverview, "tab:t1") as SessionListItem.TabRow
+        assertFalse(resolvedLive.isStoppedForAction)
+        assertTrue(resolvedLive.canStopOrResume)
+        assertEquals(
+            ResolvedStopOrResumeDispatch.StopSession("s1"),
+            SessionsProjector.resolveStopOrResumeDispatch(liveOverview, "tab:t1", expectedResume = false),
+        )
+
+        // 2. Same chat crashes while sheet is open: live re-resolution flips to Resume; stale Stop tap is rejected (neither Stop nor accidental Resume).
+        val crashedOverview = liveOverview.copy(
+            sessions = liveOverview.sessions + (
+                "s1" to liveSession.copy(status = SessionStatus(status = Status.Error, unread = false))
+            ),
+        )
+        val resolvedCrashed = SessionsProjector.resolveItem(crashedOverview, "tab:t1") as SessionListItem.TabRow
+        assertTrue(resolvedCrashed.isStoppedForAction)
+        assertTrue(resolvedCrashed.canStopOrResume)
+        assertEquals(
+            ResolvedStopOrResumeDispatch.StaleIntent,
+            SessionsProjector.resolveStopOrResumeDispatch(crashedOverview, "tab:t1", expectedResume = false),
+        )
+        assertEquals(
+            ResolvedStopOrResumeDispatch.ResumeSession("s1"),
+            SessionsProjector.resolveStopOrResumeDispatch(crashedOverview, "tab:t1", expectedResume = true),
+        )
+
+        // 3. External resume while sheet is open on Resume flips back to Stop; stale Resume tap is rejected.
+        val resumedOverview = crashedOverview.copy(
+            sessions = crashedOverview.sessions + (
+                "s1" to liveSession.copy(status = SessionStatus(status = Status.Idle, unread = false))
+            ),
+        )
+        val resolvedResumed = SessionsProjector.resolveItem(resumedOverview, "tab:t1") as SessionListItem.TabRow
+        assertFalse(resolvedResumed.isStoppedForAction)
+        assertEquals(
+            ResolvedStopOrResumeDispatch.StaleIntent,
+            SessionsProjector.resolveStopOrResumeDispatch(resumedOverview, "tab:t1", expectedResume = true),
+        )
+
+        // 4. Non-resumable crash or host-confirmed NotFound hides Stop/Resume and dispatches Unavailable.
+        val nonResCrashed = crashedOverview.copy(
+            sessions = crashedOverview.sessions + (
+                "s1" to liveSession.copy(status = SessionStatus(status = Status.Error, unread = false), resumable = false)
+            ),
+        )
+        val resolvedNonRes = SessionsProjector.resolveItem(nonResCrashed, "tab:t1") as SessionListItem.TabRow
+        assertFalse(resolvedNonRes.canStopOrResume)
+        assertEquals(
+            ResolvedStopOrResumeDispatch.Unavailable,
+            SessionsProjector.resolveStopOrResumeDispatch(nonResCrashed, "tab:t1", expectedResume = true),
+        )
+
+        // 5. Persisted NotRunning vs NotFound overrides stale Working overview in Sessions actions.
+        val notRunningMap = mapOf("s1" to TerminalUnavailableKind.NotRunning)
+        val resolvedNotRunning = SessionsProjector.resolveItem(liveOverview, "tab:t1", notRunningMap) as SessionListItem.TabRow
+        assertEquals(Status.Error, resolvedNotRunning.status)
+        assertTrue(resolvedNotRunning.isStoppedForAction)
+        assertTrue(resolvedNotRunning.canStopOrResume)
+        assertEquals(
+            ResolvedStopOrResumeDispatch.StaleIntent,
+            SessionsProjector.resolveStopOrResumeDispatch(liveOverview, "tab:t1", expectedResume = false, unavailableSessions = notRunningMap),
+        )
+        assertEquals(
+            ResolvedStopOrResumeDispatch.ResumeSession("s1"),
+            SessionsProjector.resolveStopOrResumeDispatch(liveOverview, "tab:t1", expectedResume = true, unavailableSessions = notRunningMap),
+        )
+
+        val notFoundMap = mapOf("s1" to TerminalUnavailableKind.NotFound)
+        val resolvedNotFound = SessionsProjector.resolveItem(liveOverview, "tab:t1", notFoundMap) as SessionListItem.TabRow
+        assertFalse(resolvedNotFound.canStopOrResume)
+        assertEquals(
+            ResolvedStopOrResumeDispatch.Unavailable,
+            SessionsProjector.resolveStopOrResumeDispatch(liveOverview, "tab:t1", expectedResume = true, unavailableSessions = notFoundMap),
+        )
+
+        // 6. Disappearing tab resolves to null (dismisses open sheet) and refuses dispatch.
+        val emptyOverview = liveOverview.copy(tabs = emptyList())
+        assertNull(SessionsProjector.resolveItem(emptyOverview, "tab:t1"))
+        assertEquals(
+            ResolvedStopOrResumeDispatch.Unavailable,
+            SessionsProjector.resolveStopOrResumeDispatch(emptyOverview, "tab:t1", expectedResume = false),
+        )
+
+        // 7. Mission row flips from Stop to Resume when all member sessions become NotRunning; stale Stop tap is rejected.
+        val missionUnavailable = mapOf("s-agent" to TerminalUnavailableKind.NotRunning)
+        val resolvedMission = SessionsProjector.resolveItem(liveOverview, "mission:m1", missionUnavailable) as SessionListItem.MissionRow
+        assertTrue(resolvedMission.isStoppedForAction)
+        assertEquals(
+            ResolvedStopOrResumeDispatch.StaleIntent,
+            SessionsProjector.resolveStopOrResumeDispatch(liveOverview, "mission:m1", expectedResume = false, unavailableSessions = missionUnavailable),
+        )
+        assertEquals(
+            ResolvedStopOrResumeDispatch.ResumeMission("m1"),
+            SessionsProjector.resolveStopOrResumeDispatch(liveOverview, "mission:m1", expectedResume = true, unavailableSessions = missionUnavailable),
+        )
     }
 }

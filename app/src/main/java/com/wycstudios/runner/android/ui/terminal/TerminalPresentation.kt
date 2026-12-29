@@ -135,8 +135,8 @@ internal fun TerminalPresentation.overlay(
     attached: Boolean = false,
 ): TerminalOverlay? = when {
     isEnded || reason == ClosedReason.Archived -> TerminalOverlay.Ended
-    attached && reason == null -> null
     !hasNoLiveTerminal && reason == null -> null
+    attached && reason == null && canResume -> null
     canResume -> TerminalOverlay.Stopped
     else -> TerminalOverlay.Ended
 }
@@ -148,7 +148,7 @@ internal fun TerminalPresentation.runAction(
 ): TerminalRunAction = when {
     !sessionPresent -> TerminalRunAction.None
     overlay == TerminalOverlay.Stopped && canResume -> TerminalRunAction.Resume
-    overlay == null && (!hasNoLiveTerminal || attached) -> TerminalRunAction.Stop
+    overlay == null && (!hasNoLiveTerminal || (attached && canResume)) -> TerminalRunAction.Stop
     else -> TerminalRunAction.None
 }
 

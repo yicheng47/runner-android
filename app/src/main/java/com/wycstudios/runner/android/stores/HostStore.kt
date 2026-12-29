@@ -36,6 +36,7 @@ import com.wycstudios.runner.android.models.companion.Resized
 import com.wycstudios.runner.android.models.companion.Session
 import com.wycstudios.runner.android.models.companion.SessionCreatedResult
 import com.wycstudios.runner.android.models.companion.SessionRequest
+import com.wycstudios.runner.android.models.companion.SessionStatus
 import com.wycstudios.runner.android.models.companion.Snapshot
 import com.wycstudios.runner.android.models.companion.Status
 import com.wycstudios.runner.android.models.companion.StatusPush
@@ -179,6 +180,15 @@ data class TerminalSessionState(
 }
 
 /**
+ * Host-confirmed terminal unavailability that persists across terminal screen navigation until
+ * explicit resume or fresh live host evidence arrives.
+ */
+enum class TerminalUnavailableKind {
+    NotRunning,
+    NotFound,
+}
+
+/**
  * Per-computer state container exposing immutable [StateFlow] projections for overview, catalog,
  * mission feeds, and retained [TerminalSessionState]s independent of visible screens.
  */
@@ -244,6 +254,13 @@ class HostStore(
         var utf8ByteLen: Long = 0L,
     )
 
+    private data class UnavailableTerminalRecord(
+        val kind: TerminalUnavailableKind,
+        val observedStatus: SessionStatus?,
+        val hadOverview: Boolean,
+        val observedPresent: Boolean,
+    )
+
     private val _connectionState = MutableStateFlow<HostConnectionState>(HostConnectionState.Disconnected)
     val connectionState: StateFlow<HostConnectionState> = _connectionState.asStateFlow()
 
@@ -272,6 +289,9 @@ class HostStore(
     private val _terminals = MutableStateFlow<Map<String, TerminalSessionState>>(emptyMap())
     val terminals: StateFlow<Map<String, TerminalSessionState>> = _terminals.asStateFlow()
 
+    private val _unavailableSessions = MutableStateFlow<Map<String, TerminalUnavailableKind>>(emptyMap())
+    val unavailableSessions: StateFlow<Map<String, TerminalUnavailableKind>> = _unavailableSessions.asStateFlow()
+
     @Volatile
     private var boundClient: HostClient? = null
     private var stateCollectorJob: Job? = null
@@ -295,6 +315,9 @@ class HostStore(
     private var nextAttachmentToken: Long = 1L
     private val terminalControlStates = LinkedHashMap<String, TerminalControlState>()
     private val resumedSessionsOnActiveConn = HashSet<String>()
+    private val unavailableSessionRecords = HashMap<String, UnavailableTerminalRecord>()
+    private val invalidatedTerminalSessions = HashSet<String>()
+    private val sessionStatusPushSeq = HashMap<String, Long>()
     private var activeConnectionId: Long = 0L
     private var lastRestoredConnectionId: Long = 0L
     private var overviewApplySeq: Long = 0L
@@ -314,7 +337,16 @@ class HostStore(
 
     internal fun openTerminal(id: String): TerminalController = synchronized(controllers) {
         controllers.getOrPut(id) {
-            _terminals.update { map -> map + (id to TerminalSessionState(id, draftText = map[id]?.draftText.orEmpty())) }
+            val initialClosedReason = synchronized(subscriptionLock) {
+                when (unavailableSessionRecords[id]?.kind) {
+                    TerminalUnavailableKind.NotFound -> ClosedReason.Archived
+                    TerminalUnavailableKind.NotRunning -> ClosedReason.Exited
+                    null -> null
+                }
+            }
+            _terminals.update { map ->
+                map + (id to TerminalSessionState(id, draftText = map[id]?.draftText.orEmpty(), closedReason = initialClosedReason))
+            }
             setManualReceiptMode(id, true)
             TerminalController(this, id, scope, clockMs = monotonicMs)
         }
@@ -484,8 +516,8 @@ class HostStore(
      */
     fun resumeBackgroundSuspendedTerminals(): Job {
         var expectedConnId: Long? = null
-        val toResume: List<Pair<String, Long>> = synchronized(controllers) {
-            val mounted = controllers.keys.toSet()
+        val toResume: List<Triple<String, Long, TerminalController?>> = synchronized(controllers) {
+            val mounted = HashMap(controllers)
             val resumed = synchronized(subscriptionLock) {
                 if (backgroundSuspendedAttachments.isEmpty()) return CompletableDeferred(Unit)
                 expectedConnId = activeConnectionId.takeIf { it != 0L }
@@ -499,7 +531,7 @@ class HostStore(
                     val token = nextAttachmentToken++
                     sessionAttachmentTokens[sessionId] = token
                     terminalControlStates[sessionId] = TerminalControlState()
-                    sessionId to token
+                    Triple(sessionId, token, mounted[sessionId])
                 }
             }
             if (resumed.isNotEmpty()) {
@@ -523,7 +555,7 @@ class HostStore(
             ?: return CompletableDeferred(Unit)
         return scope.launch(start = CoroutineStart.UNDISPATCHED) {
             coroutineScope {
-                for ((sessionId, token) in toResume) {
+                for ((sessionId, token, originalController) in toResume) {
                     launch(start = CoroutineStart.UNDISPATCHED) {
                         val attachResult = sendAttachOrSkip(
                             client = client,
@@ -536,23 +568,41 @@ class HostStore(
                             expectedConnectionId = expectedConnId,
                         ) ?: return@launch
                         attachResult.onSuccess {
-                            synchronized(controllers) { controllers[sessionId] }?.onAttachmentRestored()
+                            resolveOwnedController(client, expectedConnId, sessionId, token, originalController)
+                                ?.onAttachmentRestored()
                         }.onFailure { err ->
-                            if (err is CompanionErrorException) {
-                                val code = err.error.code.effective()
-                                if (code == ErrorCode.NotRunning || code == ErrorCode.NotFound) {
-                                    if (boundClient === client) {
-                                        refreshOverview()
-                                    }
-                                } else {
-                                    synchronized(controllers) { controllers[sessionId] }?.onAttachmentFailed(err.message)
+                            val code = (err as? CompanionErrorException)?.error?.code?.effective()
+                            if (code == ErrorCode.NotRunning || code == ErrorCode.NotFound) {
+                                if (boundClient === client) {
+                                    refreshOverview()
                                 }
+                            } else {
+                                resolveOwnedController(client, expectedConnId, sessionId, token, originalController)
+                                    ?.onAttachmentFailed(err.message)
                             }
                         }
                     }
                 }
             }
         }
+    }
+
+    private fun resolveOwnedController(
+        client: HostClient,
+        expectedConnectionId: Long?,
+        sessionId: String,
+        expectedToken: Long,
+        originalController: TerminalController?,
+    ): TerminalController? = synchronized(controllers) {
+        val stillOwned = synchronized(subscriptionLock) {
+            boundClient === client &&
+                (expectedConnectionId == null || activeConnectionId == expectedConnectionId) &&
+                sessionAttachmentTokens[sessionId] == expectedToken
+        }
+        if (!stillOwned) return@synchronized null
+        val current = controllers[sessionId] ?: return@synchronized null
+        if (originalController != null && current !== originalController) return@synchronized null
+        current
     }
 
     internal fun consumeClipboard(id: String): String? = synchronized(controllers) {
@@ -594,6 +644,10 @@ class HostStore(
                 sessionAttachmentTokens.clear()
                 terminalControlStates.clear()
                 resumedSessionsOnActiveConn.clear()
+                unavailableSessionRecords.clear()
+                invalidatedTerminalSessions.clear()
+                sessionStatusPushSeq.clear()
+                syncUnavailableSessionsLocked()
                 lastRestoredConnectionId = 0L
             }
             _terminals.update { map ->
@@ -689,6 +743,8 @@ class HostStore(
             retiredTerminalSessions.clear()
             sessionAttachGenerations.clear()
             resumedSessionsOnActiveConn.clear()
+            invalidatedTerminalSessions.clear()
+            sessionStatusPushSeq.clear()
             lastAppliedOverviewSeq = ++overviewApplySeq
         }
         if (!preserveState) {
@@ -699,6 +755,8 @@ class HostStore(
                 sessionAttachmentTokens.clear()
                 terminalControlStates.clear()
                 resumedSessionsOnActiveConn.clear()
+                unavailableSessionRecords.clear()
+                syncUnavailableSessionsLocked()
                 lastRestoredConnectionId = 0L
             }
             synchronized(controllers) {
@@ -858,16 +916,20 @@ class HostStore(
         }
         if (boundClient === client) {
             result.onSuccess { ov ->
-                val shouldApply = synchronized(subscriptionLock) {
-                    if (boundClient !== client || requestSeq < lastAppliedOverviewSeq) {
-                        false
-                    } else {
+                val controllersToClose = synchronized(controllers) {
+                    val effectiveOverview = synchronized(subscriptionLock) {
+                        if (boundClient !== client || requestSeq < lastAppliedOverviewSeq) {
+                            return@synchronized null
+                        }
+                        val merged = mergeNewerStatusPushesLocked(_overview.value, ov, requestSeq)
                         lastAppliedOverviewSeq = requestSeq
-                        true
-                    }
+                        sessionStatusPushSeq.entries.removeAll { it.value <= requestSeq }
+                        merged
+                    } ?: return@synchronized emptyList()
+                    applyOverviewLocked(effectiveOverview)
                 }
-                if (shouldApply) {
-                    applyOverview(ov)
+                for (ctrl in controllersToClose) {
+                    ctrl.closed()
                 }
             }.onFailure {
                 val isLatest = synchronized(subscriptionLock) {
@@ -1080,6 +1142,12 @@ class HostStore(
 
     suspend fun resumeSession(sessionId: String, cols: Int = 80, rows: Int = 24): Result<Unit> {
         val client = boundClient ?: return Result.failure(IllegalStateException("Host is not connected."))
+        val isMissing = synchronized(subscriptionLock) {
+            unavailableSessionRecords[sessionId]?.kind == TerminalUnavailableKind.NotFound
+        }
+        if (isMissing) {
+            return Result.failure(IllegalStateException("Session is no longer available."))
+        }
         val known = _overview.value?.sessions?.get(sessionId)
         if (known != null && !known.canResumeConversation()) {
             return Result.failure(IllegalStateException("Session is not resumable."))
@@ -1130,6 +1198,10 @@ class HostStore(
                 if (boundClient !== client) return@synchronized false
                 if (expectedConnId != 0L && activeConnectionId != expectedConnId) return@synchronized false
                 resumedSessionsOnActiveConn.add(sessionId)
+                if (unavailableSessionRecords.remove(sessionId) != null) {
+                    syncUnavailableSessionsLocked()
+                }
+                sessionStatusPushSeq.remove(sessionId)
                 lastAppliedOverviewSeq = ++overviewApplySeq
                 true
             }
@@ -1146,6 +1218,7 @@ class HostStore(
     }
 
     private fun canAttachTerminalLocked(sessionId: String): Boolean {
+        if (sessionId in unavailableSessionRecords) return false
         val state = _terminals.value[sessionId]
         if (state?.closedReason != null) return false
         val overviewSession = _overview.value?.sessions?.get(sessionId) ?: return true
@@ -1374,6 +1447,7 @@ class HostStore(
                 existing.lastSeq > 0L
             val effectiveResume = if (canResume) existing.lastSeq else null
             val gen = nextAttachGeneration++
+            invalidatedTerminalSessions.remove(sessionId)
             sessionAttachGenerations[sessionId] = gen
             controlState.lastAttachControl = control
             controlState.receivedControl = false
@@ -1559,6 +1633,21 @@ class HostStore(
                     sessionAttachmentTokens.remove(sessionId)
                     terminalControlStates.remove(sessionId)
                     resumedSessionsOnActiveConn.remove(sessionId)
+                    invalidatedTerminalSessions.add(sessionId)
+                    val ov = _overview.value
+                    val observed = ov?.sessions?.get(sessionId)
+                    val kind = if (code == ErrorCode.NotFound) {
+                        TerminalUnavailableKind.NotFound
+                    } else {
+                        TerminalUnavailableKind.NotRunning
+                    }
+                    unavailableSessionRecords[sessionId] = UnavailableTerminalRecord(
+                        kind = kind,
+                        observedStatus = observed?.status,
+                        hadOverview = ov != null,
+                        observedPresent = observed != null,
+                    )
+                    syncUnavailableSessionsLocked()
                 }
                 true
             }
@@ -1574,6 +1663,7 @@ class HostStore(
                     controller = Controller.None,
                     hasCompleteSnapshot = false,
                     snapshotInProgress = false,
+                    lastSeq = 0L,
                     closedReason = closedReason,
                 ))
             }
@@ -1906,6 +1996,7 @@ class HostStore(
             retiredTerminalSessions.clear()
             sessionAttachGenerations.clear()
             resumedSessionsOnActiveConn.clear()
+            invalidatedTerminalSessions.clear()
         }
         resetTransportAttachmentsOnDisconnect()
     }
@@ -1918,6 +2009,7 @@ class HostStore(
             retiredTerminalSessions.clear()
             sessionAttachGenerations.clear()
             resumedSessionsOnActiveConn.clear()
+            invalidatedTerminalSessions.clear()
         }
         resetTransportAttachmentsOnDisconnect()
         restoreSubscriptionsIfNeeded(client, connectionId, welcome)
@@ -1937,9 +2029,18 @@ class HostStore(
     }
 
     private fun shouldIgnoreTerminalPush(sessionId: String): Boolean = synchronized(subscriptionLock) {
-        sessionId in backgroundSuspendedAttachments ||
+        if (sessionId in backgroundSuspendedAttachments ||
             (pendingDetachAcks[sessionId] ?: 0) > 0 ||
-            sessionId in retiredTerminalSessions
+            sessionId in retiredTerminalSessions ||
+            sessionId in invalidatedTerminalSessions
+        ) {
+            return@synchronized true
+        }
+        val overviewSession = _overview.value?.sessions?.get(sessionId)
+        overviewSession != null &&
+            overviewSession.hasNoLiveTerminal() &&
+            sessionId !in resumedSessionsOnActiveConn &&
+            sessionId !in desiredAttachments
     }
 
     /**
@@ -1950,11 +2051,15 @@ class HostStore(
      * controller took control while open.
      */
     private fun restoreSubscriptionsIfNeeded(client: HostClient, connectionId: Long, welcome: Welcome) {
-        val (followsSnapshot, attachmentSnapshots) = synchronized(subscriptionLock) {
-            if (lastRestoredConnectionId == connectionId) return
-            lastRestoredConnectionId = connectionId
-            desiredFollows.toList() to desiredAttachments.keys.map { id ->
-                id to sessionAttachmentTokens.getOrPut(id) { nextAttachmentToken++ }
+        val (followsSnapshot, attachmentSnapshots) = synchronized(controllers) {
+            val mountedControllers = HashMap(controllers)
+            synchronized(subscriptionLock) {
+                if (lastRestoredConnectionId == connectionId) return
+                lastRestoredConnectionId = connectionId
+                desiredFollows.toList() to desiredAttachments.keys.map { id ->
+                    val token = sessionAttachmentTokens.getOrPut(id) { nextAttachmentToken++ }
+                    Triple(id, token, mountedControllers[id])
+                }
             }
         }
         if (followsSnapshot.isEmpty() && attachmentSnapshots.isEmpty()) return
@@ -1976,7 +2081,7 @@ class HostStore(
                     }
             }
             var needsOverviewRefresh = false
-            for ((sessionId, expectedToken) in attachmentSnapshots) {
+            for ((sessionId, expectedToken, originalController) in attachmentSnapshots) {
                 if (boundClient !== client) return@launch
                 val attachResult = sendAttachOrSkip(
                     client = client,
@@ -1989,11 +2094,15 @@ class HostStore(
                     expectedConnectionId = connectionId,
                 ) ?: continue
                 attachResult.onSuccess {
-                    synchronized(controllers) { controllers[sessionId] }?.onAttachmentRestored()
+                    resolveOwnedController(client, connectionId, sessionId, expectedToken, originalController)
+                        ?.onAttachmentRestored()
                 }.onFailure { err ->
                     val code = (err as? CompanionErrorException)?.error?.code?.effective()
                     if (code == ErrorCode.NotRunning || code == ErrorCode.NotFound) {
                         needsOverviewRefresh = true
+                    } else {
+                        resolveOwnedController(client, connectionId, sessionId, expectedToken, originalController)
+                            ?.onAttachmentFailed(err.message)
                     }
                 }
             }
@@ -2062,12 +2171,23 @@ class HostStore(
         }
         when (message) {
             is HostMessage.OverviewPush -> {
-                synchronized(subscriptionLock) {
-                    lastAppliedOverviewSeq = ++overviewApplySeq
+                val controllersToClose = synchronized(controllers) {
+                    val shouldApply = synchronized(subscriptionLock) {
+                        if (client != null && boundClient !== client) {
+                            false
+                        } else {
+                            lastAppliedOverviewSeq = ++overviewApplySeq
+                            sessionStatusPushSeq.clear()
+                            true
+                        }
+                    }
+                    if (shouldApply) applyOverviewLocked(message.value) else emptyList()
                 }
-                applyOverview(message.value)
+                for (ctrl in controllersToClose) {
+                    ctrl.closed()
+                }
             }
-            is HostMessage.Status -> applyStatusPush(message.value)
+            is HostMessage.Status -> applyStatusPush(message.value, client)
             is HostMessage.Feed -> applyFeedAppended(message.value)
             is HostMessage.SnapshotPush -> synchronized(controllers) { applySnapshot(message.value, client, receipt) }
             is HostMessage.OutputPush -> synchronized(controllers) { applyOutput(message.value, client, receipt) }
@@ -2078,12 +2198,42 @@ class HostStore(
         }
     }
 
-    private fun applyOverview(next: Overview) {
+    private fun syncUnavailableSessionsLocked() {
+        _unavailableSessions.value = if (unavailableSessionRecords.isEmpty()) {
+            emptyMap()
+        } else {
+            unavailableSessionRecords.mapValues { it.value.kind }
+        }
+    }
+
+    private fun mergeNewerStatusPushesLocked(
+        current: Overview?,
+        incoming: Overview,
+        requestSeq: Long,
+    ): Overview {
+        if (current == null || sessionStatusPushSeq.isEmpty()) return incoming
+        var patchedSessions: MutableMap<String, Session>? = null
+        for ((sid, pushSeq) in sessionStatusPushSeq) {
+            if (pushSeq > requestSeq) {
+                val newerSession = current.sessions[sid]
+                val incomingSession = incoming.sessions[sid]
+                if (newerSession != null && incomingSession != null && incomingSession.status != newerSession.status) {
+                    if (patchedSessions == null) {
+                        patchedSessions = incoming.sessions.toMutableMap()
+                    }
+                    patchedSessions[sid] = incomingSession.copy(status = newerSession.status)
+                }
+            }
+        }
+        return if (patchedSessions != null) incoming.copy(sessions = patchedSessions) else incoming
+    }
+
+    private fun applyOverviewLocked(next: Overview): List<TerminalController> {
         val previous = _overview.value
         _overview.value = next
         _overviewLoadFailed.value = false
         _isLoadingOverview.value = false
-        reconcileTerminalsWithOverview(previous = previous, next = next)
+        return reconcileTerminalsWithOverviewLocked(previous = previous, next = next)
     }
 
     private fun shouldClearClosedOnLiveTransition(prevSession: Session?, nextSession: Session): Boolean {
@@ -2094,121 +2244,200 @@ class HostStore(
             (nextStatus == Status.Starting && prevStatus != Status.Starting)
     }
 
-    private fun reconcileTerminalsWithOverview(previous: Overview?, next: Overview) {
-        val controllersToClose = ArrayList<TerminalController>()
-        synchronized(controllers) {
-            val trackedIds = LinkedHashSet<String>()
-            trackedIds.addAll(_terminals.value.keys)
-            trackedIds.addAll(controllers.keys)
-            synchronized(subscriptionLock) {
-                trackedIds.addAll(desiredAttachments.keys)
-                trackedIds.addAll(backgroundSuspendedAttachments.keys)
-                trackedIds.addAll(resumedSessionsOnActiveConn)
-            }
-            if (trackedIds.isEmpty()) return
-
-            val inactiveIds = HashSet<String>()
-            val vanishedIds = HashSet<String>()
-            val revivedIds = HashSet<String>()
-            val liveIds = HashSet<String>()
-
-            for (sid in trackedIds) {
-                val prevSession = previous?.sessions?.get(sid)
-                val nextSession = next.sessions[sid]
-                when {
-                    nextSession == null -> {
-                        if (prevSession != null) vanishedIds.add(sid)
-                    }
-                    nextSession.hasNoLiveTerminal() -> inactiveIds.add(sid)
-                    else -> {
-                        liveIds.add(sid)
-                        if (shouldClearClosedOnLiveTransition(prevSession, nextSession)) {
-                            revivedIds.add(sid)
-                        }
-                    }
-                }
-            }
-
-            val toDetach = inactiveIds + vanishedIds
-            if (toDetach.isEmpty() && revivedIds.isEmpty() && liveIds.isEmpty()) return
-
-            synchronized(subscriptionLock) {
-                for (sid in toDetach) {
-                    desiredAttachments.remove(sid)
-                    backgroundSuspendedAttachments.remove(sid)
-                    sessionAttachGenerations.remove(sid)
-                    sessionAttachmentTokens.remove(sid)
-                    terminalControlStates.remove(sid)
-                    resumedSessionsOnActiveConn.remove(sid)
-                }
-                for (sid in liveIds) {
-                    resumedSessionsOnActiveConn.remove(sid)
-                }
-            }
-            if (toDetach.isNotEmpty()) {
-                synchronized(viewportDebounceJobs) {
-                    for (sid in toDetach) viewportDebounceJobs.remove(sid)?.cancel()
-                }
-            }
-            if (toDetach.isNotEmpty() || revivedIds.isNotEmpty()) {
-                _terminals.update { map ->
-                    var updated = map
-                    for (sid in toDetach) {
-                        val cur = updated[sid] ?: continue
-                        val nextReason = if (sid in vanishedIds) ClosedReason.Archived else cur.closedReason
-                        if (cur.attached || cur.controller != Controller.None || cur.hasCompleteSnapshot ||
-                            cur.snapshotInProgress || cur.closedReason != nextReason
-                        ) {
-                            updated = updated + (sid to cur.copy(
-                                attached = false,
-                                controller = Controller.None,
-                                hasCompleteSnapshot = false,
-                                snapshotInProgress = false,
-                                closedReason = nextReason,
-                            ))
-                        }
-                    }
-                    for (sid in revivedIds) {
-                        val cur = updated[sid] ?: continue
-                        if (cur.closedReason != null) {
-                            updated = updated + (sid to cur.copy(closedReason = null))
-                        }
-                    }
-                    updated
-                }
-                for (sid in toDetach) {
-                    controllers[sid]?.let { controllersToClose.add(it) }
-                }
-            }
-        }
-        for (ctrl in controllersToClose) {
-            ctrl.closed()
-        }
+    private fun shouldClearUnavailableOnLiveStatus(
+        record: UnavailableTerminalRecord,
+        prevSession: Session?,
+        nextSession: Session,
+    ): Boolean {
+        val nextStatus = nextSession.status.status.effective()
+        if (nextStatus.hasNoLiveTerminal()) return false
+        if (!record.hadOverview) return false
+        if (!record.observedPresent) return true
+        if (prevSession?.hasNoLiveTerminal() == true) return true
+        val observed = record.observedStatus?.status?.effective()
+        return observed != null && nextStatus != observed
     }
 
-    private fun applyStatusPush(push: StatusPush) {
-        var prevSession: Session? = null
-        var nextSession: Session? = null
-        _overview.update { current ->
-            val ov = current ?: return@update null
-            val existing = ov.sessions[push.session] ?: return@update ov
-            prevSession = existing
-            val updated = existing.copy(status = push.status)
-            nextSession = updated
-            ov.copy(sessions = ov.sessions + (push.session to updated))
+    private fun reconcileTerminalsWithOverviewLocked(previous: Overview?, next: Overview): List<TerminalController> {
+        val controllersToClose = ArrayList<TerminalController>()
+        val trackedIds = LinkedHashSet<String>()
+        trackedIds.addAll(_terminals.value.keys)
+        trackedIds.addAll(controllers.keys)
+        val unavailableSnapshot: Map<String, UnavailableTerminalRecord>
+        synchronized(subscriptionLock) {
+            trackedIds.addAll(desiredAttachments.keys)
+            trackedIds.addAll(backgroundSuspendedAttachments.keys)
+            trackedIds.addAll(resumedSessionsOnActiveConn)
+            trackedIds.addAll(unavailableSessionRecords.keys)
+            unavailableSnapshot = HashMap(unavailableSessionRecords)
         }
-        val updated = nextSession ?: return
-        val sessionId = push.session
+        if (trackedIds.isEmpty()) return emptyList()
+
+        val inactiveIds = HashSet<String>()
+        val vanishedIds = HashSet<String>()
+        val revivedIds = HashSet<String>()
+        val liveIds = HashSet<String>()
+        val recordsToRemove = HashSet<String>()
+        val recordsToUpdate = HashMap<String, UnavailableTerminalRecord>()
+
+        for (sid in trackedIds) {
+            val prevSession = previous?.sessions?.get(sid)
+            val nextSession = next.sessions[sid]
+            val record = unavailableSnapshot[sid]
+            when {
+                nextSession == null -> {
+                    if (prevSession != null) vanishedIds.add(sid)
+                    if (record != null) {
+                        val updatedRecord = UnavailableTerminalRecord(
+                            kind = TerminalUnavailableKind.NotFound,
+                            observedStatus = null,
+                            hadOverview = true,
+                            observedPresent = false,
+                        )
+                        if (updatedRecord != record) {
+                            recordsToUpdate[sid] = updatedRecord
+                        }
+                    }
+                }
+                nextSession.hasNoLiveTerminal() -> {
+                    inactiveIds.add(sid)
+                    if (record != null) {
+                        if (record.kind == TerminalUnavailableKind.NotRunning) {
+                            recordsToRemove.add(sid)
+                        } else {
+                            val updatedRecord = record.copy(
+                                observedStatus = nextSession.status,
+                                hadOverview = true,
+                                observedPresent = true,
+                            )
+                            if (updatedRecord != record) {
+                                recordsToUpdate[sid] = updatedRecord
+                            }
+                        }
+                    }
+                }
+                else -> {
+                    liveIds.add(sid)
+                    if (record != null) {
+                        if (shouldClearUnavailableOnLiveStatus(record, prevSession, nextSession)) {
+                            recordsToRemove.add(sid)
+                            revivedIds.add(sid)
+                        } else if (!record.hadOverview) {
+                            recordsToUpdate[sid] = record.copy(
+                                observedStatus = nextSession.status,
+                                hadOverview = true,
+                                observedPresent = true,
+                            )
+                        }
+                    } else if (shouldClearClosedOnLiveTransition(prevSession, nextSession)) {
+                        revivedIds.add(sid)
+                    }
+                }
+            }
+        }
+
+        val toDetach = inactiveIds + vanishedIds
+        if (toDetach.isEmpty() && revivedIds.isEmpty() && liveIds.isEmpty() &&
+            recordsToRemove.isEmpty() && recordsToUpdate.isEmpty()
+        ) {
+            return emptyList()
+        }
+
+        synchronized(subscriptionLock) {
+            for (sid in toDetach) {
+                desiredAttachments.remove(sid)
+                backgroundSuspendedAttachments.remove(sid)
+                sessionAttachGenerations.remove(sid)
+                sessionAttachmentTokens.remove(sid)
+                terminalControlStates.remove(sid)
+                resumedSessionsOnActiveConn.remove(sid)
+                invalidatedTerminalSessions.add(sid)
+            }
+            for (sid in liveIds) {
+                resumedSessionsOnActiveConn.remove(sid)
+            }
+            var unavailableChanged = false
+            for (sid in recordsToRemove) {
+                if (unavailableSessionRecords.remove(sid) != null) unavailableChanged = true
+            }
+            for ((sid, updatedRecord) in recordsToUpdate) {
+                if (unavailableSessionRecords.put(sid, updatedRecord) != updatedRecord) unavailableChanged = true
+            }
+            if (unavailableChanged) {
+                syncUnavailableSessionsLocked()
+            }
+        }
+        if (toDetach.isNotEmpty()) {
+            synchronized(viewportDebounceJobs) {
+                for (sid in toDetach) viewportDebounceJobs.remove(sid)?.cancel()
+            }
+        }
+        if (toDetach.isNotEmpty() || revivedIds.isNotEmpty()) {
+            _terminals.update { map ->
+                var updated = map
+                for (sid in toDetach) {
+                    val cur = updated[sid] ?: continue
+                    val nextReason = if (sid in vanishedIds) ClosedReason.Archived else cur.closedReason
+                    if (cur.attached || cur.controller != Controller.None || cur.hasCompleteSnapshot ||
+                        cur.snapshotInProgress || cur.lastSeq != 0L || cur.closedReason != nextReason
+                    ) {
+                        updated = updated + (sid to cur.copy(
+                            attached = false,
+                            controller = Controller.None,
+                            hasCompleteSnapshot = false,
+                            snapshotInProgress = false,
+                            lastSeq = 0L,
+                            closedReason = nextReason,
+                        ))
+                    }
+                }
+                for (sid in revivedIds) {
+                    val cur = updated[sid] ?: continue
+                    if (cur.closedReason != null) {
+                        updated = updated + (sid to cur.copy(closedReason = null))
+                    }
+                }
+                updated
+            }
+            for (sid in toDetach) {
+                controllers[sid]?.let { controllersToClose.add(it) }
+            }
+        }
+        return controllersToClose
+    }
+
+    private fun applyStatusPush(push: StatusPush, client: HostClient?) {
         var controllerToClose: TerminalController? = null
         synchronized(controllers) {
+            if (client != null && boundClient !== client) return
+            val current = _overview.value ?: return
+            val existing = current.sessions[push.session] ?: return
+            val updated = existing.copy(status = push.status)
+            _overview.value = current.copy(sessions = current.sessions + (push.session to updated))
+            val sessionId = push.session
             if (updated.hasNoLiveTerminal()) {
                 synchronized(subscriptionLock) {
+                    sessionStatusPushSeq[sessionId] = ++overviewApplySeq
                     desiredAttachments.remove(sessionId)
                     backgroundSuspendedAttachments.remove(sessionId)
                     sessionAttachGenerations.remove(sessionId)
                     sessionAttachmentTokens.remove(sessionId)
                     terminalControlStates.remove(sessionId)
                     resumedSessionsOnActiveConn.remove(sessionId)
+                    invalidatedTerminalSessions.add(sessionId)
+                    val record = unavailableSessionRecords[sessionId]
+                    if (record != null) {
+                        if (record.kind == TerminalUnavailableKind.NotRunning) {
+                            unavailableSessionRecords.remove(sessionId)
+                            syncUnavailableSessionsLocked()
+                        } else {
+                            unavailableSessionRecords[sessionId] = record.copy(
+                                observedStatus = updated.status,
+                                hadOverview = true,
+                                observedPresent = true,
+                            )
+                        }
+                    }
                 }
                 synchronized(viewportDebounceJobs) {
                     viewportDebounceJobs.remove(sessionId)?.cancel()
@@ -2220,14 +2449,35 @@ class HostStore(
                         controller = Controller.None,
                         hasCompleteSnapshot = false,
                         snapshotInProgress = false,
+                        lastSeq = 0L,
                     ))
                 }
                 controllerToClose = controllers[sessionId]
             } else {
-                synchronized(subscriptionLock) {
+                val shouldClearClosed = synchronized(subscriptionLock) {
+                    sessionStatusPushSeq[sessionId] = ++overviewApplySeq
                     resumedSessionsOnActiveConn.remove(sessionId)
+                    val record = unavailableSessionRecords[sessionId]
+                    when {
+                        record != null && shouldClearUnavailableOnLiveStatus(record, existing, updated) -> {
+                            unavailableSessionRecords.remove(sessionId)
+                            syncUnavailableSessionsLocked()
+                            true
+                        }
+                        record != null -> {
+                            if (!record.hadOverview) {
+                                unavailableSessionRecords[sessionId] = record.copy(
+                                    observedStatus = updated.status,
+                                    hadOverview = true,
+                                    observedPresent = true,
+                                )
+                            }
+                            false
+                        }
+                        else -> shouldClearClosedOnLiveTransition(existing, updated)
+                    }
                 }
-                if (shouldClearClosedOnLiveTransition(prevSession, updated)) {
+                if (shouldClearClosed) {
                     _terminals.update { map ->
                         val cur = map[sessionId] ?: return@update map
                         if (cur.closedReason == null) map else map + (sessionId to cur.copy(closedReason = null))
@@ -2408,7 +2658,6 @@ class HostStore(
     }
 
     private fun applyClosed(closed: Closed) {
-        synchronized(viewportDebounceJobs) { viewportDebounceJobs.remove(closed.session)?.cancel() }
         synchronized(subscriptionLock) {
             desiredAttachments.remove(closed.session)
             backgroundSuspendedAttachments.remove(closed.session)
@@ -2416,10 +2665,38 @@ class HostStore(
             sessionAttachmentTokens.remove(closed.session)
             terminalControlStates.remove(closed.session)
             resumedSessionsOnActiveConn.remove(closed.session)
+            invalidatedTerminalSessions.add(closed.session)
+            val ov = _overview.value
+            val observed = ov?.sessions?.get(closed.session)
+            if (closed.reason == ClosedReason.Archived) {
+                unavailableSessionRecords[closed.session] = UnavailableTerminalRecord(
+                    kind = TerminalUnavailableKind.NotFound,
+                    observedStatus = observed?.status,
+                    hadOverview = ov != null,
+                    observedPresent = observed != null,
+                )
+                syncUnavailableSessionsLocked()
+            } else if (observed == null || !observed.hasNoLiveTerminal()) {
+                unavailableSessionRecords[closed.session] = UnavailableTerminalRecord(
+                    kind = TerminalUnavailableKind.NotRunning,
+                    observedStatus = observed?.status,
+                    hadOverview = ov != null,
+                    observedPresent = observed != null,
+                )
+                syncUnavailableSessionsLocked()
+            }
         }
+        synchronized(viewportDebounceJobs) { viewportDebounceJobs.remove(closed.session)?.cancel() }
         _terminals.update { map ->
             val cur = map[closed.session] ?: TerminalSessionState(sessionId = closed.session)
-            map + (closed.session to cur.copy(attached = false, hasCompleteSnapshot = false, closedReason = closed.reason))
+            map + (closed.session to cur.copy(
+                attached = false,
+                controller = Controller.None,
+                hasCompleteSnapshot = false,
+                snapshotInProgress = false,
+                lastSeq = 0L,
+                closedReason = closed.reason,
+            ))
         }
         controllers[closed.session]?.closed()
     }

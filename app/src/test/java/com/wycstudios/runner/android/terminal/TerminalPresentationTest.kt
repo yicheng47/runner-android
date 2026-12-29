@@ -158,5 +158,19 @@ class TerminalPresentationTest {
             TerminalBannerAction.Dismiss,
             postResumePendingRefresh.bannerAction(null, sessionPresent = true, attached = true),
         )
+
+        // Non-resumable crashed chat or ended shell must never hide Ended or offer Stop even if attached=true is passed.
+        val nonResumableCrashed = project(SessionKind.Chat, Status.Error, resumable = false)
+        assertEquals(TerminalOverlay.Ended, nonResumableCrashed.overlay(null, attached = true))
+        assertEquals(
+            TerminalRunAction.None,
+            nonResumableCrashed.runAction(TerminalOverlay.Ended, sessionPresent = true, attached = true),
+        )
+        val endedShell = project(SessionKind.Shell, Status.Error, resumable = null)
+        assertEquals(TerminalOverlay.Ended, endedShell.overlay(null, attached = true))
+        assertEquals(
+            TerminalRunAction.None,
+            endedShell.runAction(TerminalOverlay.Ended, sessionPresent = true, attached = true),
+        )
     }
 }

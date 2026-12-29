@@ -8,18 +8,23 @@ import com.wycstudios.runner.android.models.companion.ClientMessage
 import com.wycstudios.runner.android.models.companion.ClosedReason
 import com.wycstudios.runner.android.models.companion.CompanionJson
 import com.wycstudios.runner.android.models.companion.ControlMode
+import com.wycstudios.runner.android.models.companion.Controller
 import com.wycstudios.runner.android.models.companion.ErrorCode
 import com.wycstudios.runner.android.models.companion.ErrorMessage
 import com.wycstudios.runner.android.models.companion.HostMessage
+import com.wycstudios.runner.android.models.companion.Output
 import com.wycstudios.runner.android.models.companion.Overview
 import com.wycstudios.runner.android.models.companion.Pane
+import com.wycstudios.runner.android.models.companion.Resized
 import com.wycstudios.runner.android.models.companion.ResultMessage
 import com.wycstudios.runner.android.models.companion.Session
 import com.wycstudios.runner.android.models.companion.SessionKind
 import com.wycstudios.runner.android.models.companion.SessionStatus
+import com.wycstudios.runner.android.models.companion.Snapshot
 import com.wycstudios.runner.android.models.companion.Status
 import com.wycstudios.runner.android.models.companion.StatusPush
 import com.wycstudios.runner.android.models.companion.Tab
+import com.wycstudios.runner.android.models.companion.TerminalBytes
 import com.wycstudios.runner.android.services.channel.X25519KeyPair
 import com.wycstudios.runner.android.services.connection.HostClient
 import com.wycstudios.runner.android.services.connection.HostConnectionState
@@ -29,7 +34,11 @@ import com.wycstudios.runner.android.services.connection.WebSocketDialResult
 import com.wycstudios.runner.android.services.connection.WebSocketDialer
 import com.wycstudios.runner.android.services.keystore.PairedHostKeys
 import com.wycstudios.runner.android.stores.HostStore
+import com.wycstudios.runner.android.stores.TerminalUnavailableKind
 import com.wycstudios.runner.android.testsupport.FakeRunnerHost
+import com.wycstudios.runner.android.ui.sessions.ResolvedStopOrResumeDispatch
+import com.wycstudios.runner.android.ui.sessions.SessionListItem
+import com.wycstudios.runner.android.ui.sessions.SessionsProjector
 import com.wycstudios.runner.android.ui.terminal.TerminalBannerAction
 import com.wycstudios.runner.android.ui.terminal.TerminalOverlay
 import com.wycstudios.runner.android.ui.terminal.TerminalPresentation
@@ -884,6 +893,548 @@ class TerminalSessionRecoveryTest {
             assertEquals(0, host.receivedClientMessages.count { it is ClientMessage.Attach })
         } finally {
             store.releaseTerminal("s-live")
+            client.disconnect()
+            client.close()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun unavailabilityPersistsAcrossReopenInformsSessionsAndClearsOnExternalLiveStatusOrResume(): Unit = runBlocking {
+        val scope = testScope()
+        val failOverview = AtomicBoolean(true)
+        val liveSessions = mutableSetOf<String>()
+        val baseOverview = overviewWith(
+            "s-nr-res" to Session(
+                kind = SessionKind.Chat,
+                title = "Stale working resumable",
+                status = SessionStatus(status = Status.Working, unread = false),
+                resumable = true,
+            ),
+            "s-nr-closed-ext" to Session(
+                kind = SessionKind.Chat,
+                title = "Closed during external recovery",
+                status = SessionStatus(status = Status.Working, unread = false),
+                resumable = true,
+            ),
+            "s-nr-nonres" to Session(
+                kind = SessionKind.Chat,
+                title = "Stale working non-resumable",
+                status = SessionStatus(status = Status.Working, unread = false),
+                resumable = false,
+            ),
+            "s-nf" to Session(
+                kind = SessionKind.Chat,
+                title = "Stale working missing",
+                status = SessionStatus(status = Status.Working, unread = false),
+                resumable = true,
+            ),
+            "s-unchanged-idle" to Session(
+                kind = SessionKind.Chat,
+                title = "Unchanged idle",
+                status = SessionStatus(status = Status.Idle, unread = false),
+                resumable = true,
+            ),
+        )
+        lateinit var host: FakeRunnerHost
+        host = FakeRunnerHost(
+            onClientMessage = { msg, reply ->
+                when (msg) {
+                    is ClientMessage.Overview -> if (failOverview.get()) {
+                        reply(HostMessage.Error(ErrorMessage(id = msg.request.id, code = ErrorCode.Failed, message = "Overview offline")))
+                    } else {
+                        reply(HostMessage.Result(ResultMessage(msg.request.id, CompanionJson.encodeToJsonElement(baseOverview))))
+                    }
+                    is ClientMessage.Attach -> when {
+                        msg.request.session == "s-nf" -> reply(
+                            HostMessage.Error(ErrorMessage(id = msg.request.id, code = ErrorCode.NotFound, message = "No session has that id.")),
+                        )
+                        msg.request.session in liveSessions -> reply(
+                            HostMessage.Result(ResultMessage(msg.request.id, CompanionJson.parseToJsonElement("""{"resumed":false}"""))),
+                        )
+                        else -> reply(
+                            HostMessage.Error(ErrorMessage(id = msg.request.id, code = ErrorCode.NotRunning, message = "The session has no live terminal.")),
+                        )
+                    }
+                    is ClientMessage.Action -> when (val action = msg.request) {
+                        is ActionRequest.Resume -> {
+                            liveSessions.add(action.session)
+                            reply(
+                                HostMessage.Result(
+                                    ResultMessage(action.id, CompanionJson.parseToJsonElement("""{"session":"${action.session}"}""")),
+                                ),
+                            )
+                        }
+                        else -> reply(HostMessage.Result(ResultMessage(action.id, JsonNull)))
+                    }
+                    else -> msg.requestId()?.let { id -> reply(HostMessage.Result(ResultMessage(id, JsonNull))) }
+                }
+            },
+        )
+        val (client, store) = connectHarness(scope, host)
+        try {
+            val routes = listOf(RouteTarget.Direct(RouteKind.Lan, DirectEndpoint("192.168.1.42", 41920)))
+            client.connect(routes, pairKeysFor(host)).getOrThrow()
+            waitUntil { store.connectionState.value is HostConnectionState.Connected }
+            val server = host.activeServerSessions.single()
+            server.sendMessage(HostMessage.OverviewPush(baseOverview))
+            waitUntil { store.overview.value?.sessions?.containsKey("s-nr-res") == true }
+
+            // 1. Working -> notRunning -> overview failure -> release/reopen sends ZERO second Attach and Sessions offers Resume (not Stop).
+            val nrCtrl1 = store.openTerminal("s-nr-res")
+            nrCtrl1.viewport(Grid(44, 28, 9, 18))
+            nrCtrl1.attach()
+            waitUntil {
+                store.terminals.value["s-nr-res"]?.closedReason == ClosedReason.Exited &&
+                    store.unavailableSessions.value["s-nr-res"] == TerminalUnavailableKind.NotRunning &&
+                    nrCtrl1.error.value == "Overview offline"
+            }
+            val nrRow = SessionsProjector.resolveItem(
+                store.overview.value,
+                "tab:tab-s-nr-res",
+                store.unavailableSessions.value,
+            ) as SessionListItem.TabRow
+            assertTrue(nrRow.isStoppedForAction)
+            assertTrue(nrRow.canStopOrResume)
+            assertEquals(Status.Error, nrRow.status)
+            assertEquals(
+                ResolvedStopOrResumeDispatch.ResumeSession("s-nr-res"),
+                SessionsProjector.resolveStopOrResumeDispatch(
+                    store.overview.value,
+                    "tab:tab-s-nr-res",
+                    expectedResume = true,
+                    unavailableSessions = store.unavailableSessions.value,
+                ),
+            )
+
+            store.releaseTerminal("s-nr-res")
+            val nrCtrl2 = store.openTerminal("s-nr-res")
+            assertEquals(ClosedReason.Exited, store.terminals.value["s-nr-res"]?.closedReason)
+            assertFalse(store.canAttachTerminal("s-nr-res"))
+            nrCtrl2.viewport(Grid(44, 28, 9, 18))
+            nrCtrl2.attach()
+            delay(50)
+            assertEquals(
+                1,
+                host.receivedClientMessages.count { it is ClientMessage.Attach && it.request.session == "s-nr-res" },
+            )
+
+            // 2. While open, a later changed live status (Working -> Idle) clears Exited & unavailability and permits attach!
+            liveSessions.add("s-nr-res")
+            server.sendMessage(HostMessage.Status(StatusPush("s-nr-res", SessionStatus(status = Status.Idle, unread = false))))
+            waitUntil {
+                store.unavailableSessions.value["s-nr-res"] == null &&
+                    store.terminals.value["s-nr-res"]?.closedReason == null &&
+                    store.canAttachTerminal("s-nr-res")
+            }
+            val recoveredRow = SessionsProjector.resolveItem(
+                store.overview.value,
+                "tab:tab-s-nr-res",
+                store.unavailableSessions.value,
+            ) as SessionListItem.TabRow
+            assertFalse(recoveredRow.isStoppedForAction)
+            nrCtrl2.attach()
+            waitUntil { store.terminals.value["s-nr-res"]?.attached == true }
+
+            // 3. External recovery while terminal is closed also clears persisted unavailability and allows attach on reopen.
+            val extClosedCtrl = store.openTerminal("s-nr-closed-ext")
+            extClosedCtrl.viewport(Grid(44, 28, 9, 18))
+            extClosedCtrl.attach()
+            waitUntil { store.unavailableSessions.value["s-nr-closed-ext"] == TerminalUnavailableKind.NotRunning }
+            store.releaseTerminal("s-nr-closed-ext")
+            liveSessions.add("s-nr-closed-ext")
+            server.sendMessage(HostMessage.Status(StatusPush("s-nr-closed-ext", SessionStatus(status = Status.Idle, unread = false))))
+            waitUntil { store.unavailableSessions.value["s-nr-closed-ext"] == null }
+            val extReopenedCtrl = store.openTerminal("s-nr-closed-ext")
+            assertNull(store.terminals.value["s-nr-closed-ext"]?.closedReason)
+            extReopenedCtrl.viewport(Grid(44, 28, 9, 18))
+            extReopenedCtrl.attach()
+            waitUntil { store.terminals.value["s-nr-closed-ext"]?.attached == true }
+
+            // 4. NotFound vs non-resumable NotRunning: both persist across reopen and hide Stop/Resume; NotFound refuses resumeSession.
+            val nfCtrl = store.openTerminal("s-nf")
+            nfCtrl.viewport(Grid(44, 28, 9, 18))
+            nfCtrl.attach()
+            waitUntil { store.unavailableSessions.value["s-nf"] == TerminalUnavailableKind.NotFound }
+            val nfRow = SessionsProjector.resolveItem(
+                store.overview.value,
+                "tab:tab-s-nf",
+                store.unavailableSessions.value,
+            ) as SessionListItem.TabRow
+            assertFalse(nfRow.canStopOrResume)
+            assertTrue(store.resumeSession("s-nf").isFailure)
+            store.releaseTerminal("s-nf")
+            val nfCtrl2 = store.openTerminal("s-nf")
+            assertEquals(ClosedReason.Archived, store.terminals.value["s-nf"]?.closedReason)
+            nfCtrl2.viewport(Grid(44, 28, 9, 18))
+            nfCtrl2.attach()
+            delay(50)
+            assertEquals(1, host.receivedClientMessages.count { it is ClientMessage.Attach && it.request.session == "s-nf" })
+
+            val nonResCtrl = store.openTerminal("s-nr-nonres")
+            nonResCtrl.viewport(Grid(44, 28, 9, 18))
+            nonResCtrl.attach()
+            waitUntil { store.unavailableSessions.value["s-nr-nonres"] == TerminalUnavailableKind.NotRunning }
+            val nonResRow = SessionsProjector.resolveItem(
+                store.overview.value,
+                "tab:tab-s-nr-nonres",
+                store.unavailableSessions.value,
+            ) as SessionListItem.TabRow
+            assertFalse(nonResRow.canStopOrResume)
+
+            // 5. Unchanged stale Idle refresh (and mere unread flip) stays loop-free across reopen until explicit Resume!
+            failOverview.set(false)
+            val idleCtrl1 = store.openTerminal("s-unchanged-idle")
+            idleCtrl1.viewport(Grid(44, 28, 9, 18))
+            idleCtrl1.attach()
+            waitUntil {
+                store.unavailableSessions.value["s-unchanged-idle"] == TerminalUnavailableKind.NotRunning &&
+                    store.terminals.value["s-unchanged-idle"]?.closedReason == ClosedReason.Exited
+            }
+            server.sendMessage(HostMessage.Status(StatusPush("s-unchanged-idle", SessionStatus(status = Status.Idle, unread = true))))
+            waitUntil { store.overview.value?.sessions?.get("s-unchanged-idle")?.status?.unread == true }
+            assertEquals(TerminalUnavailableKind.NotRunning, store.unavailableSessions.value["s-unchanged-idle"])
+            assertFalse(store.canAttachTerminal("s-unchanged-idle"))
+
+            store.releaseTerminal("s-unchanged-idle")
+            val idleCtrl2 = store.openTerminal("s-unchanged-idle")
+            idleCtrl2.viewport(Grid(44, 28, 9, 18))
+            idleCtrl2.attach()
+            delay(50)
+            assertEquals(
+                1,
+                host.receivedClientMessages.count { it is ClientMessage.Attach && it.request.session == "s-unchanged-idle" },
+            )
+            assertTrue(idleCtrl2.resume().isSuccess)
+            waitUntil { store.terminals.value["s-unchanged-idle"]?.attached == true }
+            assertNull(store.unavailableSessions.value["s-unchanged-idle"])
+        } finally {
+            store.retire()
+            client.disconnect()
+            client.close()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun gatedOverviewRefreshDoesNotOverwriteNewerStatusPushInEitherDirection(): Unit = runBlocking {
+        val scope = testScope()
+        val workingRefreshStarted = CompletableDeferred<Unit>()
+        val workingRefreshRelease = CompletableDeferred<Unit>()
+        val errorRefreshStarted = CompletableDeferred<Unit>()
+        val errorRefreshRelease = CompletableDeferred<Unit>()
+        val overviewCall = java.util.concurrent.atomic.AtomicInteger(0)
+
+        val workingOverview = overviewWith(
+            "s1" to Session(
+                kind = SessionKind.Chat,
+                title = "Racing status",
+                status = SessionStatus(status = Status.Working, unread = false),
+                resumable = true,
+            ),
+        )
+        val errorOverview = overviewWith(
+            "s1" to Session(
+                kind = SessionKind.Chat,
+                title = "Racing status",
+                status = SessionStatus(status = Status.Error, unread = false),
+                resumable = true,
+            ),
+        )
+
+        lateinit var host: FakeRunnerHost
+        host = FakeRunnerHost(
+            onClientMessage = { msg, reply ->
+                when (msg) {
+                    is ClientMessage.Overview -> when (overviewCall.incrementAndGet()) {
+                        1 -> {
+                            workingRefreshStarted.complete(Unit)
+                            scope.launch {
+                                workingRefreshRelease.await()
+                                host.activeServerSessions.singleOrNull()?.sendMessage(
+                                    HostMessage.Result(
+                                        ResultMessage(msg.request.id, CompanionJson.encodeToJsonElement(workingOverview)),
+                                    ),
+                                )
+                            }
+                        }
+                        else -> {
+                            errorRefreshStarted.complete(Unit)
+                            scope.launch {
+                                errorRefreshRelease.await()
+                                host.activeServerSessions.singleOrNull()?.sendMessage(
+                                    HostMessage.Result(
+                                        ResultMessage(msg.request.id, CompanionJson.encodeToJsonElement(errorOverview)),
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                    is ClientMessage.Attach -> reply(
+                        HostMessage.Result(ResultMessage(msg.request.id, CompanionJson.parseToJsonElement("""{"resumed":false}"""))),
+                    )
+                    else -> msg.requestId()?.let { id -> reply(HostMessage.Result(ResultMessage(id, JsonNull))) }
+                }
+            },
+        )
+        val (client, store) = connectHarness(scope, host)
+        try {
+            val routes = listOf(RouteTarget.Direct(RouteKind.Lan, DirectEndpoint("192.168.1.42", 41920)))
+            client.connect(routes, pairKeysFor(host)).getOrThrow()
+            waitUntil { store.connectionState.value is HostConnectionState.Connected }
+            val server = host.activeServerSessions.single()
+            server.sendMessage(HostMessage.OverviewPush(workingOverview))
+            waitUntil { store.overview.value?.sessions?.get("s1")?.status?.status == Status.Working }
+
+            val ctrl = store.openTerminal("s1")
+            ctrl.viewport(Grid(44, 28, 9, 18))
+            ctrl.attach()
+            waitUntil { store.terminals.value["s1"]?.attached == true }
+
+            // Direction 1: hold a Working overview reply, apply Status(Error), then complete older Working reply.
+            val staleWorkingJob = async { store.refreshOverview() }
+            workingRefreshStarted.await()
+            server.sendMessage(HostMessage.Status(StatusPush("s1", SessionStatus(status = Status.Error, unread = false))))
+            waitUntil {
+                store.overview.value?.sessions?.get("s1")?.status?.status == Status.Error &&
+                    !store.canAttachTerminal("s1") &&
+                    store.terminals.value["s1"]?.attached == false
+            }
+            workingRefreshRelease.complete(Unit)
+            assertTrue(staleWorkingJob.await().isSuccess)
+            assertEquals(Status.Error, store.overview.value?.sessions?.get("s1")?.status?.status)
+            assertFalse(store.canAttachTerminal("s1"))
+            assertFalse(store.terminals.value["s1"]?.attached == true)
+
+            // Direction 2: hold an Error overview reply, apply Status(Idle), then complete older Error reply.
+            val staleErrorJob = async { store.refreshOverview() }
+            errorRefreshStarted.await()
+            server.sendMessage(HostMessage.Status(StatusPush("s1", SessionStatus(status = Status.Idle, unread = false))))
+            waitUntil {
+                store.overview.value?.sessions?.get("s1")?.status?.status == Status.Idle &&
+                    store.canAttachTerminal("s1")
+            }
+            errorRefreshRelease.complete(Unit)
+            assertTrue(staleErrorJob.await().isSuccess)
+            assertEquals(Status.Idle, store.overview.value?.sessions?.get("s1")?.status?.status)
+            assertTrue(store.canAttachTerminal("s1"))
+
+            ctrl.attach()
+            waitUntil { store.terminals.value["s1"]?.attached == true }
+        } finally {
+            store.retire()
+            client.disconnect()
+            client.close()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun trailingOutputSnapshotAndResizedAfterStatusErrorDoNotRestoreAttachmentAndSettleReceipts(): Unit = runBlocking {
+        val scope = testScope()
+        val initialOverview = overviewWith(
+            "s1" to Session(
+                kind = SessionKind.Chat,
+                title = "Draining chat",
+                status = SessionStatus(status = Status.Working, unread = false),
+                resumable = true,
+            ),
+            "s-sentinel" to Session(
+                kind = SessionKind.Chat,
+                title = "Sentinel",
+                status = SessionStatus(status = Status.Idle, unread = false),
+                resumable = true,
+            ),
+        )
+        lateinit var host: FakeRunnerHost
+        host = FakeRunnerHost(
+            onClientMessage = { msg, reply ->
+                when (msg) {
+                    is ClientMessage.Attach -> reply(
+                        HostMessage.Result(ResultMessage(msg.request.id, CompanionJson.parseToJsonElement("""{"resumed":false}"""))),
+                    )
+                    is ClientMessage.Action -> when (val action = msg.request) {
+                        is ActionRequest.Resume -> reply(
+                            HostMessage.Result(
+                                ResultMessage(action.id, CompanionJson.parseToJsonElement("""{"session":"${action.session}"}""")),
+                            ),
+                        )
+                        else -> reply(HostMessage.Result(ResultMessage(action.id, JsonNull)))
+                    }
+                    else -> msg.requestId()?.let { id -> reply(HostMessage.Result(ResultMessage(id, JsonNull))) }
+                }
+            },
+        )
+        val (client, store) = connectHarness(scope, host)
+        try {
+            val routes = listOf(RouteTarget.Direct(RouteKind.Lan, DirectEndpoint("192.168.1.42", 41920)))
+            client.connect(routes, pairKeysFor(host)).getOrThrow()
+            waitUntil { store.connectionState.value is HostConnectionState.Connected }
+            val server = host.activeServerSessions.single()
+            server.sendMessage(HostMessage.OverviewPush(initialOverview))
+            waitUntil { store.overview.value?.sessions?.get("s1")?.status?.status == Status.Working }
+
+            val ctrl = store.openTerminal("s1")
+            ctrl.viewport(Grid(44, 28, 9, 18))
+            ctrl.attach()
+            waitUntil { store.terminals.value["s1"]?.attached == true }
+
+            server.sendMessage(
+                HostMessage.SnapshotPush(
+                    Snapshot("s1", seq = 1L, cols = 44, rows = 28, data = TerminalBytes("hello".encodeToByteArray()), more = false),
+                ),
+            )
+            server.sendMessage(
+                HostMessage.ResizedPush(
+                    Resized("s1", seq = 1L, cols = 44, rows = 28, cellWidth = 9, cellHeight = 18, controller = Controller.You),
+                ),
+            )
+            server.sendMessage(HostMessage.OutputPush(Output("s1", seq = 2L, data = TerminalBytes(" live".encodeToByteArray()))))
+            waitUntil {
+                store.terminals.value["s1"]?.lastSeq == 2L &&
+                    store.terminals.value["s1"]?.controller == Controller.You
+            }
+
+            // Status(Error) arrives WITHOUT ClosedPush, followed by drained Output, Snapshot, and Resized frames!
+            server.sendMessage(HostMessage.Status(StatusPush("s1", SessionStatus(status = Status.Error, unread = false))))
+            server.sendMessage(HostMessage.OutputPush(Output("s1", seq = 3L, data = TerminalBytes(" trailing".encodeToByteArray()))))
+            server.sendMessage(
+                HostMessage.SnapshotPush(
+                    Snapshot("s1", seq = 4L, cols = 44, rows = 28, data = TerminalBytes("stale-snap".encodeToByteArray()), more = false),
+                ),
+            )
+            server.sendMessage(
+                HostMessage.ResizedPush(
+                    Resized("s1", seq = 4L, cols = 44, rows = 28, cellWidth = 9, cellHeight = 18, controller = Controller.You),
+                ),
+            )
+            // Sentinel push proves HostClient did NOT block on unacked deferred receipts for the ignored frames!
+            server.sendMessage(HostMessage.Status(StatusPush("s-sentinel", SessionStatus(status = Status.Working, unread = false))))
+            waitUntil { store.overview.value?.sessions?.get("s-sentinel")?.status?.status == Status.Working }
+
+            val afterDrain = store.terminals.value["s1"]!!
+            assertFalse("Trailing frames after Status(Error) must not restore attached=true", afterDrain.attached)
+            assertEquals(Controller.None, afterDrain.controller)
+            assertEquals(0, afterDrain.unackedReceipts)
+            assertTrue(afterDrain.pendingReceipts.isEmpty())
+            val pres = TerminalPresentation.project(true, "s1", store.overview.value?.sessions?.get("s1"), null)
+            assertEquals(Status.Error, pres.status)
+            val overlay = pres.overlay(afterDrain.closedReason, attached = afterDrain.attached)
+            assertEquals(TerminalOverlay.Stopped, overlay)
+            assertEquals(TerminalRunAction.Resume, pres.runAction(overlay, sessionPresent = true, attached = afterDrain.attached))
+
+            // Explicit Resume -> fresh Attach permits fresh post-resume Snapshot, Resized, and Output (even from seq=1 before overview updates!).
+            assertTrue(ctrl.resume().isSuccess)
+            waitUntil { store.terminals.value["s1"]?.attached == true }
+            server.sendMessage(
+                HostMessage.SnapshotPush(
+                    Snapshot("s1", seq = 1L, cols = 44, rows = 28, data = TerminalBytes("fresh".encodeToByteArray()), more = false),
+                ),
+            )
+            server.sendMessage(
+                HostMessage.ResizedPush(
+                    Resized("s1", seq = 1L, cols = 44, rows = 28, cellWidth = 9, cellHeight = 18, controller = Controller.You),
+                ),
+            )
+            server.sendMessage(HostMessage.OutputPush(Output("s1", seq = 2L, data = TerminalBytes(" ok".encodeToByteArray()))))
+            waitUntil {
+                val st = store.terminals.value["s1"]
+                st != null && st.attached && st.controller == Controller.You && st.lastSeq == 2L
+            }
+            val postResume = store.terminals.value["s1"]!!
+            assertNull(pres.overlay(postResume.closedReason, attached = postResume.attached))
+            assertEquals(0, postResume.unackedReceipts)
+        } finally {
+            store.retire()
+            client.disconnect()
+            client.close()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun reconnectRestoreTransientFailureSurfacesErrorAllowsOneManualRetryAndGuardsReplacementController(): Unit = runBlocking {
+        val scope = testScope()
+        val attachCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val staleRestoreStarted = CompletableDeferred<Unit>()
+        val staleRestoreRelease = CompletableDeferred<Unit>()
+        val liveOverview = overviewWith(
+            "s1" to Session(
+                kind = SessionKind.Chat,
+                title = "Transient reconnect chat",
+                status = SessionStatus(status = Status.Idle, unread = false),
+                resumable = true,
+            ),
+        )
+        lateinit var host: FakeRunnerHost
+        host = FakeRunnerHost(
+            onClientMessage = { msg, reply ->
+                when (msg) {
+                    is ClientMessage.Attach -> when (attachCount.incrementAndGet()) {
+                        1 -> reply(
+                            HostMessage.Result(ResultMessage(msg.request.id, CompanionJson.parseToJsonElement("""{"resumed":false}"""))),
+                        )
+                        2 -> reply(
+                            HostMessage.Error(ErrorMessage(id = msg.request.id, code = ErrorCode.Failed, message = "Temporary reconnect failure")),
+                        )
+                        3 -> reply(
+                            HostMessage.Result(ResultMessage(msg.request.id, CompanionJson.parseToJsonElement("""{"resumed":false}"""))),
+                        )
+                        else -> {
+                            staleRestoreStarted.complete(Unit)
+                            scope.launch {
+                                staleRestoreRelease.await()
+                                host.activeServerSessions.lastOrNull()?.sendMessage(
+                                    HostMessage.Error(
+                                        ErrorMessage(id = msg.request.id, code = ErrorCode.Failed, message = "Stale restore failure"),
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                    else -> msg.requestId()?.let { id -> reply(HostMessage.Result(ResultMessage(id, JsonNull))) }
+                }
+            },
+        )
+        val (client, store) = connectHarness(scope, host)
+        val routes = listOf(RouteTarget.Direct(RouteKind.Lan, DirectEndpoint("192.168.1.42", 41920)))
+        val keys = pairKeysFor(host)
+        try {
+            client.connect(routes, keys).getOrThrow()
+            waitUntil { store.connectionState.value is HostConnectionState.Connected }
+            host.activeServerSessions.single().sendMessage(HostMessage.OverviewPush(liveOverview))
+            waitUntil { store.overview.value?.sessions?.containsKey("s1") == true }
+
+            val ctrl1 = store.openTerminal("s1")
+            ctrl1.viewport(Grid(44, 28, 9, 18))
+            ctrl1.attach()
+            waitUntil { store.terminals.value["s1"]?.attached == true }
+
+            // Reconnect #1: automatic restore hits transient ErrorCode.Failed -> surfaces error & unlocks one manual attach() retry!
+            client.disconnect()
+            waitUntil { store.terminals.value["s1"]?.attached == false }
+            client.connect(routes, keys).getOrThrow()
+            waitUntil { ctrl1.error.value == "Temporary reconnect failure" }
+            assertFalse(store.terminals.value["s1"]?.attached == true)
+            assertNull(store.terminals.value["s1"]?.closedReason)
+            assertNull(store.unavailableSessions.value["s1"])
+
+            ctrl1.attach()
+            waitUntil { store.terminals.value["s1"]?.attached == true && ctrl1.error.value == null }
+            assertEquals(3, attachCount.get())
+
+            // Reconnect #2: hold transient restore failure while releasing ctrl1 and mounting replacement ctrl2 -> ctrl2 must not receive stale error!
+            client.disconnect()
+            waitUntil { store.terminals.value["s1"]?.attached == false }
+            client.connect(routes, keys).getOrThrow()
+            staleRestoreStarted.await()
+            store.releaseTerminal("s1")
+            val ctrl2 = store.openTerminal("s1")
+            staleRestoreRelease.complete(Unit)
+            delay(60)
+            assertNull("Stale restore error must not clobber replacement controller", ctrl2.error.value)
+        } finally {
+            store.retire()
             client.disconnect()
             client.close()
             scope.cancel()
