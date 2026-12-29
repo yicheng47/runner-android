@@ -37,6 +37,7 @@ import com.wycstudios.runner.android.stores.HostStore
 import com.wycstudios.runner.android.stores.TerminalUnavailableKind
 import com.wycstudios.runner.android.testsupport.FakeRunnerHost
 import com.wycstudios.runner.android.ui.sessions.ResolvedStopOrResumeDispatch
+import com.wycstudios.runner.android.ui.sessions.SessionContextSheetTarget
 import com.wycstudios.runner.android.ui.sessions.SessionListItem
 import com.wycstudios.runner.android.ui.sessions.SessionsProjector
 import com.wycstudios.runner.android.ui.terminal.TerminalBannerAction
@@ -1000,9 +1001,9 @@ class TerminalSessionRecoveryTest {
             assertEquals(
                 ResolvedStopOrResumeDispatch.ResumeSession("s-nr-res"),
                 SessionsProjector.resolveStopOrResumeDispatch(
-                    store.overview.value,
-                    "tab:tab-s-nr-res",
-                    expectedResume = true,
+                    target = SessionContextSheetTarget.capture(store.fingerprint, nrRow),
+                    activeHostFingerprint = store.fingerprint,
+                    overview = store.overview.value,
                     unavailableSessions = store.unavailableSessions.value,
                 ),
             )
