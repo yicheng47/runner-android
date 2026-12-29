@@ -50,6 +50,12 @@ import java.util.concurrent.atomic.AtomicLong
 
 internal fun monotonicTimeMs(): Long = System.nanoTime() / 1_000_000L
 
+internal enum class OutboundWriteStatus {
+    Written,
+    Cancelled,
+    Failed,
+}
+
 private fun elapsedRttMs(sentAtMs: Long, receivedAtMs: Long): Int =
     (receivedAtMs - sentAtMs).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
 
@@ -217,6 +223,9 @@ class HostClient(
             val id: Long,
             val message: ClientMessage,
             val response: CompletableDeferred<Result<JsonElement>>,
+            val written: CompletableDeferred<OutboundWriteStatus>? = null,
+            val expectedConnectionId: Long? = null,
+            val shouldDispatch: (() -> Boolean)? = null,
         ) : ActorCmd()
 
         data class SendPing(
@@ -255,7 +264,15 @@ class HostClient(
         val relayAuth: Pair<String, Secret>? = null,
     )
 
-    private class OutboundMessage(val bytes: ByteArray, val ping: ActorCmd.SendPing? = null)
+    private class OutboundMessage(
+        val bytes: ByteArray,
+        val ping: ActorCmd.SendPing? = null,
+        val requestId: Long? = null,
+        val expectedConnectionId: Long? = null,
+        val shouldDispatch: (() -> Boolean)? = null,
+        val written: CompletableDeferred<OutboundWriteStatus>? = null,
+        val response: CompletableDeferred<Result<JsonElement>>? = null,
+    )
 
     private class ActorHandle(
         val commands: Channel<ActorCmd>,
@@ -485,16 +502,41 @@ class HostClient(
         return null
     }
 
-    internal fun enqueueRequest(build: (Long) -> ClientMessage): CompletableDeferred<Result<JsonElement>> {
+    internal fun enqueueRequest(build: (Long) -> ClientMessage): CompletableDeferred<Result<JsonElement>> =
+        enqueueRequest(written = null, expectedConnectionId = null, shouldDispatch = null, build = build)
+
+    internal fun enqueueRequest(
+        written: CompletableDeferred<OutboundWriteStatus>? = null,
+        expectedConnectionId: Long? = null,
+        shouldDispatch: (() -> Boolean)? = null,
+        build: (Long) -> ClientMessage,
+    ): CompletableDeferred<Result<JsonElement>> {
         val deferred = CompletableDeferred<Result<JsonElement>>()
+        if (shouldDispatch?.invoke() == false) {
+            written?.complete(OutboundWriteStatus.Cancelled)
+            deferred.complete(Result.failure(CancellationException("Request cancelled before dispatch.")))
+            return deferred
+        }
         val handle = synchronized(actorLock) { activeActor }
         if (handle == null) {
+            written?.complete(OutboundWriteStatus.Failed)
             deferred.complete(Result.failure(IllegalStateException("Host is not connected.")))
             return deferred
         }
         val id = nextRequestId.getAndIncrement()
         val msg = build(id)
-        if (!handle.commands.trySend(ActorCmd.SendRequest(id, msg, deferred)).isSuccess) {
+        if (!handle.commands.trySend(
+                ActorCmd.SendRequest(
+                    id = id,
+                    message = msg,
+                    response = deferred,
+                    written = written,
+                    expectedConnectionId = expectedConnectionId,
+                    shouldDispatch = shouldDispatch,
+                ),
+            ).isSuccess
+        ) {
+            written?.complete(OutboundWriteStatus.Failed)
             deferred.complete(Result.failure(IllegalStateException("Host is not connected.")))
         }
         return deferred
@@ -576,37 +618,70 @@ class HostClient(
             val pendingPings = LinkedHashMap<Long, ActorCmd.SendPing>()
             val outboundQueue = ArrayDeque<OutboundMessage>()
             var writingPing: ActorCmd.SendPing? = null
+            var writingAck: CompletableDeferred<OutboundWriteStatus>? = null
             val incomingMessages = ArrayDeque<HostMessage?>()
             var running = true
             var closingReason: ClosingReason? = null
             var terminalState: HostConnectionState = HostConnectionState.Disconnected
             var pendingReceipt: ReceiptToken? = null
 
+            fun cancelOutboundMessage(msg: OutboundMessage) {
+                if (msg.ping != null) {
+                    pendingPings.remove(msg.ping.id)
+                    return
+                }
+                msg.requestId?.let { reqId ->
+                    pendingRequests.remove(reqId)
+                    pendingDetachRequests.remove(reqId)
+                }
+                msg.written?.complete(OutboundWriteStatus.Cancelled)
+                msg.response?.complete(Result.failure(CancellationException("Request cancelled before dispatch.")))
+            }
+
+            fun isOutboundCancelled(msg: OutboundMessage): Boolean =
+                msg.ping?.response?.isCancelled == true ||
+                    (msg.expectedConnectionId != null && session.connectionId != msg.expectedConnectionId) ||
+                    msg.shouldDispatch?.invoke() == false
+
             suspend fun flushOutgoing() {
                 while (true) {
-                    if (!session.channel.sending() && outboundQueue.isNotEmpty()) {
-                        val next = outboundQueue.removeFirst()
-                        if (next.ping?.response?.isCancelled == true) {
-                            pendingPings.remove(next.ping.id)
-                            continue
-                        }
-                        session.channel.queueMessage(next.bytes)
-                        writingPing = next.ping
-                    }
-                    val frame = session.channel.nextFrame(clockMs()) ?: break
-                    // Credit records can precede a queued ping, and a ping can itself span a credit boundary.
-                    val ping = writingPing?.takeUnless { session.channel.sending() }
-                    if (ping != null) {
-                        writingPing = null
-                        ping.sentAtMs = monotonicMs()
-                    }
-                    if (!session.connection.send(frame)) {
+                    if (session.channel.sending() || session.channel.hasPendingCredit()) {
+                        val frame = session.channel.nextFrame(clockMs()) ?: break
+                        // Credit records can precede a queued ping, and a ping can itself span a credit boundary.
+                        val finishedMessage = !session.channel.sending()
+                        val ping = writingPing?.takeIf { finishedMessage }
                         if (ping != null) {
-                            pendingPings.remove(ping.id)
-                            ping.response.complete(Result.failure(IllegalStateException("Failed to send ping.")))
+                            writingPing = null
+                            ping.sentAtMs = monotonicMs()
                         }
-                        break
+                        val writtenAck = writingAck?.takeIf { finishedMessage }
+                        if (writtenAck != null) {
+                            writingAck = null
+                        }
+                        if (!session.connection.send(frame)) {
+                            writtenAck?.complete(OutboundWriteStatus.Failed)
+                            writingAck?.complete(OutboundWriteStatus.Failed)
+                            writingAck = null
+                            if (ping != null) {
+                                pendingPings.remove(ping.id)
+                                ping.response.complete(Result.failure(IllegalStateException("Failed to send ping.")))
+                            }
+                            break
+                        }
+                        writtenAck?.complete(OutboundWriteStatus.Written)
+                        continue
                     }
+
+                    // Recheck revocable guards and connection ID at the last cancellable point, including after credit waits.
+                    while (outboundQueue.isNotEmpty() && isOutboundCancelled(outboundQueue.first())) {
+                        cancelOutboundMessage(outboundQueue.removeFirst())
+                    }
+                    val next = outboundQueue.firstOrNull() ?: break
+                    if (!session.channel.canStartMessage(next.bytes.size)) break
+                    outboundQueue.removeFirst()
+                    session.channel.queueMessage(next.bytes)
+                    writingPing = next.ping
+                    writingAck = next.written
                 }
             }
 
@@ -681,6 +756,16 @@ class HostClient(
                 for ((_, p) in pendingPings) p.response.complete(Result.failure(err))
                 pendingPings.clear()
                 writingPing = null
+                writingAck?.complete(OutboundWriteStatus.Failed)
+                writingAck = null
+                for (msg in outboundQueue) {
+                    val status = if (msg.shouldDispatch?.invoke() == false) {
+                        OutboundWriteStatus.Cancelled
+                    } else {
+                        OutboundWriteStatus.Failed
+                    }
+                    msg.written?.complete(status)
+                }
                 outboundQueue.clear()
                 incomingMessages.clear()
             }
@@ -690,7 +775,17 @@ class HostClient(
                 while (true) {
                     val cmd = cmdChannel.tryReceive().getOrNull() ?: break
                     when (cmd) {
-                        is ActorCmd.SendRequest -> cmd.response.complete(Result.failure(err))
+                        is ActorCmd.SendRequest -> {
+                            val cancelled = cmd.shouldDispatch?.invoke() == false
+                            cmd.written?.complete(
+                                if (cancelled) OutboundWriteStatus.Cancelled else OutboundWriteStatus.Failed,
+                            )
+                            cmd.response.complete(
+                                Result.failure(
+                                    if (cancelled) CancellationException("Request cancelled before dispatch.") else err,
+                                ),
+                            )
+                        }
                         is ActorCmd.SendPing -> cmd.response.complete(Result.failure(err))
                         is ActorCmd.UpgradeSession -> {
                             closeSessionQuietly(cmd.session)
@@ -713,16 +808,35 @@ class HostClient(
                             when (val cmd = received.getOrNull()) {
                                 null -> running = false
                                 is ActorCmd.SendRequest -> {
+                                    if ((cmd.expectedConnectionId != null && session.connectionId != cmd.expectedConnectionId) ||
+                                        cmd.shouldDispatch?.invoke() == false
+                                    ) {
+                                        cmd.written?.complete(OutboundWriteStatus.Cancelled)
+                                        cmd.response.complete(
+                                            Result.failure(CancellationException("Request cancelled before dispatch.")),
+                                        )
+                                        return@onReceiveCatching
+                                    }
                                     pendingRequests[cmd.id] = cmd.response
                                     if (cmd.message is ClientMessage.Detach) {
                                         pendingDetachRequests[cmd.id] = cmd.message.request.session
                                     }
                                     try {
-                                        outboundQueue.addLast(OutboundMessage(ClientMessage.encodeToBytes(cmd.message)))
+                                        outboundQueue.addLast(
+                                            OutboundMessage(
+                                                bytes = ClientMessage.encodeToBytes(cmd.message),
+                                                requestId = cmd.id,
+                                                expectedConnectionId = cmd.expectedConnectionId,
+                                                shouldDispatch = cmd.shouldDispatch,
+                                                written = cmd.written,
+                                                response = cmd.response,
+                                            ),
+                                        )
                                         flushOutgoing()
                                     } catch (err: Throwable) {
                                         pendingRequests.remove(cmd.id)
                                         pendingDetachRequests.remove(cmd.id)
+                                        cmd.written?.complete(OutboundWriteStatus.Failed)
                                         cmd.response.complete(Result.failure(err))
                                     }
                                 }

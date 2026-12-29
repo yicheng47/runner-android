@@ -39,11 +39,18 @@ internal class TerminalEngine : AutoCloseable {
     private var handle = Ghostty.create().also { check(it != 0L) }
     private var snapshotInProgress = false
     private var applyTheme: (() -> Unit)? = null
+    private var gridCols = 80
+    private var gridRows = 24
+    private var gridCellWidth = 1
+    private var gridCellHeight = 1
+    private var resetGeneration = 0L
+    private var localViewportScrolled = false
 
     @Synchronized
     override fun close() {
         if (handle != 0L) Ghostty.free(handle)
         handle = 0
+        resetGeneration++
     }
 
     @Synchronized
@@ -78,12 +85,19 @@ internal class TerminalEngine : AutoCloseable {
             val fresh = Ghostty.create().also { check(it != 0L) }
             Ghostty.free(handle)
             handle = fresh
+            resetGeneration++
+            localViewportScrolled = false
             applyTheme?.invoke()
         }
-        check(Ghostty.resize(
-            handle, cols.coerceIn(1, 65535), rows.coerceIn(1, 65535),
-            width.coerceAtLeast(1), height.coerceAtLeast(1),
-        ))
+        val clampedCols = cols.coerceIn(1, 65535)
+        val clampedRows = rows.coerceIn(1, 65535)
+        val clampedWidth = width.coerceAtLeast(1)
+        val clampedHeight = height.coerceAtLeast(1)
+        check(Ghostty.resize(handle, clampedCols, clampedRows, clampedWidth, clampedHeight))
+        gridCols = clampedCols
+        gridRows = clampedRows
+        gridCellWidth = clampedWidth
+        gridCellHeight = clampedHeight
     }
 
     @Synchronized
@@ -121,7 +135,18 @@ internal class TerminalEngine : AutoCloseable {
 
     @Synchronized
     fun scroll(lines: Int) {
-        if (handle != 0L) Ghostty.scroll(handle, lines)
+        if (handle != 0L) {
+            Ghostty.scroll(handle, lines)
+            localViewportScrolled = lines != 0
+        }
+    }
+
+    @Synchronized
+    fun snapToBottomIfScrolled(): Boolean {
+        if (handle == 0L || !localViewportScrolled) return false
+        Ghostty.scroll(handle, 0)
+        localViewportScrolled = false
+        return true
     }
 
     @Synchronized
@@ -151,9 +176,143 @@ internal class TerminalEngine : AutoCloseable {
         Ghostty.mouse(handle, 1, false, col, row) + Ghostty.mouse(handle, 1, true, col, row)
 
     @Synchronized
-    fun wheel(up: Boolean, col: Float, row: Float): ByteArray? = when {
-        capturesMouse() -> Ghostty.mouse(handle, if (up) 4 else 5, false, col, row)
-        handle != 0L && Ghostty.alternate(handle) && mode(1007) -> key(if (up) TerminalKey.Up else TerminalKey.Down)
-        else -> null
+    fun wheel(up: Boolean, col: Float, row: Float): ByteArray? {
+        val ctx = resolveScrollContext(interactive = true, col = col, row = row) ?: return null
+        return if (up) ctx.upSequence else ctx.downSequence
+    }
+
+    @Synchronized
+    fun resolveScrollContext(interactive: Boolean, col: Float, row: Float): TerminalScrollContext? {
+        if (handle == 0L || snapshotInProgress) return null
+        val alternateScreen = Ghostty.alternate(handle)
+        val alternateScroll = mode(1007)
+        val mouseModeMask = mouseModeMaskLocked()
+        val hasMouseCapture = (mouseModeMask and MOUSE_CAPTURE_MASK) != 0
+        val mouseWheelActive = hasMouseCapture && Ghostty.mouse(handle, 4, false, 0f, 0f).isNotEmpty()
+
+        if (!interactive) {
+            return TerminalScrollContext(
+                destination = TerminalScrollDestination.LocalHistory,
+                interactive = false,
+                cols = gridCols,
+                rows = gridRows,
+                cellWidth = gridCellWidth,
+                cellHeight = gridCellHeight,
+                alternateScreen = alternateScreen,
+                alternateScroll = alternateScroll,
+                mouseModeMask = mouseModeMask,
+                resetGeneration = resetGeneration,
+                lockedCol = col,
+                lockedRow = row,
+            )
+        }
+
+        if (mouseWheelActive) {
+            val up = Ghostty.mouse(handle, 4, false, col, row)
+            val down = Ghostty.mouse(handle, 5, false, col, row)
+            if (up.isEmpty() || down.isEmpty()) return null
+            return TerminalScrollContext(
+                destination = TerminalScrollDestination.MouseWheel,
+                interactive = true,
+                cols = gridCols,
+                rows = gridRows,
+                cellWidth = gridCellWidth,
+                cellHeight = gridCellHeight,
+                alternateScreen = alternateScreen,
+                alternateScroll = alternateScroll,
+                mouseModeMask = mouseModeMask,
+                resetGeneration = resetGeneration,
+                lockedCol = col,
+                lockedRow = row,
+                upSequence = up,
+                downSequence = down,
+            )
+        }
+
+        if (alternateScreen && alternateScroll) {
+            val up = key(TerminalKey.Up)
+            val down = key(TerminalKey.Down)
+            if (up.isEmpty() || down.isEmpty()) return null
+            return TerminalScrollContext(
+                destination = TerminalScrollDestination.AlternateCursorKeys,
+                interactive = true,
+                cols = gridCols,
+                rows = gridRows,
+                cellWidth = gridCellWidth,
+                cellHeight = gridCellHeight,
+                alternateScreen = true,
+                alternateScroll = true,
+                mouseModeMask = mouseModeMask,
+                resetGeneration = resetGeneration,
+                lockedCol = col,
+                lockedRow = row,
+                upSequence = up,
+                downSequence = down,
+            )
+        }
+
+        return TerminalScrollContext(
+            destination = TerminalScrollDestination.LocalHistory,
+            interactive = true,
+            cols = gridCols,
+            rows = gridRows,
+            cellWidth = gridCellWidth,
+            cellHeight = gridCellHeight,
+            alternateScreen = alternateScreen,
+            alternateScroll = alternateScroll,
+            mouseModeMask = mouseModeMask,
+            resetGeneration = resetGeneration,
+            lockedCol = col,
+            lockedRow = row,
+        )
+    }
+
+    @Synchronized
+    fun matchesScrollContext(locked: TerminalScrollContext, interactive: Boolean): Boolean {
+        val current = resolveScrollContext(interactive, locked.lockedCol, locked.lockedRow) ?: return false
+        return locked.matchesEnvironment(current)
+    }
+
+    @Synchronized
+    fun scrollStateSignature(): Long {
+        if (handle == 0L) return -1L
+        val alternateScreen = Ghostty.alternate(handle)
+        val alternateScroll = mode(1007)
+        val mouseMask = mouseModeMaskLocked()
+        val hasMouseCapture = (mouseMask and MOUSE_CAPTURE_MASK) != 0
+        val probe = if (hasMouseCapture) Ghostty.mouse(handle, 4, false, 0f, 0f) else null
+        val mouseWheelActive = probe != null && probe.isNotEmpty()
+        val mouseProbeHash = if (mouseWheelActive) probe.contentHashCode() else 0
+        val includeCursorKeys = !mouseWheelActive && alternateScreen && alternateScroll
+        val cursorKeysBit = if (includeCursorKeys && mode(1)) 1 else 0
+        var sig = 17L
+        sig = 31L * sig + gridCols
+        sig = 31L * sig + gridRows
+        sig = 31L * sig + gridCellWidth
+        sig = 31L * sig + gridCellHeight
+        sig = 31L * sig + resetGeneration
+        sig = 31L * sig + (if (alternateScreen) 1 else 0)
+        sig = 31L * sig + (if (alternateScroll) 1 else 0)
+        sig = 31L * sig + cursorKeysBit
+        sig = 31L * sig + mouseMask
+        sig = 31L * sig + mouseProbeHash
+        return sig
+    }
+
+    private fun mouseModeMaskLocked(): Int {
+        var mask = 0
+        if (Ghostty.mode(handle, 9)) mask = mask or (1 shl 0)
+        if (Ghostty.mode(handle, 1000)) mask = mask or (1 shl 1)
+        if (Ghostty.mode(handle, 1002)) mask = mask or (1 shl 2)
+        if (Ghostty.mode(handle, 1003)) mask = mask or (1 shl 3)
+        if (Ghostty.mode(handle, 1005)) mask = mask or (1 shl 4)
+        if (Ghostty.mode(handle, 1006)) mask = mask or (1 shl 5)
+        if (Ghostty.mode(handle, 1015)) mask = mask or (1 shl 6)
+        if (Ghostty.mode(handle, 1016)) mask = mask or (1 shl 7)
+        return mask
+    }
+
+    private companion object {
+        const val MOUSE_CAPTURE_MASK = (1 shl 0) or (1 shl 1) or (1 shl 2) or (1 shl 3)
     }
 }

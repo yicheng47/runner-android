@@ -37,6 +37,17 @@ class Records(
     val queuedBytes: Int
         get() = outgoingBytes?.let { it.size - outgoingOffset } ?: 0
 
+    fun hasPendingCredit(): Boolean =
+        owed > 0 && (owed >= CREDIT_THRESHOLD || owedCost >= CREDIT_THRESHOLD)
+
+    fun canStartMessage(messageSize: Int): Boolean {
+        if (outgoingBytes != null) return false
+        if (messageSize > 0 && sendCredit == 0) return false
+        val n = minOf(messageSize, MAX_RECORD_BODY, sendCredit)
+        val cost = n + 1 + 16 + 1 + 64
+        return inFlightCost + cost <= MAX_IN_FLIGHT
+    }
+
     fun queue(bytes: ByteArray) {
         if (bytes.size > MAX_MESSAGE_SIZE || outgoingBytes != null) {
             throw ChannelException(ChannelReject.BadHandshake)

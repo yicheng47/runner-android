@@ -321,6 +321,7 @@ internal fun TerminalPaneBody(
     val clipboard = remember { context.getSystemService<ClipboardManager>() }
     val view = remember(controller) { TerminalView(context, controller) }
     LaunchedEffect(view) { controller.revision.collect { view.refresh() } }
+    LaunchedEffect(view) { controller.scrollCancellation.collect { view.onControllerScrollCancelled(it) } }
     DisposableEffect(view) {
         onDispose { view.keyboard(false) }
     }
