@@ -83,22 +83,35 @@ Draft three channel posts grounded strictly in the published bilingual GitHub Re
 
 ### WeChat / linux.do (`wechat-linuxdo.md`)
 
-Use plain text inside a `text` fence with no `#` headings, no `**bold**`, and no Markdown links:
+Follow the shared rules in `~/repos/yicheng47/social/runner/releases/README.md#wechat-user-group-release-note-rules`. Use plain text inside a `text` fence with no `#` headings, no `**bold**`, and no Markdown links:
+
+- **State what updated, not how it behaves.** Keep each bullet to one short phrase (roughly 10–30 Chinese characters, scannable at a glance on a phone). Do not write `标题：一大段行为说明……`, UI walkthroughs, animations, edge cases, fallback behavior, or internal mechanics; leave those in the GitHub Release notes linked at the bottom.
+- **Merge minor items and omit QA matrices.** Group related fixes into one concise line, and leave emulator/physical-device validation scope in the GitHub Release notes and Discord rather than the WeChat message. Only add a brief note in the opening if a feature depends on a newer desktop Runner version.
+
+Before / after:
+
+- Too long: `1. 切换电脑更顺滑：点击即切换目标并以平滑动画收起列表、主机顺序稳定不跳动，消除旧主机「已离线」闪烁与「正在重新连接…」横幅抖动，连上即测 RTT、延迟加载小队/角色目录、局域网/Tailscale 直连优先起拨，并按主机重置滚动位置和筛选`
+- Target: `1. 优化多电脑切换流畅度与直连起拨速度`
+
+Example:
 
 ```text
-【Runner Android <version> 发布】
-v0.1.1 及以上用户可直接在应用内「设置 → 关于」检查、校验并更新，已配对的电脑、密钥和设置都会保留。
+【Runner Android 0.1.2 发布】
+v0.1.1 及以上可在「设置 → 关于」直接更新，已配对的电脑和设置都会保留。搭配桌面端 Runner 0.22.3 可完整体验新版任务交互。
 
 ✨ 新功能
-1. ……
+1. 新增完整简体中文界面与应用内语言切换
+2. 任务动态支持展示目标、回答备注，以及提问忽略/重新打开与顶部待处理栏
+3. 新增「设置 → 隐私」与可关闭的匿名活跃计数
 
 🛠 改进与修复
-1. ……
-
-<一句如实的验证范围说明>
+1. 优化多电脑切换流畅度与直连起拨速度
+2. 优化终端控制权释放时机，新增终端视口上下留白
+3. 修复终端按键栏对齐与点击画布误弹键盘的问题
+4. 修复 6 位 PIN 重新配对产生重复设备的问题
 
 完整更新说明与签名 APK 下载：
-https://github.com/yicheng47/runner-android/releases/tag/v<version>
+https://github.com/yicheng47/runner-android/releases/tag/v0.1.2
 
 有问题欢迎在群里反馈 🙏
 ```
