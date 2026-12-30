@@ -36,10 +36,10 @@ import com.wycstudios.runner.android.services.keystore.PairedHostKeys
 import com.wycstudios.runner.android.stores.HostStore
 import com.wycstudios.runner.android.stores.TerminalUnavailableKind
 import com.wycstudios.runner.android.testsupport.FakeRunnerHost
-import com.wycstudios.runner.android.ui.sessions.ResolvedStopOrResumeDispatch
-import com.wycstudios.runner.android.ui.sessions.SessionContextSheetTarget
 import com.wycstudios.runner.android.ui.sessions.SessionListItem
-import com.wycstudios.runner.android.ui.sessions.SessionsProjector
+import com.wycstudios.runner.android.ui.sessions.SessionRowAction
+import com.wycstudios.runner.android.ui.sessions.SessionRowActions
+import com.wycstudios.runner.android.ui.sessions.ValidatedWireAction
 import com.wycstudios.runner.android.ui.terminal.TerminalBannerAction
 import com.wycstudios.runner.android.ui.terminal.TerminalOverlay
 import com.wycstudios.runner.android.ui.terminal.TerminalPresentation
@@ -990,20 +990,40 @@ class TerminalSessionRecoveryTest {
                     store.unavailableSessions.value["s-nr-res"] == TerminalUnavailableKind.NotRunning &&
                     nrCtrl1.error.value == "Overview offline"
             }
-            val nrRow = SessionsProjector.resolveItem(
-                store.overview.value,
+            val allFeatures = setOf("rename", "pin", "move", "stop", "resume", "archive", "close")
+            val nrRow = SessionRowActions.resolveLiveItem(
                 "tab:tab-s-nr-res",
+                store.overview.value,
                 store.unavailableSessions.value,
             ) as SessionListItem.TabRow
             assertTrue(nrRow.isStoppedForAction)
             assertTrue(nrRow.canStopOrResume)
             assertEquals(Status.Error, nrRow.status)
             assertEquals(
-                ResolvedStopOrResumeDispatch.ResumeSession("s-nr-res"),
-                SessionsProjector.resolveStopOrResumeDispatch(
-                    target = SessionContextSheetTarget.capture(store.fingerprint, nrRow),
+                listOf(
+                    SessionRowAction.Rename,
+                    SessionRowAction.Pin,
+                    SessionRowAction.MoveToProject,
+                    SessionRowAction.Resume,
+                    SessionRowAction.ArchiveChat,
+                ),
+                SessionRowActions.resolveActions(
+                    item = nrRow,
+                    overview = store.overview.value,
+                    features = allFeatures,
+                    online = true,
+                    unavailableSessions = store.unavailableSessions.value,
+                ),
+            )
+            assertEquals(
+                ValidatedWireAction.ResumeSession("s-nr-res"),
+                SessionRowActions.validateDirectAction(
+                    pinned = SessionRowActions.pinTarget(store.fingerprint, nrRow),
+                    action = SessionRowAction.Resume,
                     activeHostFingerprint = store.fingerprint,
                     overview = store.overview.value,
+                    features = allFeatures,
+                    online = true,
                     unavailableSessions = store.unavailableSessions.value,
                 ),
             )
@@ -1028,9 +1048,9 @@ class TerminalSessionRecoveryTest {
                     store.terminals.value["s-nr-res"]?.closedReason == null &&
                     store.canAttachTerminal("s-nr-res")
             }
-            val recoveredRow = SessionsProjector.resolveItem(
-                store.overview.value,
+            val recoveredRow = SessionRowActions.resolveLiveItem(
                 "tab:tab-s-nr-res",
+                store.overview.value,
                 store.unavailableSessions.value,
             ) as SessionListItem.TabRow
             assertFalse(recoveredRow.isStoppedForAction)
@@ -1057,12 +1077,22 @@ class TerminalSessionRecoveryTest {
             nfCtrl.viewport(Grid(44, 28, 9, 18))
             nfCtrl.attach()
             waitUntil { store.unavailableSessions.value["s-nf"] == TerminalUnavailableKind.NotFound }
-            val nfRow = SessionsProjector.resolveItem(
-                store.overview.value,
+            val nfRow = SessionRowActions.resolveLiveItem(
                 "tab:tab-s-nf",
+                store.overview.value,
                 store.unavailableSessions.value,
             ) as SessionListItem.TabRow
             assertFalse(nfRow.canStopOrResume)
+            assertEquals(
+                listOf(SessionRowAction.Rename, SessionRowAction.Pin, SessionRowAction.MoveToProject),
+                SessionRowActions.resolveActions(
+                    item = nfRow,
+                    overview = store.overview.value,
+                    features = allFeatures,
+                    online = true,
+                    unavailableSessions = store.unavailableSessions.value,
+                ),
+            )
             assertTrue(store.resumeSession("s-nf").isFailure)
             store.releaseTerminal("s-nf")
             val nfCtrl2 = store.openTerminal("s-nf")
@@ -1076,12 +1106,27 @@ class TerminalSessionRecoveryTest {
             nonResCtrl.viewport(Grid(44, 28, 9, 18))
             nonResCtrl.attach()
             waitUntil { store.unavailableSessions.value["s-nr-nonres"] == TerminalUnavailableKind.NotRunning }
-            val nonResRow = SessionsProjector.resolveItem(
-                store.overview.value,
+            val nonResRow = SessionRowActions.resolveLiveItem(
                 "tab:tab-s-nr-nonres",
+                store.overview.value,
                 store.unavailableSessions.value,
             ) as SessionListItem.TabRow
             assertFalse(nonResRow.canStopOrResume)
+            assertEquals(
+                listOf(
+                    SessionRowAction.Rename,
+                    SessionRowAction.Pin,
+                    SessionRowAction.MoveToProject,
+                    SessionRowAction.ArchiveChat,
+                ),
+                SessionRowActions.resolveActions(
+                    item = nonResRow,
+                    overview = store.overview.value,
+                    features = allFeatures,
+                    online = true,
+                    unavailableSessions = store.unavailableSessions.value,
+                ),
+            )
 
             // 5. Unchanged stale Idle refresh (and mere unread flip) stays loop-free across reopen until explicit Resume!
             failOverview.set(false)

@@ -833,19 +833,35 @@ class SessionsProjectionTest {
         assertTrue(errNonRes.isStoppedForAction)
         assertFalse(errNonRes.canStopOrResume)
 
-        // Ended and crashed shells hide Stop/Resume.
+        val allFeatures = setOf("rename", "pin", "move", "stop", "resume", "archive", "close", "stopMission", "resumeMission")
+
+        // Ended and crashed shells hide Stop/Resume and offer only tab actions + Close terminal.
         for (shellKey in listOf("tab:t-shell-stopped", "tab:t-shell-err-open", "tab:t-shell-err-ack")) {
             val shellRow = byKey[shellKey] as SessionListItem.TabRow
-            assertTrue(shellRow.isStoppedForAction)
             assertFalse(shellRow.canStopOrResume)
+            assertEquals(
+                listOf(
+                    SessionRowAction.Rename,
+                    SessionRowAction.Pin,
+                    SessionRowAction.MoveToProject,
+                    SessionRowAction.CloseTerminal,
+                ),
+                SessionRowActions.resolveActions(shellRow, ov, allFeatures, online = true),
+            )
         }
 
-        // Split tab with acknowledged Error primary pane and live Idle sibling keeps Error badge and Resume on primary pane.
+        // Split tab with acknowledged Error pane and live Idle sibling keeps Error badge visually and stays tab-only (never acquires primary-session actions).
         val splitRow = byKey["tab:t-split"] as SessionListItem.TabRow
         assertEquals(Status.Error, splitRow.status)
         assertEquals(Status.Error, splitRow.primarySessionStatus)
-        assertTrue(splitRow.isStoppedForAction)
-        assertTrue(splitRow.canStopOrResume)
+        assertTrue(splitRow.isSplit)
+        assertNull(splitRow.singleSessionId)
+        assertFalse(splitRow.isStoppedForAction)
+        assertFalse(splitRow.canStopOrResume)
+        assertEquals(
+            listOf(SessionRowAction.Rename, SessionRowAction.Pin, SessionRowAction.MoveToProject),
+            SessionRowActions.resolveActions(splitRow, ov, allFeatures, online = true),
+        )
 
         // All-crashed mission with phase=Ended keeps Error visible and treats mission as stopped (Resume mission).
         val crashedMission = byKey["mission:m-all-crashed"] as SessionListItem.MissionRow
@@ -876,9 +892,10 @@ class SessionsProjectionTest {
     }
 
     @Test
-    fun contextSheetDismissesAndRejectsOnActionOrPrimarySessionOrHostChange() {
+    fun integratedRowActionSheetDismissesAndRejectsOnActionOrIdentityOrHostChange() {
         val hostA = "host-a"
         val hostB = "host-b"
+        val allFeatures = setOf("rename", "pin", "move", "stop", "resume", "archive", "close", "stopMission", "resumeMission")
         val projects = listOf(Project("p-main", "runner"))
         val liveA = Session(
             kind = SessionKind.Chat,
@@ -912,13 +929,14 @@ class SessionsProjectionTest {
             ),
             shells = emptyList(),
         )
-        val tabSplitBA = tabSplitAB.copy(
-            panes = Pane.Split(
-                com.wycstudios.runner.android.models.companion.SplitDirection.Row,
-                listOf(0.5, 0.5),
-                Pane.Leaf("sB"),
-                Pane.Leaf("sA"),
-            ),
+        val tabFiles = Tab(
+            "t-files",
+            "p-main",
+            "Files tab",
+            pinned = false,
+            panes = Pane.Leaf("sA"),
+            shells = emptyList(),
+            hasLocalFiles = true,
         )
         val mission = Mission(
             id = "m1",
@@ -934,20 +952,20 @@ class SessionsProjectionTest {
         )
         val liveOverview = Overview(
             projects = projects,
-            tabs = listOf(tabSingle, tabSplitAB),
+            tabs = listOf(tabSingle, tabSplitAB, tabFiles),
             missions = listOf(mission),
             sessions = mapOf("sA" to liveA, "sB" to liveB, "s-agent" to liveMissionAgent),
         )
 
-        // 1. Live chat starts stoppable on original host/tab/primary/action.
-        val liveRow = SessionsProjector.resolveItem(liveOverview, "tab:t1") as SessionListItem.TabRow
-        val liveTarget = SessionContextSheetTarget.capture(hostA, liveRow)
-        assertEquals("sA", liveTarget.primarySessionId)
-        assertEquals(SessionRunSheetAction.Stop, liveTarget.runAction)
-        assertNotNull(SessionsProjector.resolveContextSheetTarget(liveTarget, hostA, liveOverview))
+        // 1. Live single chat starts stoppable on original host/tab/session/action.
+        val liveRow = SessionRowActions.resolveLiveItem("tab:t1", liveOverview) as SessionListItem.TabRow
+        val livePin = SessionRowActions.pinTarget(hostA, liveRow)
+        assertEquals("sA", livePin.expectedSingleSessionId)
+        assertEquals(SessionRowAction.Stop, livePin.expectedRunAction)
+        assertNotNull(SessionRowActions.resolvePinnedItem(livePin, hostA, liveOverview))
         assertEquals(
-            ResolvedStopOrResumeDispatch.StopSession("sA"),
-            SessionsProjector.resolveStopOrResumeDispatch(liveTarget, hostA, liveOverview),
+            ValidatedWireAction.StopSession("sA"),
+            SessionRowActions.validateDirectAction(livePin, SessionRowAction.Stop, hostA, liveOverview, allFeatures, online = true),
         )
 
         // 2. Exit while sheet is open (Stop -> Resume): sheet dismisses and stale Stop tap is rejected; reopening offers Resume.
@@ -956,126 +974,144 @@ class SessionsProjectionTest {
                 "sA" to liveA.copy(status = SessionStatus(status = Status.Error, unread = false))
             ),
         )
-        assertNull(SessionsProjector.resolveContextSheetTarget(liveTarget, hostA, crashedOverview))
-        assertEquals(
-            ResolvedStopOrResumeDispatch.Rejected,
-            SessionsProjector.resolveStopOrResumeDispatch(liveTarget, hostA, crashedOverview),
+        assertNull(SessionRowActions.resolvePinnedItem(livePin, hostA, crashedOverview))
+        assertNull(
+            SessionRowActions.validateDirectAction(livePin, SessionRowAction.Stop, hostA, crashedOverview, allFeatures, online = true),
         )
-        val reopenedCrashedRow = SessionsProjector.resolveItem(crashedOverview, "tab:t1") as SessionListItem.TabRow
-        val crashedTarget = SessionContextSheetTarget.capture(hostA, reopenedCrashedRow)
-        assertEquals(SessionRunSheetAction.Resume, crashedTarget.runAction)
+        val reopenedCrashedRow = SessionRowActions.resolveLiveItem("tab:t1", crashedOverview) as SessionListItem.TabRow
+        val crashedPin = SessionRowActions.pinTarget(hostA, reopenedCrashedRow)
+        assertEquals(SessionRowAction.Resume, crashedPin.expectedRunAction)
         assertEquals(
-            ResolvedStopOrResumeDispatch.ResumeSession("sA"),
-            SessionsProjector.resolveStopOrResumeDispatch(crashedTarget, hostA, crashedOverview),
+            ValidatedWireAction.ResumeSession("sA"),
+            SessionRowActions.validateDirectAction(crashedPin, SessionRowAction.Resume, hostA, crashedOverview, allFeatures, online = true),
         )
 
         // 3. External resume while crashed sheet is open (Resume -> Stop): dismisses and rejects stale Resume tap.
-        assertNull(SessionsProjector.resolveContextSheetTarget(crashedTarget, hostA, liveOverview))
-        assertEquals(
-            ResolvedStopOrResumeDispatch.Rejected,
-            SessionsProjector.resolveStopOrResumeDispatch(crashedTarget, hostA, liveOverview),
+        assertNull(SessionRowActions.resolvePinnedItem(crashedPin, hostA, liveOverview))
+        assertNull(
+            SessionRowActions.validateDirectAction(crashedPin, SessionRowAction.Resume, hostA, liveOverview, allFeatures, online = true),
         )
 
-        // 4. Split tab primary A -> B with UNCHANGED Stop action: dismisses and never dispatches StopSession(B).
-        val splitLiveRow = SessionsProjector.resolveItem(liveOverview, "tab:t-split") as SessionListItem.TabRow
-        val splitLiveTargetA = SessionContextSheetTarget.capture(hostA, splitLiveRow)
-        assertEquals("sA", splitLiveTargetA.primarySessionId)
-        assertEquals(SessionRunSheetAction.Stop, splitLiveTargetA.runAction)
-        val reorderedLiveOverview = liveOverview.copy(tabs = listOf(tabSingle, tabSplitBA))
-        assertNull(SessionsProjector.resolveContextSheetTarget(splitLiveTargetA, hostA, reorderedLiveOverview))
-        assertEquals(
-            ResolvedStopOrResumeDispatch.Rejected,
-            SessionsProjector.resolveStopOrResumeDispatch(splitLiveTargetA, hostA, reorderedLiveOverview),
-        )
-
-        // 5. Split tab primary A -> B with UNCHANGED Resume action (both resumable errors): dismisses and never dispatches ResumeSession(B).
+        // 4. Split and Files tabs stay tab-only even after pane crashes (never acquire Stop, Resume, ArchiveChat, or CloseTerminal).
         val bothCrashedOverview = liveOverview.copy(
             sessions = liveOverview.sessions + mapOf(
                 "sA" to liveA.copy(status = SessionStatus(status = Status.Error, unread = false)),
                 "sB" to liveB.copy(status = SessionStatus(status = Status.Error, unread = false)),
             ),
         )
-        val splitCrashedRow = SessionsProjector.resolveItem(bothCrashedOverview, "tab:t-split") as SessionListItem.TabRow
-        val splitCrashedTargetA = SessionContextSheetTarget.capture(hostA, splitCrashedRow)
-        assertEquals("sA", splitCrashedTargetA.primarySessionId)
-        assertEquals(SessionRunSheetAction.Resume, splitCrashedTargetA.runAction)
-        val reorderedCrashedOverview = bothCrashedOverview.copy(tabs = listOf(tabSingle, tabSplitBA))
-        assertNull(SessionsProjector.resolveContextSheetTarget(splitCrashedTargetA, hostA, reorderedCrashedOverview))
-        assertEquals(
-            ResolvedStopOrResumeDispatch.Rejected,
-            SessionsProjector.resolveStopOrResumeDispatch(splitCrashedTargetA, hostA, reorderedCrashedOverview),
-        )
+        for (tabKey in listOf("tab:t-split", "tab:t-files")) {
+            val row = SessionRowActions.resolveLiveItem(tabKey, bothCrashedOverview) as SessionListItem.TabRow
+            assertTrue(row.isSplit)
+            assertNull(row.singleSessionId)
+            assertEquals(
+                listOf(SessionRowAction.Rename, SessionRowAction.Pin, SessionRowAction.MoveToProject),
+                SessionRowActions.resolveActions(row, bothCrashedOverview, allFeatures, online = true),
+            )
+            val pin = SessionRowActions.pinTarget(hostA, row)
+            assertNull(
+                SessionRowActions.validateDirectAction(pin, SessionRowAction.Resume, hostA, bothCrashedOverview, allFeatures, online = true),
+            )
+            assertNull(
+                SessionRowActions.buildConfirmation(row, SessionRowAction.ArchiveChat, hostA, "Host A", bothCrashedOverview, allFeatures, online = true),
+            )
+        }
 
-        // 6. Persisted NotRunning vs NotFound overrides stale Working overview: Stop sheet dismisses/rejects; reopened NotRunning dispatches Resume; NotFound hides Stop/Resume.
+        // 5. Persisted NotRunning vs NotFound overrides stale Working overview in Sessions actions & dismissal.
         val notRunningMap = mapOf("sA" to TerminalUnavailableKind.NotRunning)
-        assertNull(SessionsProjector.resolveContextSheetTarget(liveTarget, hostA, liveOverview, notRunningMap))
-        assertEquals(
-            ResolvedStopOrResumeDispatch.Rejected,
-            SessionsProjector.resolveStopOrResumeDispatch(liveTarget, hostA, liveOverview, notRunningMap),
-        )
-        val reopenedNotRunningRow = SessionsProjector.resolveItem(liveOverview, "tab:t1", notRunningMap) as SessionListItem.TabRow
-        assertEquals(Status.Error, reopenedNotRunningRow.status)
-        assertEquals(SessionRunSheetAction.Resume, reopenedNotRunningRow.runSheetAction())
-        assertEquals(
-            ResolvedStopOrResumeDispatch.ResumeSession("sA"),
-            SessionsProjector.resolveStopOrResumeDispatch(
-                SessionContextSheetTarget.capture(hostA, reopenedNotRunningRow),
+        assertNull(SessionRowActions.resolvePinnedItem(livePin, hostA, liveOverview, notRunningMap))
+        assertNull(
+            SessionRowActions.validateDirectAction(
+                livePin,
+                SessionRowAction.Stop,
                 hostA,
                 liveOverview,
-                notRunningMap,
+                allFeatures,
+                online = true,
+                unavailableSessions = notRunningMap,
+            ),
+        )
+        val reopenedNotRunningRow = SessionRowActions.resolveLiveItem("tab:t1", liveOverview, notRunningMap) as SessionListItem.TabRow
+        assertEquals(Status.Error, reopenedNotRunningRow.status)
+        assertEquals(
+            ValidatedWireAction.ResumeSession("sA"),
+            SessionRowActions.validateDirectAction(
+                SessionRowActions.pinTarget(hostA, reopenedNotRunningRow),
+                SessionRowAction.Resume,
+                hostA,
+                liveOverview,
+                allFeatures,
+                online = true,
+                unavailableSessions = notRunningMap,
             ),
         )
 
         val notFoundMap = mapOf("sA" to TerminalUnavailableKind.NotFound)
-        val notFoundRow = SessionsProjector.resolveItem(liveOverview, "tab:t1", notFoundMap) as SessionListItem.TabRow
-        assertEquals(SessionRunSheetAction.None, notFoundRow.runSheetAction())
+        val notFoundRow = SessionRowActions.resolveLiveItem("tab:t1", liveOverview, notFoundMap) as SessionListItem.TabRow
         assertFalse(notFoundRow.canStopOrResume)
         assertEquals(
-            ResolvedStopOrResumeDispatch.Rejected,
-            SessionsProjector.resolveStopOrResumeDispatch(
-                SessionContextSheetTarget.capture(hostA, notFoundRow),
+            listOf(SessionRowAction.Rename, SessionRowAction.Pin, SessionRowAction.MoveToProject),
+            SessionRowActions.resolveActions(notFoundRow, liveOverview, allFeatures, online = true, unavailableSessions = notFoundMap),
+        )
+        assertNull(
+            SessionRowActions.validateDirectAction(
+                SessionRowActions.pinTarget(hostA, notFoundRow),
+                SessionRowAction.Resume,
                 hostA,
                 liveOverview,
-                notFoundMap,
+                allFeatures,
+                online = true,
+                unavailableSessions = notFoundMap,
             ),
         )
 
-        // 7. Non-resumable crash (Stop -> None), host switch (hostA -> hostB), and tab removal all dismiss and reject dispatch.
+        // 6. Non-resumable crash (Stop -> None), host switch (hostA -> hostB), session swap, and tab removal all dismiss and reject dispatch.
         val nonResCrashed = crashedOverview.copy(
             sessions = crashedOverview.sessions + (
                 "sA" to liveA.copy(status = SessionStatus(status = Status.Error, unread = false), resumable = false)
             ),
         )
-        assertNull(SessionsProjector.resolveContextSheetTarget(liveTarget, hostA, nonResCrashed))
-        assertNull(SessionsProjector.resolveContextSheetTarget(liveTarget, hostB, liveOverview))
-        assertEquals(
-            ResolvedStopOrResumeDispatch.Rejected,
-            SessionsProjector.resolveStopOrResumeDispatch(liveTarget, hostB, liveOverview),
+        assertNull(SessionRowActions.resolvePinnedItem(livePin, hostA, nonResCrashed))
+        assertNull(SessionRowActions.resolvePinnedItem(livePin, hostB, liveOverview))
+        assertNull(
+            SessionRowActions.validateDirectAction(livePin, SessionRowAction.Stop, hostB, liveOverview, allFeatures, online = true),
         )
-        val removedTabOverview = liveOverview.copy(tabs = listOf(tabSplitAB))
-        assertNull(SessionsProjector.resolveContextSheetTarget(liveTarget, hostA, removedTabOverview))
-        assertEquals(
-            ResolvedStopOrResumeDispatch.Rejected,
-            SessionsProjector.resolveStopOrResumeDispatch(liveTarget, hostA, removedTabOverview),
+        val swappedSessionOverview = liveOverview.copy(
+            tabs = liveOverview.tabs.map { if (it.id == "t1") it.copy(panes = Pane.Leaf("sB")) else it },
         )
+        assertNull(SessionRowActions.resolvePinnedItem(livePin, hostA, swappedSessionOverview))
+        assertNull(
+            SessionRowActions.validateDirectAction(livePin, SessionRowAction.Stop, hostA, swappedSessionOverview, allFeatures, online = true),
+        )
+        val removedTabOverview = liveOverview.copy(tabs = listOf(tabSplitAB, tabFiles))
+        assertNull(SessionRowActions.resolvePinnedItem(livePin, hostA, removedTabOverview))
 
-        // 8. Mission row live -> all members NotRunning dismisses original Stop sheet; reopened offers ResumeMission.
-        val liveMissionRow = SessionsProjector.resolveItem(liveOverview, "mission:m1") as SessionListItem.MissionRow
-        val liveMissionTarget = SessionContextSheetTarget.capture(hostA, liveMissionRow)
+        // 7. Mission row live -> all members NotRunning dismisses original Stop sheet; reopened offers ResumeMission.
+        val liveMissionRow = SessionRowActions.resolveLiveItem("mission:m1", liveOverview) as SessionListItem.MissionRow
+        val liveMissionPin = SessionRowActions.pinTarget(hostA, liveMissionRow)
         val missionUnavailable = mapOf("s-agent" to TerminalUnavailableKind.NotRunning)
-        assertNull(SessionsProjector.resolveContextSheetTarget(liveMissionTarget, hostA, liveOverview, missionUnavailable))
-        assertEquals(
-            ResolvedStopOrResumeDispatch.Rejected,
-            SessionsProjector.resolveStopOrResumeDispatch(liveMissionTarget, hostA, liveOverview, missionUnavailable),
-        )
-        val reopenedMissionRow = SessionsProjector.resolveItem(liveOverview, "mission:m1", missionUnavailable) as SessionListItem.MissionRow
-        assertEquals(
-            ResolvedStopOrResumeDispatch.ResumeMission("m1"),
-            SessionsProjector.resolveStopOrResumeDispatch(
-                SessionContextSheetTarget.capture(hostA, reopenedMissionRow),
+        assertNull(SessionRowActions.resolvePinnedItem(liveMissionPin, hostA, liveOverview, missionUnavailable))
+        assertNull(
+            SessionRowActions.validateDirectAction(
+                liveMissionPin,
+                SessionRowAction.Stop,
                 hostA,
                 liveOverview,
-                missionUnavailable,
+                allFeatures,
+                online = true,
+                unavailableSessions = missionUnavailable,
+            ),
+        )
+        val reopenedMissionRow = SessionRowActions.resolveLiveItem("mission:m1", liveOverview, missionUnavailable) as SessionListItem.MissionRow
+        assertEquals(
+            ValidatedWireAction.ResumeMission("m1"),
+            SessionRowActions.validateDirectAction(
+                SessionRowActions.pinTarget(hostA, reopenedMissionRow),
+                SessionRowAction.Resume,
+                hostA,
+                liveOverview,
+                allFeatures,
+                online = true,
+                unavailableSessions = missionUnavailable,
             ),
         )
     }

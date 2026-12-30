@@ -15,13 +15,15 @@ import com.wycstudios.runner.android.models.companion.SplitDirection
 import com.wycstudios.runner.android.models.companion.Status
 import com.wycstudios.runner.android.models.companion.Tab
 import com.wycstudios.runner.android.services.connection.HostConnectionState
+import com.wycstudios.runner.android.stores.TerminalUnavailableKind
 import com.wycstudios.runner.android.ui.missions.MissionProjector
 import com.wycstudios.runner.android.ui.navigation.Destination
 import com.wycstudios.runner.android.ui.sessions.ActionConfirmation
 import com.wycstudios.runner.android.ui.sessions.ValidatedWireAction
+import com.wycstudios.runner.android.ui.sessions.canResumeSession
 import com.wycstudios.runner.android.ui.sessions.containsUnknown
-import com.wycstudios.runner.android.ui.sessions.isChatStoppedForAction
 import com.wycstudios.runner.android.ui.sessions.isDirectChatSession
+import com.wycstudios.runner.android.ui.sessions.isSessionNoLiveTerminal
 import com.wycstudios.runner.android.ui.sessions.isShellSession
 import com.wycstudios.runner.android.ui.sessions.isSplitTab
 
@@ -299,6 +301,11 @@ internal fun canAddPaneToTerminalTab(
     return sessionId in tab.panes.sessionIds()
 }
 
+internal data class TerminalMenuPin(
+    val sessionId: String,
+    val runAction: TerminalMenuAction?,
+)
+
 internal fun resolveTerminalMenuActions(
     sessionId: String,
     overview: Overview?,
@@ -307,6 +314,8 @@ internal fun resolveTerminalMenuActions(
     readOnly: Boolean,
     overlay: TerminalOverlay?,
     closedReason: ClosedReason? = null,
+    attached: Boolean = false,
+    unavailableSessions: Map<String, TerminalUnavailableKind> = emptyMap(),
 ): List<TerminalMenuAction> {
     val actions = ArrayList<TerminalMenuAction>(4)
     if (readOnly && online) {
@@ -320,39 +329,71 @@ internal fun resolveTerminalMenuActions(
         actions.add(TerminalMenuAction.Rename)
     }
 
+    val notFound = closedReason == ClosedReason.Archived ||
+        unavailableSessions[sessionId] == TerminalUnavailableKind.NotFound
+
     when (session.kind) {
         SessionKind.Shell -> {
-            if ("close" in features) {
+            if (!notFound && "close" in features) {
                 actions.add(TerminalMenuAction.CloseTerminal)
             }
         }
         SessionKind.Chat -> {
             val isDirect = isDirectChatSession(sessionId, ov)
-            if (overlay != TerminalOverlay.Ended) {
-                val stopped = isChatStoppedForAction(session)
-                if (stopped) {
-                    if ("resume" in features) actions.add(TerminalMenuAction.Resume)
-                } else {
+            val noLiveTerminal = isSessionNoLiveTerminal(sessionId, session, unavailableSessions)
+            val canResume = !notFound && canResumeSession(sessionId, session, unavailableSessions)
+            if (overlay != TerminalOverlay.Ended && !notFound) {
+                if (!noLiveTerminal || (attached && canResume)) {
                     if ("stop" in features) actions.add(TerminalMenuAction.Stop)
+                } else if (canResume) {
+                    if ("resume" in features) actions.add(TerminalMenuAction.Resume)
                 }
             }
-            if (isDirect && closedReason != ClosedReason.Archived && "archive" in features) {
+            if (isDirect && !notFound && "archive" in features) {
                 actions.add(TerminalMenuAction.ArchiveChat)
             }
         }
         SessionKind.Agent -> {
-            if (overlay != TerminalOverlay.Ended) {
-                val stopped = isChatStoppedForAction(session)
-                if (stopped) {
-                    if ("resume" in features) actions.add(TerminalMenuAction.Resume)
-                } else {
+            val noLiveTerminal = isSessionNoLiveTerminal(sessionId, session, unavailableSessions)
+            val canResume = !notFound && canResumeSession(sessionId, session, unavailableSessions)
+            if (overlay != TerminalOverlay.Ended && !notFound) {
+                if (!noLiveTerminal || (attached && canResume)) {
                     if ("stop" in features) actions.add(TerminalMenuAction.Stop)
+                } else if (canResume) {
+                    if ("resume" in features) actions.add(TerminalMenuAction.Resume)
                 }
             }
         }
         is SessionKind.Unrecognized -> Unit
     }
     return actions
+}
+
+internal fun canDispatchTerminalRunAction(
+    action: TerminalMenuAction,
+    sessionId: String,
+    overview: Overview?,
+    features: Set<String>,
+    online: Boolean,
+    closedReason: ClosedReason? = null,
+    attached: Boolean = false,
+    unavailableSessions: Map<String, TerminalUnavailableKind> = emptyMap(),
+): Boolean {
+    if (!online || overview == null) return false
+    val session = overview.sessions[sessionId] ?: return false
+    if (session.kind != SessionKind.Chat && session.kind != SessionKind.Agent) return false
+    val notFound = closedReason == ClosedReason.Archived ||
+        unavailableSessions[sessionId] == TerminalUnavailableKind.NotFound
+    if (notFound) return false
+    val noLiveTerminal = isSessionNoLiveTerminal(sessionId, session, unavailableSessions)
+    val canResume = canResumeSession(sessionId, session, unavailableSessions)
+    return when (action) {
+        TerminalMenuAction.Stop ->
+            "stop" in features && (!noLiveTerminal || (attached && canResume))
+        TerminalMenuAction.Resume ->
+            "resume" in features && noLiveTerminal && canResume
+        else -> false
+    }
 }
 
 internal fun resolveTerminalArchiveDecision(
@@ -365,14 +406,17 @@ internal fun resolveTerminalArchiveDecision(
     online: Boolean,
     fallbackTitle: String,
     closedReason: ClosedReason? = null,
+    unavailableSessions: Map<String, TerminalUnavailableKind> = emptyMap(),
 ): TerminalArchiveDecision {
-    if (!online || overview == null || "archive" !in features || closedReason == ClosedReason.Archived) {
+    val notFound = closedReason == ClosedReason.Archived ||
+        unavailableSessions[sessionId] == TerminalUnavailableKind.NotFound
+    if (!online || overview == null || "archive" !in features || notFound) {
         return TerminalArchiveDecision.Ignore
     }
     if (!isDirectChatSession(sessionId, overview)) return TerminalArchiveDecision.Ignore
     val session = overview.sessions[sessionId] ?: return TerminalArchiveDecision.Ignore
-    // Use current overview run state so a stale ClosedReason.Stopped from before desktop resume cannot skip confirmation.
-    if (isChatStoppedForAction(session)) {
+    // Use overview run state plus host-confirmed unavailability so a stale ClosedReason.Stopped cannot skip confirmation.
+    if (isSessionNoLiveTerminal(sessionId, session, unavailableSessions)) {
         return TerminalArchiveDecision.Immediate(sessionId)
     }
     return TerminalArchiveDecision.Confirm(
@@ -397,8 +441,12 @@ internal fun resolveTerminalCloseConfirmation(
     features: Set<String>,
     online: Boolean,
     fallbackTitle: String,
+    closedReason: ClosedReason? = null,
+    unavailableSessions: Map<String, TerminalUnavailableKind> = emptyMap(),
 ): ActionConfirmation.CloseTerminal? {
-    if (!online || overview == null || "close" !in features) return null
+    val notFound = closedReason == ClosedReason.Archived ||
+        unavailableSessions[sessionId] == TerminalUnavailableKind.NotFound
+    if (!online || overview == null || "close" !in features || notFound) return null
     if (!isShellSession(sessionId, overview)) return null
     val session = overview.sessions[sessionId] ?: return null
     return ActionConfirmation.CloseTerminal(
