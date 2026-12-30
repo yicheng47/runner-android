@@ -11,6 +11,8 @@ import com.wycstudios.runner.android.models.Secret
 import com.wycstudios.runner.android.models.companion.ClientMessage
 import com.wycstudios.runner.android.models.companion.ClosingReason
 import com.wycstudios.runner.android.models.companion.CompanionErrorException
+import com.wycstudios.runner.android.models.companion.ErrorCode
+import com.wycstudios.runner.android.models.companion.ErrorMessage
 import com.wycstudios.runner.android.models.companion.HostMessage
 import com.wycstudios.runner.android.models.companion.PROTOCOL_VERSION
 import com.wycstudios.runner.android.models.companion.PingRequest
@@ -54,6 +56,35 @@ internal enum class OutboundWriteStatus {
     Written,
     Cancelled,
     Failed,
+}
+
+class ChannelReplacedException(
+    message: String = "Connection changed before dispatch.",
+) : IllegalStateException(message)
+
+class PhotoRequestTimeoutException(
+    message: String = "The computer did not answer in time.",
+) : IllegalStateException(message)
+
+class DispatchedPhotoRequest internal constructor(
+    internal val written: CompletableDeferred<OutboundWriteStatus>,
+    val response: CompletableDeferred<Result<JsonElement>>,
+) {
+    val wasWritten: Boolean
+        get() = written.isCompleted && !written.isCancelled &&
+            runCatching {
+                @OptIn(ExperimentalCoroutinesApi::class)
+                written.getCompleted() != OutboundWriteStatus.Cancelled
+            }.getOrDefault(false)
+}
+
+interface PhotoChannel {
+    fun submitPhoto(
+        connectionId: Long,
+        timeoutMs: Long? = null,
+        shouldDispatch: (() -> Boolean)? = null,
+        build: (Long) -> ClientMessage,
+    ): DispatchedPhotoRequest
 }
 
 private fun elapsedRttMs(sentAtMs: Long, receivedAtMs: Long): Int =
@@ -202,13 +233,14 @@ class HostClient(
     private val directHeadStartMs: Long = DEFAULT_DIRECT_HEAD_START_MS,
     private val closeSettleTimeoutMs: Long = 250L,
     private val detachFlushTimeoutMs: Long = 250L,
+    private val photoRequestTimeoutMs: Long = DEFAULT_PHOTO_REQUEST_TIMEOUT_MS,
     private val helloBuild: String = BuildConfig.VERSION_NAME,
     private val deferTerminalHandled: Boolean = true,
     private val relayCooldown: RelayCooldownTracker = RelayCooldownTracker(clockMs),
     private val onRelayUnauthenticated: ((origin: String, credential: Secret) -> Unit)? = null,
     private val isRelayCredentialValid: ((origin: String, credential: Secret) -> Boolean)? = null,
     private val monotonicMs: () -> Long = ::monotonicTimeMs,
-) {
+) : PhotoChannel {
     private val scope = CoroutineScope(parentScope.coroutineContext + SupervisorJob(parentScope.coroutineContext[Job]))
     private val nextRequestId = AtomicLong(1L)
 
@@ -226,6 +258,13 @@ class HostClient(
             val written: CompletableDeferred<OutboundWriteStatus>? = null,
             val expectedConnectionId: Long? = null,
             val shouldDispatch: (() -> Boolean)? = null,
+            val timeoutMs: Long? = null,
+            val rejectOnReplacedChannel: Boolean = false,
+        ) : ActorCmd()
+
+        data class ExpireRequest(
+            val id: Long,
+            val connectionId: Long,
         ) : ActorCmd()
 
         data class SendPing(
@@ -272,6 +311,7 @@ class HostClient(
         val shouldDispatch: (() -> Boolean)? = null,
         val written: CompletableDeferred<OutboundWriteStatus>? = null,
         val response: CompletableDeferred<Result<JsonElement>>? = null,
+        val rejectOnReplacedChannel: Boolean = false,
     )
 
     private class ActorHandle(
@@ -502,6 +542,24 @@ class HostClient(
         return null
     }
 
+    override fun submitPhoto(
+        connectionId: Long,
+        timeoutMs: Long?,
+        shouldDispatch: (() -> Boolean)?,
+        build: (Long) -> ClientMessage,
+    ): DispatchedPhotoRequest {
+        val written = CompletableDeferred<OutboundWriteStatus>()
+        val response = enqueueRequest(
+            written = written,
+            expectedConnectionId = connectionId,
+            shouldDispatch = shouldDispatch,
+            timeoutMs = timeoutMs ?: photoRequestTimeoutMs,
+            rejectOnReplacedChannel = true,
+            build = build,
+        )
+        return DispatchedPhotoRequest(written = written, response = response)
+    }
+
     internal fun enqueueRequest(build: (Long) -> ClientMessage): CompletableDeferred<Result<JsonElement>> =
         enqueueRequest(written = null, expectedConnectionId = null, shouldDispatch = null, build = build)
 
@@ -509,6 +567,8 @@ class HostClient(
         written: CompletableDeferred<OutboundWriteStatus>? = null,
         expectedConnectionId: Long? = null,
         shouldDispatch: (() -> Boolean)? = null,
+        timeoutMs: Long? = null,
+        rejectOnReplacedChannel: Boolean = false,
         build: (Long) -> ClientMessage,
     ): CompletableDeferred<Result<JsonElement>> {
         val deferred = CompletableDeferred<Result<JsonElement>>()
@@ -519,8 +579,13 @@ class HostClient(
         }
         val handle = synchronized(actorLock) { activeActor }
         if (handle == null) {
-            written?.complete(OutboundWriteStatus.Failed)
-            deferred.complete(Result.failure(IllegalStateException("Host is not connected.")))
+            written?.complete(if (rejectOnReplacedChannel) OutboundWriteStatus.Cancelled else OutboundWriteStatus.Failed)
+            val err = if (rejectOnReplacedChannel) {
+                ChannelReplacedException("Host is not connected.")
+            } else {
+                IllegalStateException("Host is not connected.")
+            }
+            deferred.complete(Result.failure(err))
             return deferred
         }
         val id = nextRequestId.getAndIncrement()
@@ -533,11 +598,18 @@ class HostClient(
                     written = written,
                     expectedConnectionId = expectedConnectionId,
                     shouldDispatch = shouldDispatch,
+                    timeoutMs = timeoutMs,
+                    rejectOnReplacedChannel = rejectOnReplacedChannel,
                 ),
             ).isSuccess
         ) {
-            written?.complete(OutboundWriteStatus.Failed)
-            deferred.complete(Result.failure(IllegalStateException("Host is not connected.")))
+            written?.complete(if (rejectOnReplacedChannel) OutboundWriteStatus.Cancelled else OutboundWriteStatus.Failed)
+            val err = if (rejectOnReplacedChannel) {
+                ChannelReplacedException("Host is not connected.")
+            } else {
+                IllegalStateException("Host is not connected.")
+            }
+            deferred.complete(Result.failure(err))
         }
         return deferred
     }
@@ -614,6 +686,7 @@ class HostClient(
         val job = scope.launch(start = CoroutineStart.LAZY) {
             var session = initialSession
             val pendingRequests = LinkedHashMap<Long, CompletableDeferred<Result<JsonElement>>>()
+            val pendingTimeouts = LinkedHashMap<Long, Job>()
             val pendingDetachRequests = LinkedHashMap<Long, String>()
             val pendingPings = LinkedHashMap<Long, ActorCmd.SendPing>()
             val outboundQueue = ArrayDeque<OutboundMessage>()
@@ -632,14 +705,24 @@ class HostClient(
                 }
                 msg.requestId?.let { reqId ->
                     pendingRequests.remove(reqId)
+                    pendingTimeouts.remove(reqId)?.cancel()
                     pendingDetachRequests.remove(reqId)
                 }
                 msg.written?.complete(OutboundWriteStatus.Cancelled)
-                msg.response?.complete(Result.failure(CancellationException("Request cancelled before dispatch.")))
+                val replaced = msg.rejectOnReplacedChannel &&
+                    msg.expectedConnectionId != null &&
+                    session.connectionId != msg.expectedConnectionId
+                val err: Throwable = if (replaced) {
+                    ChannelReplacedException()
+                } else {
+                    CancellationException("Request cancelled before dispatch.")
+                }
+                msg.response?.complete(Result.failure(err))
             }
 
             fun isOutboundCancelled(msg: OutboundMessage): Boolean =
                 msg.ping?.response?.isCancelled == true ||
+                    msg.response?.isCancelled == true ||
                     (msg.expectedConnectionId != null && session.connectionId != msg.expectedConnectionId) ||
                     msg.shouldDispatch?.invoke() == false
 
@@ -719,6 +802,7 @@ class HostClient(
                         pendingDetachRequests.remove(msg.value.id)?.let { sid ->
                             _eventChannel.trySend(HostEvent.Detached(session.connectionId, sid))
                         }
+                        pendingTimeouts.remove(msg.value.id)?.cancel()
                         pendingRequests.remove(msg.value.id)?.complete(Result.success(msg.value.result))
                     }
                     is HostMessage.Error -> {
@@ -727,6 +811,7 @@ class HostClient(
                             pendingDetachRequests.remove(reqId)?.let { sid ->
                                 _eventChannel.trySend(HostEvent.Detached(session.connectionId, sid))
                             }
+                            pendingTimeouts.remove(reqId)?.cancel()
                             pendingRequests.remove(reqId)?.complete(Result.failure(CompanionErrorException(msg.value)))
                         } else {
                             _eventChannel.trySend(HostEvent.Message(msg))
@@ -750,6 +835,8 @@ class HostClient(
 
             fun failAllPending(reason: String) {
                 val err = IllegalStateException(reason)
+                for ((_, job) in pendingTimeouts) job.cancel()
+                pendingTimeouts.clear()
                 for ((_, d) in pendingRequests) d.complete(Result.failure(err))
                 pendingRequests.clear()
                 pendingDetachRequests.clear()
@@ -759,7 +846,7 @@ class HostClient(
                 writingAck?.complete(OutboundWriteStatus.Failed)
                 writingAck = null
                 for (msg in outboundQueue) {
-                    val status = if (msg.shouldDispatch?.invoke() == false) {
+                    val status = if (msg.rejectOnReplacedChannel || msg.shouldDispatch?.invoke() == false) {
                         OutboundWriteStatus.Cancelled
                     } else {
                         OutboundWriteStatus.Failed
@@ -778,14 +865,19 @@ class HostClient(
                         is ActorCmd.SendRequest -> {
                             val cancelled = cmd.shouldDispatch?.invoke() == false
                             cmd.written?.complete(
-                                if (cancelled) OutboundWriteStatus.Cancelled else OutboundWriteStatus.Failed,
+                                if (cancelled || cmd.rejectOnReplacedChannel) OutboundWriteStatus.Cancelled else OutboundWriteStatus.Failed,
                             )
                             cmd.response.complete(
                                 Result.failure(
-                                    if (cancelled) CancellationException("Request cancelled before dispatch.") else err,
+                                    when {
+                                        cancelled -> CancellationException("Request cancelled before dispatch.")
+                                        cmd.rejectOnReplacedChannel -> ChannelReplacedException(reason)
+                                        else -> err
+                                    },
                                 ),
                             )
                         }
+                        is ActorCmd.ExpireRequest -> Unit
                         is ActorCmd.SendPing -> cmd.response.complete(Result.failure(err))
                         is ActorCmd.UpgradeSession -> {
                             closeSessionQuietly(cmd.session)
@@ -808,18 +900,51 @@ class HostClient(
                             when (val cmd = received.getOrNull()) {
                                 null -> running = false
                                 is ActorCmd.SendRequest -> {
-                                    if ((cmd.expectedConnectionId != null && session.connectionId != cmd.expectedConnectionId) ||
-                                        cmd.shouldDispatch?.invoke() == false
-                                    ) {
+                                    if (cmd.expectedConnectionId != null && session.connectionId != cmd.expectedConnectionId) {
+                                        cmd.written?.complete(OutboundWriteStatus.Cancelled)
+                                        val err: Throwable = if (cmd.rejectOnReplacedChannel) {
+                                            ChannelReplacedException()
+                                        } else {
+                                            CancellationException("Request cancelled before dispatch.")
+                                        }
+                                        cmd.response.complete(Result.failure(err))
+                                        return@onReceiveCatching
+                                    }
+                                    if (cmd.response.isCancelled || cmd.shouldDispatch?.invoke() == false) {
                                         cmd.written?.complete(OutboundWriteStatus.Cancelled)
                                         cmd.response.complete(
                                             Result.failure(CancellationException("Request cancelled before dispatch.")),
                                         )
                                         return@onReceiveCatching
                                     }
+                                    val requiredFeatures = cmd.message.requiredDispatchFeatures()
+                                    if (requiredFeatures != null && requiredFeatures.any { it !in session.welcome.features }) {
+                                        cmd.written?.complete(OutboundWriteStatus.Cancelled)
+                                        cmd.response.complete(
+                                            Result.failure(
+                                                CompanionErrorException(
+                                                    ErrorMessage(
+                                                        id = cmd.id,
+                                                        code = ErrorCode.UnknownRequest,
+                                                        message = "The computer does not serve ${cmd.message.wireType}.",
+                                                    ),
+                                                ),
+                                            ),
+                                        )
+                                        return@onReceiveCatching
+                                    }
                                     pendingRequests[cmd.id] = cmd.response
                                     if (cmd.message is ClientMessage.Detach) {
                                         pendingDetachRequests[cmd.id] = cmd.message.request.session
+                                    }
+                                    val effectiveTimeoutMs = cmd.timeoutMs
+                                        ?: if (cmd.message.usesPhotoTimeout) photoRequestTimeoutMs else null
+                                    if (effectiveTimeoutMs != null && effectiveTimeoutMs > 0L) {
+                                        val reqConnId = session.connectionId
+                                        pendingTimeouts[cmd.id] = scope.launch {
+                                            delay(effectiveTimeoutMs)
+                                            cmdChannel.trySend(ActorCmd.ExpireRequest(cmd.id, reqConnId))
+                                        }
                                     }
                                     try {
                                         outboundQueue.addLast(
@@ -830,15 +955,30 @@ class HostClient(
                                                 shouldDispatch = cmd.shouldDispatch,
                                                 written = cmd.written,
                                                 response = cmd.response,
+                                                rejectOnReplacedChannel = cmd.rejectOnReplacedChannel,
                                             ),
                                         )
                                         flushOutgoing()
                                     } catch (err: Throwable) {
                                         pendingRequests.remove(cmd.id)
+                                        pendingTimeouts.remove(cmd.id)?.cancel()
                                         pendingDetachRequests.remove(cmd.id)
                                         cmd.written?.complete(OutboundWriteStatus.Failed)
                                         cmd.response.complete(Result.failure(err))
                                     }
+                                }
+                                is ActorCmd.ExpireRequest -> {
+                                    if (session.connectionId != cmd.connectionId) return@onReceiveCatching
+                                    pendingTimeouts.remove(cmd.id)?.cancel()
+                                    val queued = outboundQueue.firstOrNull { it.requestId == cmd.id }
+                                    if (queued != null) {
+                                        outboundQueue.remove(queued)
+                                        queued.written?.complete(OutboundWriteStatus.Cancelled)
+                                    }
+                                    pendingDetachRequests.remove(cmd.id)
+                                    pendingRequests.remove(cmd.id)?.complete(
+                                        Result.failure(PhotoRequestTimeoutException()),
+                                    )
                                 }
                                 is ActorCmd.SendPing -> {
                                     if (cmd.response.isCancelled) return@onReceiveCatching
@@ -1401,6 +1541,7 @@ class HostClient(
         const val DEFAULT_LAN_CONNECT_TIMEOUT_MS: Long = 2_000L
         const val DEFAULT_TAILSCALE_CONNECT_TIMEOUT_MS: Long = 3_000L
         const val DEFAULT_RELAY_CONNECT_TIMEOUT_MS: Long = 10_000L
+        const val DEFAULT_PHOTO_REQUEST_TIMEOUT_MS: Long = 30_000L
 
         private val globalNextConnectionId = AtomicLong(1L)
         private val globalNextFrameId = AtomicLong(1L)

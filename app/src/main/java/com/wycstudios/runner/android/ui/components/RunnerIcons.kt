@@ -320,6 +320,114 @@ object RunnerIcons {
         moveTo(12f, 19f); lineTo(20f, 19f)
     }
 
+    val SquareTerminal: ImageVector = lucideIcon("SquareTerminal") {
+        moveTo(5f, 3f); lineTo(19f, 3f); curveTo(20.1f, 3f, 21f, 3.9f, 21f, 5f)
+        lineTo(21f, 19f); curveTo(21f, 20.1f, 20.1f, 21f, 19f, 21f)
+        lineTo(5f, 21f); curveTo(3.9f, 21f, 3f, 20.1f, 3f, 19f)
+        lineTo(3f, 5f); curveTo(3f, 3.9f, 3.9f, 3f, 5f, 3f); close()
+        moveTo(7f, 11f); lineTo(9f, 9f); lineTo(7f, 7f)
+        moveTo(11f, 13f); lineTo(15f, 13f)
+    }
+
+    val SquarePen: ImageVector = lucideIcon("SquarePen") {
+        moveTo(12f, 3f); lineTo(5f, 3f); curveTo(3.9f, 3f, 3f, 3.9f, 3f, 5f)
+        lineTo(3f, 19f); curveTo(3f, 20.1f, 3.9f, 21f, 5f, 21f)
+        lineTo(19f, 21f); curveTo(20.1f, 21f, 21f, 20.1f, 21f, 19f); lineTo(21f, 12f)
+        moveTo(18.375f, 2.625f); curveTo(19.2f, 1.8f, 20.55f, 1.8f, 21.375f, 2.625f)
+        curveTo(22.2f, 3.45f, 22.2f, 4.8f, 21.375f, 5.625f)
+        lineTo(12.36f, 14.64f); lineTo(8.5f, 15.5f); lineTo(9.36f, 11.64f); close()
+    }
+
+    val Images: ImageVector = lucideIcon("Images") {
+        moveTo(18f, 22f); lineTo(4f, 22f); curveTo(2.9f, 22f, 2f, 21.1f, 2f, 20f); lineTo(2f, 6f)
+        moveTo(8f, 2f); lineTo(20f, 2f); curveTo(21.1f, 2f, 22f, 2.9f, 22f, 4f)
+        lineTo(22f, 16f); curveTo(22f, 17.1f, 21.1f, 18f, 20f, 18f)
+        lineTo(8f, 18f); curveTo(6.9f, 18f, 6f, 17.1f, 6f, 16f)
+        lineTo(6f, 4f); curveTo(6f, 2.9f, 6.9f, 2f, 8f, 2f); close()
+        moveTo(11f, 7f); arcTo(1.5f, 1.5f, 0f, true, false, 11f, 10f)
+        arcTo(1.5f, 1.5f, 0f, true, false, 11f, 7f)
+        moveTo(6f, 15f); lineTo(10.5f, 11f); lineTo(13.5f, 14f); lineTo(17f, 10.5f); lineTo(22f, 15.5f)
+    }
+
+    val Camera: ImageVector = lucideIcon("Camera") {
+        moveTo(14.5f, 4f); lineTo(9.5f, 4f); lineTo(7.5f, 7f)
+        lineTo(4f, 7f); curveTo(2.9f, 7f, 2f, 7.9f, 2f, 9f)
+        lineTo(2f, 18f); curveTo(2f, 19.1f, 2.9f, 20f, 4f, 20f)
+        lineTo(20f, 20f); curveTo(21.1f, 20f, 22f, 19.1f, 22f, 18f)
+        lineTo(22f, 9f); curveTo(22f, 7.9f, 21.1f, 7f, 20f, 7f)
+        lineTo(16.5f, 7f); close()
+        moveTo(12f, 10f); arcTo(3.5f, 3.5f, 0f, true, false, 12f, 17f)
+        arcTo(3.5f, 3.5f, 0f, true, false, 12f, 10f)
+    }
+
+    val AtSign: ImageVector = lucideIcon("AtSign") {
+        moveTo(12f, 8f); arcTo(4f, 4f, 0f, true, false, 12f, 16f)
+        arcTo(4f, 4f, 0f, true, false, 12f, 8f)
+        moveTo(16f, 8f); lineTo(16f, 13f)
+        curveTo(16f, 14.66f, 17.34f, 16f, 19f, 16f)
+        curveTo(20.66f, 16f, 22f, 14.66f, 22f, 13f)
+        lineTo(22f, 12f)
+        curveTo(22f, 6.48f, 17.52f, 2f, 12f, 2f)
+        curveTo(6.48f, 2f, 2f, 6.48f, 2f, 12f)
+        curveTo(2f, 17.52f, 6.48f, 22f, 12f, 22f)
+        curveTo(14.5f, 22f, 16.8f, 21.1f, 18.6f, 19.6f)
+    }
+
+    val Upload: ImageVector = lucideIcon("Upload") {
+        moveTo(21f, 15f); lineTo(21f, 19f)
+        curveTo(21f, 20.1f, 20.1f, 21f, 19f, 21f)
+        lineTo(5f, 21f)
+        curveTo(3.9f, 21f, 3f, 20.1f, 3f, 19f)
+        lineTo(3f, 15f)
+        moveTo(17f, 8f); lineTo(12f, 3f); lineTo(7f, 8f)
+        moveTo(12f, 3f); lineTo(12f, 15f)
+    }
+
+    val Share: ImageVector = lucideIcon("Share") {
+        moveTo(4f, 12f); lineTo(4f, 20f)
+        curveTo(4f, 21.1f, 4.9f, 22f, 6f, 22f)
+        lineTo(18f, 22f)
+        curveTo(19.1f, 22f, 20f, 21.1f, 20f, 20f)
+        lineTo(20f, 12f)
+        moveTo(16f, 6f); lineTo(12f, 2f); lineTo(8f, 6f)
+        moveTo(12f, 2f); lineTo(12f, 15f)
+    }
+
+    val Paperclip: ImageVector = lucideIcon("Paperclip") {
+        moveTo(21.44f, 11.05f); lineTo(12.25f, 20.24f)
+        curveTo(9.9f, 22.59f, 6.1f, 22.59f, 3.75f, 20.24f)
+        curveTo(1.4f, 17.89f, 1.4f, 14.09f, 3.75f, 11.74f)
+        lineTo(12.94f, 2.55f)
+        curveTo(14.5f, 0.99f, 17.04f, 0.99f, 18.6f, 2.55f)
+        curveTo(20.16f, 4.11f, 20.16f, 6.65f, 18.6f, 8.21f)
+        lineTo(9.41f, 17.4f)
+        curveTo(8.63f, 18.18f, 7.36f, 18.18f, 6.58f, 17.4f)
+        curveTo(5.8f, 16.62f, 5.8f, 15.35f, 6.58f, 14.57f)
+        lineTo(15.07f, 6.08f)
+    }
+
+    val ImageOff: ImageVector = lucideIcon("ImageOff") {
+        moveTo(2f, 2f); lineTo(22f, 22f)
+        moveTo(10.41f, 10.41f); curveTo(9.65f, 11.17f, 9.65f, 12.41f, 10.41f, 13.17f)
+        moveTo(14.5f, 14.5f); lineTo(20.5f, 20.5f)
+        moveTo(3.59f, 3.59f); curveTo(3.22f, 3.96f, 3f, 4.46f, 3f, 5f)
+        lineTo(3f, 19f); curveTo(3f, 20.1f, 3.9f, 21f, 5f, 21f)
+        lineTo(19f, 21f); curveTo(19.54f, 21f, 20.04f, 20.78f, 20.41f, 20.41f)
+        moveTo(9f, 3f); lineTo(19f, 3f); curveTo(20.1f, 3f, 21f, 3.9f, 21f, 5f); lineTo(21f, 15f)
+        moveTo(3f, 16f); lineTo(8f, 11f); lineTo(11f, 14f)
+    }
+
+    val KeyboardOff: ImageVector = lucideIcon("KeyboardOff") {
+        moveTo(2f, 2f); lineTo(22f, 22f)
+        moveTo(20f, 18f); lineTo(3f, 18f); curveTo(1.9f, 18f, 1f, 17.1f, 1f, 16f)
+        lineTo(1f, 8f); curveTo(1f, 6.9f, 1.9f, 6f, 3f, 6f); lineTo(6f, 6f)
+        moveTo(11f, 6f); lineTo(21f, 6f); curveTo(22.1f, 6f, 23f, 6.9f, 23f, 8f); lineTo(23f, 16f)
+        moveTo(6f, 10f); lineTo(6.01f, 10f)
+        moveTo(14f, 10f); lineTo(14.01f, 10f)
+        moveTo(18f, 10f); lineTo(18.01f, 10f)
+        moveTo(7f, 14f); lineTo(12f, 14f)
+    }
+
     val MessageSquarePlus: ImageVector = lucideIcon("MessageSquarePlus") {
         moveTo(21f, 15f); curveTo(21f, 16.1f, 20.1f, 17f, 19f, 17f)
         lineTo(7f, 17f); lineTo(3f, 21f); lineTo(3f, 5f)
@@ -967,6 +1075,11 @@ internal fun resolveRuntimeMark(
     }
 }
 
+internal fun resolveRuntimeFallbackIcon(kind: RuntimeMarkKind): ImageVector = when (kind) {
+    RuntimeMarkKind.Shell -> RunnerIcons.SquareTerminal
+    else -> RunnerIcons.Terminal
+}
+
 @Composable
 fun RuntimeMark(
     runtime: String?,
@@ -1001,7 +1114,7 @@ fun RuntimeMark(
                 else -> resolved.contentDescription
             }
             Icon(
-                imageVector = RunnerIcons.Terminal,
+                imageVector = resolveRuntimeFallbackIcon(resolved.kind),
                 contentDescription = localizedDesc,
                 tint = resolved.tint,
                 modifier = modifier.size(size).alpha(resolved.alpha),

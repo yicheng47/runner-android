@@ -2,12 +2,14 @@ package com.wycstudios.runner.android.ui.terminal
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -18,7 +20,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -28,6 +34,9 @@ import androidx.core.content.getSystemService
 import com.wycstudios.runner.android.R
 import com.wycstudios.runner.android.models.companion.*
 import com.wycstudios.runner.android.services.connection.HostConnectionState
+import com.wycstudios.runner.android.services.photos.PhotoDeliveryResult
+import com.wycstudios.runner.android.services.photos.PhotoInput
+import com.wycstudios.runner.android.services.photos.PhotoUriReader
 import com.wycstudios.runner.android.stores.AppPreferences
 import com.wycstudios.runner.android.stores.HostStore
 import com.wycstudios.runner.android.stores.TerminalTypingMode
@@ -50,9 +59,13 @@ import com.wycstudios.runner.android.ui.sessions.SessionRowActions
 import com.wycstudios.runner.android.ui.sessions.ValidatedWireAction
 import com.wycstudios.runner.android.ui.sessions.dispatchValidatedAction
 import com.wycstudios.runner.android.ui.theme.RunnerThemeTokens
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
 
 @Composable
 internal fun TerminalScreen(
@@ -545,11 +558,16 @@ internal fun TerminalScreen(
             }
         }
         HorizontalDivider(color = colors.line)
+        val reviewDestinationTitle = remember(session, owningTab, presentation.title) {
+            if (session != null) paneIdentityTitle(session, owningTab, presentation.title) else presentation.title
+        }
         TerminalPaneBody(
+            hostName = resolvedHostName,
             host = host,
             sessionId = id,
             controller = controller,
             presentation = presentation,
+            reviewDestinationTitle = reviewDestinationTitle,
             connection = connection,
             sessionPresent = session != null,
             prefs = prefs,
@@ -668,6 +686,7 @@ internal fun TerminalScreen(
 
 @Composable
 internal fun TerminalPaneBody(
+    hostName: String,
     host: HostStore,
     sessionId: String,
     controller: com.wycstudios.runner.android.terminal.TerminalController,
@@ -680,9 +699,14 @@ internal fun TerminalPaneBody(
     onAction: (suspend () -> Result<Unit>) -> Unit,
     onBackFromEnded: () -> Unit,
     modifier: Modifier = Modifier,
+    reviewDestinationTitle: String = presentation.title,
 ) {
     val colors = RunnerThemeTokens.colors
     val context = LocalContext.current
+    val currentContext by rememberUpdatedState(context)
+    val hostView = LocalView.current
+    val imeController = LocalSoftwareKeyboardController.current
+    val scope = rememberCoroutineScope()
     val clipboardLabel = stringResource(R.string.common_clipboard_terminal_label)
     val terminalContentDesc = stringResource(R.string.terminal_title_default)
     val copyActionLabel = stringResource(R.string.common_copy)
@@ -690,6 +714,12 @@ internal fun TerminalPaneBody(
     val encodeDraftFailedMsg = stringResource(R.string.terminal_encode_draft_failed)
     val clipboard = remember { context.getSystemService<ClipboardManager>() }
     val view = remember(controller) { TerminalView(context, controller) }
+    val photoDraftController = remember(host, sessionId) { host.terminalPhotoDraft(sessionId) }
+    val photoState by photoDraftController.state.collectAsState()
+    val activeFeatures by host.activeFeatures.collectAsState()
+    val hasKnownCapabilities by host.hasKnownCapabilities.collectAsState()
+    val connectionGeneration by host.connectionGeneration.collectAsState()
+
     LaunchedEffect(view) { controller.revision.collect { view.refresh() } }
     LaunchedEffect(view) { controller.scrollCancellation.collect { view.onControllerScrollCancelled(it) } }
     DisposableEffect(view) {
@@ -700,17 +730,79 @@ internal fun TerminalPaneBody(
         host.terminals.map { it[sessionId] }.distinctUntilChanged { prior, next ->
             prior?.attached == next?.attached && prior?.controller == next?.controller &&
                 prior?.closedReason == next?.closedReason && prior?.snapshotInProgress == next?.snapshotInProgress &&
-                prior?.draftText == next?.draftText && prior?.clipboardText == next?.clipboardText
+                prior?.draftExternalRevision == next?.draftExternalRevision && prior?.clipboardText == next?.clipboardText &&
+                prior?.returnToDraftAfterReview == next?.returnToDraftAfterReview &&
+                prior?.returnKeyboardOpenAfterReview == next?.returnKeyboardOpenAfterReview
         }
     }.collectAsState(initial = null)
     val failure by controller.error.collectAsState()
     var modifiers by remember(sessionId) { mutableIntStateOf(0) }
     var draft by rememberSaveable(sessionId) { mutableStateOf(prefs.terminalTypingMode == TerminalTypingMode.Draft) }
     var opened by rememberSaveable(sessionId) { mutableStateOf(false) }
+    var draftFocusOnOpen by rememberSaveable(sessionId) { mutableStateOf(prefs.terminalKeyboardOnOpen) }
+    var sendingDraft by remember(sessionId) { mutableStateOf(false) }
+    var photoUnavailableMessage by remember(sessionId) { mutableStateOf<String?>(null) }
+    var pastedNotice by remember(sessionId) { mutableStateOf<String?>(null) }
+    var pendingPickerInputs by remember(host, sessionId) { mutableStateOf<List<PhotoInput>?>(null) }
+    var prePickerKeyboardOpen by rememberSaveable(sessionId) { mutableStateOf<Boolean?>(null) }
     val keyboard = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+
+    val draftFieldState = remember(host, sessionId) {
+        val initial = host.terminals.value[sessionId]
+        val text = initial?.draftText.orEmpty()
+        val sel = if (initial != null && initial.draftSelectionStart >= 0 && initial.draftSelectionEnd >= 0) {
+            TextRange(
+                initial.draftSelectionStart.coerceIn(0, text.length),
+                initial.draftSelectionEnd.coerceIn(0, text.length),
+            )
+        } else {
+            TextRange(text.length)
+        }
+        TextFieldState(initialText = text, initialSelection = sel)
+    }
+
+    LaunchedEffect(host, sessionId, draftFieldState) {
+        snapshotFlow {
+            Triple(
+                draftFieldState.text.toString(),
+                draftFieldState.selection.start,
+                draftFieldState.selection.end,
+            )
+        }.distinctUntilChanged().collect { (text, selStart, selEnd) ->
+            host.updateDraft(sessionId, text, selStart, selEnd)
+        }
+    }
+
+    var lastAppliedDraftExternalRev by remember(host, sessionId) {
+        mutableLongStateOf(host.terminals.value[sessionId]?.draftExternalRevision ?: 0L)
+    }
+
+    LaunchedEffect(state?.draftExternalRevision) {
+        val extRev = state?.draftExternalRevision ?: 0L
+        if (extRev != lastAppliedDraftExternalRev) {
+            lastAppliedDraftExternalRev = extRev
+            val saved = host.terminals.value[sessionId]
+            val target = saved?.draftText.orEmpty()
+            if (draftFieldState.text.toString() != target) {
+                val start = (saved?.draftSelectionStart?.takeIf { it >= 0 } ?: target.length).coerceIn(0, target.length)
+                val end = (saved?.draftSelectionEnd?.takeIf { it >= 0 } ?: start).coerceIn(0, target.length)
+                draftFieldState.edit {
+                    replace(0, length, target)
+                    selection = TextRange(start, end)
+                }
+            }
+        }
+    }
 
     LaunchedEffect(state?.clipboardText, clipboardLabel) {
         host.consumeClipboard(sessionId)?.let { clipboard?.setPrimaryClip(ClipData.newPlainText(clipboardLabel, it)) }
+    }
+
+    LaunchedEffect(pastedNotice) {
+        if (pastedNotice != null) {
+            delay(3_500L)
+            pastedNotice = null
+        }
     }
 
     val overlay = presentation.overlay(state?.closedReason, attached = state?.attached == true)
@@ -722,12 +814,234 @@ internal fun TerminalPaneBody(
     val online = connection is HostConnectionState.Connected
     val enabled = online && overlay == null && controller.interactive
     val shell = presentation.kind == SessionKind.Shell
+    val answering = !shell && presentation.status.effective() == Status.NeedsYou && overlay == null
     val owner = state?.controller
     val readOnly = online && state?.attached == true && owner != Controller.You && overlay == null
+    val hostSupportsPastePhotos = activeFeatures.canPastePhotos()
+    val unsupportedHost = hasKnownCapabilities && !hostSupportsPastePhotos
+    val liveSupportsPastePhotos = online && host.liveFeatures.canPastePhotos() && connectionGeneration != 0L
+    val photoEligible = liveSupportsPastePhotos && enabled && !answering && !busy && sessionPresent
+    val reviewing = photoState.items.isNotEmpty()
+    val transferLocked = photoState.locked
+
+    val currentPhotoEligible by rememberUpdatedState(photoEligible)
+    val currentUnsupportedHost by rememberUpdatedState(unsupportedHost)
+    val currentDraft by rememberUpdatedState(draft)
+    val currentKeyboard by rememberUpdatedState(keyboard)
+    val currentReviewing by rememberUpdatedState(reviewing)
+    val currentPhotoState by rememberUpdatedState(photoState)
+    val currentBusy by rememberUpdatedState(busy)
+    val currentPresentation by rememberUpdatedState(presentation)
+
+    // Pause all NEW terminal input during photo transfer without dropping or truncating prior queued writes.
+    SideEffect {
+        controller.inputPaused = transferLocked
+    }
+    DisposableEffect(controller) {
+        onDispose { controller.inputPaused = false }
+    }
+    DisposableEffect(host, sessionId) {
+        onDispose {
+            pendingPickerInputs?.forEach { runCatching { it.cleanup() } }
+            pendingPickerInputs = null
+        }
+    }
+
+    LaunchedEffect(photoState.progress?.item, photoState.progress?.totalItems) {
+        val prog = photoState.progress ?: return@LaunchedEffect
+        announceForAccessibility(
+            hostView,
+            currentContext.getString(R.string.photo_uploading_announce, prog.item, prog.totalItems),
+        )
+    }
+
+    LaunchedEffect(photoState.unconfirmed) {
+        if (photoState.unconfirmed) {
+            announceForAccessibility(
+                hostView,
+                currentContext.getString(R.string.photo_delivery_unconfirmed_title),
+            )
+        }
+    }
+
+    fun evaluateLivePickerRecovery(): TerminalPickerRecoveryDecision {
+        val liveConn = host.connectionState.value
+        val liveGen = host.activeConnectionId()
+        val liveTerm = host.terminals.value[sessionId]
+        val liveOv = host.overview.value
+        val liveSession = liveOv?.sessions?.get(sessionId)
+        val liveOverlay = currentPresentation.overlay(liveTerm?.closedReason, attached = liveTerm?.attached == true)
+        val liveDraftState = photoDraftController.state.value
+        return resolveTerminalPhotoPickerRecovery(
+            connection = liveConn,
+            connectionGeneration = liveGen,
+            hasKnownCapabilities = host.hasKnownCapabilities.value,
+            activeFeatures = host.activeFeatures.value,
+            liveFeatures = host.liveFeatures,
+            terminalState = liveTerm,
+            sessionPresent = liveSession != null,
+            overlayPresent = liveOverlay != null,
+            controllerDisposed = controller.isDisposed,
+            controllerError = controller.error.value,
+            busy = currentBusy,
+            isAnsweringPrompt = host.isTerminalAnsweringPrompt(sessionId),
+            draftLockedOrUnconfirmed = liveDraftState.locked || liveDraftState.unconfirmed,
+            canDispatchPhotoPaste = host.canDispatchTerminalPhotoPaste(sessionId, liveGen),
+        )
+    }
+
+    fun addPhotos(inputs: List<PhotoInput>, fromPicker: Boolean = false): Boolean {
+        if (inputs.isEmpty()) return false
+        val savedPickerKeyboard = if (fromPicker) prePickerKeyboardOpen else null
+        if (fromPicker) prePickerKeyboardOpen = null
+        val liveDraftState = photoDraftController.state.value
+        val liveEligibleNow = evaluateLivePickerRecovery() == TerminalPickerRecoveryDecision.AcceptNow
+        if (!liveEligibleNow || liveDraftState.locked || liveDraftState.unconfirmed) {
+            inputs.forEach { runCatching { it.cleanup() } }
+            val liveUnsupported = (host.hasKnownCapabilities.value && !host.activeFeatures.value.canPastePhotos()) ||
+                (host.connectionState.value is HostConnectionState.Connected && !host.liveFeatures.canPastePhotos())
+            photoUnavailableMessage = if (liveUnsupported || currentUnsupportedHost) {
+                currentContext.getString(R.string.photo_terminal_unsupported)
+            } else {
+                currentContext.getString(R.string.photo_terminal_ineligible)
+            }
+            return false
+        }
+        if (inputs.size > liveDraftState.remaining) {
+            if (currentReviewing) {
+                photoDraftController.add(inputs)
+            } else {
+                inputs.forEach { runCatching { it.cleanup() } }
+                photoUnavailableMessage = currentContext.getString(R.string.photo_limit_count)
+            }
+            return false
+        }
+        if (!currentReviewing) {
+            host.setReviewReturnState(
+                sessionId = sessionId,
+                returnToDraft = currentDraft,
+                returnKeyboardOpen = savedPickerKeyboard ?: currentKeyboard,
+            )
+            if (currentDraft) {
+                host.updateDraft(
+                    sessionId = sessionId,
+                    draftText = draftFieldState.text.toString(),
+                    selectionStart = draftFieldState.selection.start,
+                    selectionEnd = draftFieldState.selection.end,
+                )
+            }
+        }
+        modifiers = 0
+        photoDraftController.add(inputs)
+        return true
+    }
+
+    val photoPicker = rememberPhotoPickerActions(
+        destinationKey = "terminal:${host.fingerprint}:$sessionId",
+        remaining = photoState.remaining,
+        onPhotosPicked = { inputs ->
+            when (evaluateLivePickerRecovery()) {
+                TerminalPickerRecoveryDecision.AcceptNow -> addPhotos(inputs, fromPicker = true)
+                TerminalPickerRecoveryDecision.WaitForRecovery -> {
+                    // Full-screen camera or picker can stop MainActivity and trigger background
+                    // detach/disconnect; hold the result across disconnected -> attached/None ->
+                    // snapshot completion -> Controller.You (without implicitly taking control).
+                    pendingPickerInputs?.forEach { runCatching { it.cleanup() } }
+                    pendingPickerInputs = inputs
+                }
+                TerminalPickerRecoveryDecision.Reject -> addPhotos(inputs, fromPicker = true)
+            }
+        },
+        onPickerCancelled = {
+            prePickerKeyboardOpen = null
+        },
+    )
+
+    fun launchLibraryWithSavedKeyboard() {
+        if (!currentReviewing) prePickerKeyboardOpen = currentKeyboard
+        photoPicker.launchLibrary(photoState.remaining)
+    }
+
+    fun launchCameraWithSavedKeyboard() {
+        if (!currentReviewing) prePickerKeyboardOpen = currentKeyboard
+        photoPicker.launchCamera()
+    }
+
+    // Settle held picker/camera results after foreground reconnect/reattach using live store state,
+    // treating attached/Controller.None and snapshotInProgress as transient while rejecting
+    // confirmed Desktop/Browser control, NeedsYou, ended session, or unsupported hosts.
+    LaunchedEffect(
+        pendingPickerInputs,
+        connection,
+        connectionGeneration,
+        state?.attached,
+        state?.controller,
+        state?.snapshotInProgress,
+        state?.closedReason,
+        sessionPresent,
+        photoEligible,
+        answering,
+        overlay,
+        activeFeatures,
+        hasKnownCapabilities,
+        failure,
+        busy,
+        photoState.locked,
+        photoState.unconfirmed,
+    ) {
+        val pending = pendingPickerInputs ?: return@LaunchedEffect
+        when (evaluateLivePickerRecovery()) {
+            TerminalPickerRecoveryDecision.AcceptNow -> {
+                pendingPickerInputs = null
+                addPhotos(pending, fromPicker = true)
+            }
+            TerminalPickerRecoveryDecision.Reject -> {
+                pendingPickerInputs = null
+                addPhotos(pending, fromPicker = true)
+            }
+            TerminalPickerRecoveryDecision.WaitForRecovery -> {
+                delay(8_000L)
+                if (pendingPickerInputs === pending) {
+                    pendingPickerInputs = null
+                    addPhotos(pending, fromPicker = true)
+                }
+            }
+        }
+    }
+
+    // Invalidate pending picker/camera requests only when the session itself ends.
+    LaunchedEffect(overlay) {
+        if (overlay != null) {
+            photoPicker.invalidate()
+        }
+    }
 
     fun takeModifiers(): Int = modifiers.also { modifiers = 0 }
 
+    fun insertAtDraftCursor(inserted: String) {
+        if (inserted.isEmpty()) return
+        draftFieldState.edit {
+            val start = selection.min.coerceIn(0, length)
+            val end = selection.max.coerceIn(start, length)
+            replace(start, end, inserted)
+            val cursor = (start + inserted.length).coerceIn(0, length)
+            selection = TextRange(cursor)
+        }
+    }
+
+    fun pastePlainText(text: String) {
+        if (text.isEmpty() || transferLocked) return
+        if (draft && !reviewing) {
+            insertAtDraftCursor(text)
+        } else {
+            view.flushComposing()
+            val bytes = controller.engine.paste(text)
+            if (bytes.isNotEmpty()) controller.send(bytes)
+        }
+    }
+
     fun press(token: String) {
+        if (transferLocked) return
         when (token) {
             "ctrl" -> {
                 modifiers = modifiers xor CTRL
@@ -737,6 +1051,20 @@ internal fun TerminalPaneBody(
                 modifiers = modifiers xor ALT
                 return
             }
+        }
+        if (token == "paste") {
+            val clipImages = extractImageInputsFromClipboard(context, clipboard)
+            if (clipImages.isNotEmpty()) {
+                addPhotos(clipImages)
+                return
+            }
+            val text = clipboard?.readText(context).orEmpty()
+            pastePlainText(text)
+            return
+        }
+        if (draft && !reviewing && modifiers == 0 && token in setOf("/", "@", "|", "~")) {
+            insertAtDraftCursor(token)
+            return
         }
         view.flushComposing()
         val bytes = encodeKeyBarToken(
@@ -748,12 +1076,68 @@ internal fun TerminalPaneBody(
         if (bytes.isNotEmpty()) controller.send(bytes)
     }
 
-    LaunchedEffect(enabled, draft, overlay) {
-        if (overlay != null || (!opened && !prefs.terminalKeyboardOnOpen)) view.keyboard(false)
-        if (enabled && !draft) {
+    fun restoreAfterReview() {
+        val saved = host.terminals.value[sessionId]
+        val shouldReturnToDraft = saved?.returnToDraftAfterReview == true
+        val shouldRestoreKeyboard = saved?.returnKeyboardOpenAfterReview == true
+        host.setReviewReturnState(sessionId, returnToDraft = false, returnKeyboardOpen = false)
+        draftFocusOnOpen = shouldRestoreKeyboard
+        draft = shouldReturnToDraft
+        if (!shouldReturnToDraft) {
             view.requestFocus()
-            if (!opened && prefs.terminalKeyboardOnOpen) view.post { view.keyboard(true) }
-            opened = true
+            if (shouldRestoreKeyboard) {
+                view.post { view.keyboard(true) }
+            }
+        }
+    }
+
+    fun deliverPhotos() {
+        val gen = host.activeConnectionId()
+        if (!photoEligible || gen == 0L || !photoState.ready) return
+        host.startPasteTerminalPhotos(
+            sessionId = sessionId,
+            generation = gen,
+        )
+    }
+
+    LaunchedEffect(photoState.lastCompletion?.id) {
+        val completion = photoState.lastCompletion ?: return@LaunchedEffect
+        photoDraftController.consumeCompletion(completion.id)
+        when (val result = completion.result) {
+            is PhotoDeliveryResult.Confirmed -> {
+                val msg = currentContext.resources.getQuantityString(
+                    R.plurals.photo_pasted_paths,
+                    result.count,
+                    result.count,
+                )
+                pastedNotice = msg
+                announceForAccessibility(hostView, msg)
+                restoreAfterReview()
+            }
+            is PhotoDeliveryResult.Failed -> {
+                val msg = result.message ?: currentContext.getString(R.string.photo_upload_interrupted)
+                announceForAccessibility(hostView, msg)
+            }
+            PhotoDeliveryResult.Unconfirmed, PhotoDeliveryResult.Cancelled -> Unit
+        }
+    }
+
+    LaunchedEffect(enabled, draft, reviewing, overlay) {
+        if (overlay != null) {
+            view.keyboard(false)
+            return@LaunchedEffect
+        }
+        if (!opened) {
+            if (!prefs.terminalKeyboardOnOpen) view.keyboard(false)
+            if (enabled && !reviewing) {
+                if (!draft) {
+                    view.requestFocus()
+                    if (prefs.terminalKeyboardOnOpen) view.post { view.keyboard(true) }
+                }
+                opened = true
+            }
+        } else if (enabled && !draft && !reviewing) {
+            view.requestFocus()
         }
     }
 
@@ -811,6 +1195,26 @@ internal fun TerminalPaneBody(
                         it.canAttach = state != null && sessionPresent && online && overlay == null && failure == null
                         it.onKey = { key, mods -> controller.send(controller.engine.key(key, mods or takeModifiers())) }
                         it.onText = { text, mods -> controller.send(controller.engine.text(text, mods or takeModifiers())) }
+                        it.onPasteText = { text -> pastePlainText(text) }
+                        it.onPastePhotos = { images -> addPhotos(images) }
+                        it.onCommitImage = { uri: Uri, release: () -> Unit ->
+                            val released = AtomicBoolean(false)
+                            val releaseOnce = {
+                                if (released.compareAndSet(false, true)) release()
+                            }
+                            val appCtx = currentContext.applicationContext
+                            val name = runCatching { PhotoUriReader.resolveDisplayName(appCtx.contentResolver, uri) }.getOrDefault("Photo")
+                            val input = PhotoInput(
+                                name = name,
+                                cleanup = releaseOnce,
+                            ) {
+                                withContext(Dispatchers.IO) {
+                                    PhotoUriReader.readBounded(appCtx.contentResolver, uri)
+                                }
+                            }
+                            addPhotos(listOf(input))
+                        }
+                        it.inputPaused = reviewing || transferLocked
                         it.live = enabled && !draft
                         it.configure(prefs, colors.spec)
                         it.viewport()
@@ -827,27 +1231,107 @@ internal fun TerminalPaneBody(
                 )
             }
         }
-        if (draft && overlay == null) {
-            val text = state?.draftText.orEmpty()
+
+        val activePastedNotice = pastedNotice
+        if (activePastedNotice != null && overlay == null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(colors.accentTint)
+                    .padding(horizontal = 14.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(RunnerIcons.Check, null, tint = colors.accentText, modifier = Modifier.size(16.dp))
+                Text(
+                    text = activePastedNotice,
+                    color = colors.accentText,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+            }
+        }
+
+        if (reviewing && overlay == null) {
+            HorizontalDivider(color = colors.line)
+            TerminalPhotoReviewPanel(
+                hostName = hostName,
+                sessionTitle = reviewDestinationTitle,
+                state = photoState,
+                eligible = photoEligible,
+                unsupported = unsupportedHost,
+                onAddLibrary = ::launchLibraryWithSavedKeyboard,
+                onAddCamera = ::launchCameraWithSavedKeyboard,
+                onRemove = { itemId ->
+                    photoDraftController.remove(itemId)
+                    if (photoDraftController.state.value.items.isEmpty()) {
+                        restoreAfterReview()
+                    }
+                },
+                onShrink = { itemId -> photoDraftController.shrink(itemId) },
+                onCancelReview = {
+                    photoDraftController.discard()
+                    restoreAfterReview()
+                },
+                onCancelTransfer = { photoDraftController.cancel(interrupted = false) },
+                onCheckedDestination = { photoDraftController.checkedDestination() },
+                onPastePhotos = ::deliverPhotos,
+            )
+        } else if (draft && overlay == null) {
+            HorizontalDivider(color = colors.line)
             DraftPanel(
-                text = text,
-                enabled = enabled,
-                showKeyboard = opened || prefs.terminalKeyboardOnOpen,
-                onChange = { host.updateDraft(sessionId, it) },
-                onCancel = { draft = false; view.keyboard(false) },
+                textFieldState = draftFieldState,
+                sendEnabled = enabled && !answering && !sendingDraft && !transferLocked,
+                showKeyboard = draftFocusOnOpen,
+                showPhotoButton = hostSupportsPastePhotos && !answering,
+                photosEnabled = photoEligible && photoState.remaining > 0,
+                onAddLibrary = ::launchLibraryWithSavedKeyboard,
+                onAddCamera = ::launchCameraWithSavedKeyboard,
+                onReceiveImages = { images -> addPhotos(images) },
+                onCancel = {
+                    host.clearDraft(sessionId)
+                    draftFieldState.edit { replace(0, length, "") }
+                    opened = true
+                    draft = false
+                    imeController?.hide()
+                    view.keyboard(false)
+                },
                 onSend = {
-                    val paste = controller.engine.paste(text)
+                    if (sendingDraft || !enabled || answering || transferLocked) return@DraftPanel
+                    val textToSend = draftFieldState.text.toString()
+                    if (textToSend.isEmpty()) return@DraftPanel
+                    host.updateDraft(
+                        sessionId = sessionId,
+                        draftText = textToSend,
+                        selectionStart = draftFieldState.selection.start,
+                        selectionEnd = draftFieldState.selection.end,
+                    )
+                    val paste = controller.engine.paste(textToSend)
                     val enter = controller.engine.key(TerminalKey.Enter)
-                    if (paste.isNotEmpty() && enter.isNotEmpty()) {
-                        controller.send(paste + enter, text)
-                        draft = false
-                    } else {
+                    if (paste.isEmpty() || enter.isEmpty()) {
                         controller.error.value = encodeDraftFailedMsg
+                        return@DraftPanel
+                    }
+                    sendingDraft = true
+                    scope.launch {
+                        try {
+                            controller.sendDraftAndAwait(paste + enter, textToSend)
+                                .onSuccess {
+                                    opened = true
+                                    draft = false
+                                    imeController?.hide()
+                                    view.keyboard(false)
+                                }
+                        } finally {
+                            sendingDraft = false
+                        }
                     }
                 },
             )
-        } else {
-            if (presentation.status == Status.NeedsYou && overlay == null) {
+        }
+
+        if (overlay == null) {
+            if (answering && !draft && !reviewing) {
                 HorizontalDivider(color = colors.line)
                 Text(
                     text = stringResource(R.string.terminal_needs_you_hint),
@@ -859,22 +1343,125 @@ internal fun TerminalPaneBody(
                         .padding(horizontal = 14.dp, vertical = 6.dp),
                 )
             }
+            val keyBarInDraftMode = draft || (reviewing && state?.returnToDraftAfterReview == true)
+            val keyBarEnabled = when {
+                transferLocked -> false
+                reviewing -> answering && enabled
+                else -> enabled
+            }
             KeyBar(
                 keys = when {
-                    presentation.status == Status.NeedsYou -> listOf("up", "down", "return", "esc")
+                    answering -> listOf("up", "down", "return", "esc")
                     shell -> prefs.shellKeyRow
                     else -> prefs.agentKeyRow
                 },
-                enabled = enabled,
+                enabled = keyBarEnabled,
                 docked = keyboard,
                 mods = modifiers,
-                moreKeys = if (presentation.status == Status.NeedsYou) null else terminalMoreKeys(shell),
+                moreKeys = if (answering) null else terminalMoreKeys(shell),
+                draftMode = keyBarInDraftMode,
+                showAddMenu = hostSupportsPastePhotos && !answering,
+                photosEnabled = photoEligible && photoState.remaining > 0,
                 onKey = ::press,
-                onDraft = { modifiers = 0; opened = true; draft = true },
+                onDraft = { modifiers = 0; draftFocusOnOpen = true; opened = true; draft = true },
+                onAddLibrary = ::launchLibraryWithSavedKeyboard,
+                onAddCamera = ::launchCameraWithSavedKeyboard,
+                onLive = {
+                    modifiers = 0
+                    opened = true
+                    draft = false
+                    view.requestFocus()
+                },
                 onKeyboard = { view.keyboard(!keyboard) },
             )
         }
     }
+
+    val warning = photoUnavailableMessage
+    if (warning != null) {
+        AlertDialog(
+            onDismissRequest = { photoUnavailableMessage = null },
+            title = { Text(stringResource(R.string.photo_unavailable_title)) },
+            text = { Text(warning) },
+            confirmButton = {
+                TextButton(onClick = { photoUnavailableMessage = null }) {
+                    Text(stringResource(R.string.common_close))
+                }
+            },
+        )
+    }
+}
+
+internal enum class TerminalPickerRecoveryDecision {
+    AcceptNow,
+    WaitForRecovery,
+    Reject,
+}
+
+/**
+ * Pure foreground recovery decision for terminal photo picker and camera results.
+ * Treats detached, disconnected/connecting, `attached=true` with `Controller.None` (awaiting
+ * `Resized`), and `snapshotInProgress=true` as transient recovery states while immediately
+ * rejecting confirmed competing owners (`Desktop`/`Browser`), pending prompts, ended sessions,
+ * or unsupported hosts.
+ */
+internal fun resolveTerminalPhotoPickerRecovery(
+    connection: HostConnectionState,
+    connectionGeneration: Long,
+    hasKnownCapabilities: Boolean,
+    activeFeatures: Set<String>,
+    liveFeatures: Set<String>,
+    terminalState: com.wycstudios.runner.android.stores.TerminalSessionState?,
+    sessionPresent: Boolean,
+    overlayPresent: Boolean,
+    controllerDisposed: Boolean,
+    controllerError: String?,
+    busy: Boolean,
+    isAnsweringPrompt: Boolean,
+    draftLockedOrUnconfirmed: Boolean,
+    canDispatchPhotoPaste: Boolean,
+): TerminalPickerRecoveryDecision {
+    if (controllerDisposed || overlayPresent || draftLockedOrUnconfirmed || isAnsweringPrompt) {
+        return TerminalPickerRecoveryDecision.Reject
+    }
+    if (terminalState?.closedReason != null || controllerError != null) {
+        return TerminalPickerRecoveryDecision.Reject
+    }
+    if (hasKnownCapabilities && !activeFeatures.canPastePhotos()) {
+        return TerminalPickerRecoveryDecision.Reject
+    }
+    if (connection is HostConnectionState.Connected && !liveFeatures.canPastePhotos()) {
+        return TerminalPickerRecoveryDecision.Reject
+    }
+    val confirmedCompetingOwner = terminalState?.attached == true &&
+        (terminalState.controller == Controller.Desktop || terminalState.controller is Controller.Browser)
+    if (confirmedCompetingOwner) {
+        return TerminalPickerRecoveryDecision.Reject
+    }
+    val permanentlyOffline = when (connection) {
+        HostConnectionState.Disconnected,
+        HostConnectionState.Connecting,
+        is HostConnectionState.Connected,
+        -> false
+        is HostConnectionState.Paused,
+        is HostConnectionState.RouteDisabled,
+        is HostConnectionState.Revoked,
+        is HostConnectionState.RelaySignedOut,
+        is HostConnectionState.Error,
+        -> true
+    }
+    if (permanentlyOffline) {
+        return TerminalPickerRecoveryDecision.Reject
+    }
+    if (connection is HostConnectionState.Connected &&
+        connectionGeneration != 0L &&
+        sessionPresent &&
+        !busy &&
+        canDispatchPhotoPaste
+    ) {
+        return TerminalPickerRecoveryDecision.AcceptNow
+    }
+    return TerminalPickerRecoveryDecision.WaitForRecovery
 }
 
 internal fun encodeKeyBarToken(

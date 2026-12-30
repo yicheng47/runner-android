@@ -1527,7 +1527,7 @@ private fun SessionsRootTopBar(
                     DropdownMenuItem(
                         enabled = hostConnected,
                         leadingIcon = {
-                            Icon(RunnerIcons.Terminal, null, tint = colors.fg2, modifier = Modifier.size(18.dp))
+                            Icon(RunnerIcons.SquareTerminal, null, tint = colors.fg2, modifier = Modifier.size(18.dp))
                         },
                         text = { Text(stringResource(R.string.sessions_new_terminal), color = if (hostConnected) colors.fg else colors.fg3) },
                         onClick = onNewTerminal,

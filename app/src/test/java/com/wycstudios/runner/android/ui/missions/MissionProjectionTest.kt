@@ -1,7 +1,9 @@
 package com.wycstudios.runner.android.ui.missions
 
 import com.wycstudios.runner.android.models.companion.Ask
+import com.wycstudios.runner.android.models.companion.AttachmentKind
 import com.wycstudios.runner.android.models.companion.FeedAppended
+import com.wycstudios.runner.android.models.companion.FeedAttachment
 import com.wycstudios.runner.android.models.companion.FeedContent
 import com.wycstudios.runner.android.models.companion.FeedEntry
 import com.wycstudios.runner.android.models.companion.HostMessage
@@ -10,14 +12,23 @@ import com.wycstudios.runner.android.models.companion.Mission
 import com.wycstudios.runner.android.models.companion.MissionPhase
 import com.wycstudios.runner.android.models.companion.MissionState
 import com.wycstudios.runner.android.models.companion.Overview
+import com.wycstudios.runner.android.models.companion.POST_ATTACHMENTS_FEATURE
+import com.wycstudios.runner.android.models.companion.POST_FEATURE
 import com.wycstudios.runner.android.models.companion.QuestionOutcome
 import com.wycstudios.runner.android.models.companion.QuestionUpdateStatus
 import com.wycstudios.runner.android.models.companion.Session
 import com.wycstudios.runner.android.models.companion.SessionKind
 import com.wycstudios.runner.android.models.companion.SessionStatus
 import com.wycstudios.runner.android.models.companion.Status
+import com.wycstudios.runner.android.models.companion.UPLOAD_FEATURE
+import com.wycstudios.runner.android.services.photos.PhotoDraftItem
+import com.wycstudios.runner.android.services.photos.PhotoDraftState
+import com.wycstudios.runner.android.services.photos.PhotoPayload
+import com.wycstudios.runner.android.services.photos.PhotoSourceFormat
+import com.wycstudios.runner.android.services.photos.PreparedPhoto
 import com.wycstudios.runner.android.stores.HostStore
 import com.wycstudios.runner.android.stores.MissionFeedState
+import com.wycstudios.runner.android.stores.MissionRecipientSelection
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
@@ -221,20 +232,62 @@ class MissionProjectionTest {
     }
 
     @Test
-    fun skipsAttachmentOnlyPostsAndKeepsCaptionsInOrder() {
+    fun keepsAttachmentOnlyPostsAndComputesImageAndOtherCountsWithoutDoubleCounting() {
+        val img = FeedAttachment(index = 0, kind = AttachmentKind.Image, name = "shot.png", bytes = 4096, width = 800, height = 600)
+        val missingImg = FeedAttachment(index = 1, kind = AttachmentKind.Image, name = "gone.png", missing = true)
+        val file = FeedAttachment(index = 2, kind = AttachmentKind.File, name = "trace.log", bytes = 1024)
+        val unknown = FeedAttachment(index = 3, kind = AttachmentKind.Unrecognized("audio"), name = "note.ogg")
         val feed = MissionFeedState(
             missionId = "m-1",
             entries = listOf(
                 FeedEntry("e1", "2026-10-20T09:00:00Z", "coder", emptyList(), FeedContent.Message("Before")),
-                FeedEntry("e2", "2026-10-20T09:01:00Z", "human", emptyList(), FeedContent.Message("", attachmentCount = 1)),
-                FeedEntry("e3", "2026-10-20T09:02:00Z", "coder", emptyList(), FeedContent.Message("  ", attachmentCount = 2)),
-                FeedEntry("e4", "2026-10-20T09:03:00Z", "human", emptyList(), FeedContent.Message("**After**", attachmentCount = 1)),
+                FeedEntry(
+                    "e2",
+                    "2026-10-20T09:01:00Z",
+                    "human",
+                    emptyList(),
+                    FeedContent.Message("", attachmentCount = 1, attachments = listOf(img)),
+                ),
+                FeedEntry(
+                    "e3",
+                    "2026-10-20T09:02:00Z",
+                    "coder",
+                    emptyList(),
+                    FeedContent.Message("  ", attachmentCount = 2),
+                ),
+                FeedEntry(
+                    "e4",
+                    "2026-10-20T09:03:00Z",
+                    "human",
+                    emptyList(),
+                    FeedContent.Message(
+                        "**After**",
+                        attachmentCount = 4,
+                        attachments = listOf(img, missingImg, file, unknown),
+                    ),
+                ),
             ),
         )
 
         val rows = MissionProjector.projectFeed(null, feed, zoneId = ZoneOffset.UTC).rows
-        assertEquals(listOf("msg:e1", "msg:e4"), rows.map { it.key })
-        assertEquals("**After**", (rows.last() as MissionFeedRow.MessageRow).text)
+        assertEquals(listOf("msg:e1", "msg:e2", "msg:e3", "msg:e4"), rows.map { it.key })
+
+        val photoOnly = rows[1] as MissionFeedRow.MessageRow
+        assertEquals("", photoOnly.text)
+        assertEquals(1, photoOnly.imageAttachments.size)
+        assertEquals(0, photoOnly.otherAttachmentCount(canReadPhotos = true))
+        assertEquals(1, photoOnly.otherAttachmentCount(canReadPhotos = false))
+
+        val countOnly = rows[2] as MissionFeedRow.MessageRow
+        assertTrue(countOnly.imageAttachments.isEmpty())
+        assertEquals(2, countOnly.otherAttachmentCount(canReadPhotos = true))
+        assertEquals(2, countOnly.otherAttachmentCount(canReadPhotos = false))
+
+        val mixed = rows[3] as MissionFeedRow.MessageRow
+        assertEquals("**After**", mixed.text)
+        assertEquals(2, mixed.imageAttachments.size)
+        assertEquals(2, mixed.otherAttachmentCount(canReadPhotos = true))
+        assertEquals(4, mixed.otherAttachmentCount(canReadPhotos = false))
     }
 
     @Test
@@ -505,7 +558,7 @@ class MissionProjectionTest {
     @Test
     fun recipientAddressingTogglesCrewAndSpecificAgentHandles() {
         assertEquals("Crew", MissionProjector.formatRecipientPill(emptyList()))
-        assertEquals("Message the crew", MissionProjector.formatComposerPlaceholder(emptyList()))
+        assertEquals("Message the crew or @someone", MissionProjector.formatComposerPlaceholder(emptyList()))
 
         val one = MissionProjector.toggleRecipient(emptyList(), "@coder")
         assertEquals(listOf("coder"), one)
@@ -520,6 +573,113 @@ class MissionProjectionTest {
         val backToOne = MissionProjector.toggleRecipient(two, "coder")
         assertEquals(listOf("reviewer"), backToOne)
         assertEquals(emptyList<String>(), MissionProjector.toggleRecipient(backToOne, "reviewer"))
+
+        // Leading @ extraction, stripping, blocking, multi-selection with session replacement, and send gating.
+        assertEquals("", MissionProjector.extractLeadingAtHandle("@", hasExplicitRecipients = false))
+        assertEquals("cod", MissionProjector.extractLeadingAtHandle("  @cod", hasExplicitRecipients = false))
+        assertEquals("coder", MissionProjector.extractLeadingAtHandle("@coder, please review", hasExplicitRecipients = false))
+        assertEquals("coder", MissionProjector.extractLeadingAtHandle("@coder: fix", hasExplicitRecipients = false))
+        assertNull(MissionProjector.extractLeadingAtHandle("@coder hello", hasExplicitRecipients = true))
+        assertEquals("please review", MissionProjector.stripLeadingAtToken("  @coder, please review"))
+        assertEquals("fix", MissionProjector.stripLeadingAtToken("@coder: fix"))
+        assertEquals("hello", MissionProjector.stripLeadingAtToken("@coder hello"))
+        assertTrue(MissionProjector.hasBlockedLeadingAt("@unknown check", hasExplicitRecipients = false))
+        assertFalse(MissionProjector.hasBlockedLeadingAt("@unknown check", hasExplicitRecipients = true))
+
+        val sel1 = MissionProjector.toggleRecipientSelection(emptyList(), "coder", "s-1")
+        val sel2 = MissionProjector.toggleRecipientSelection(sel1, "reviewer", "s-2")
+        assertEquals(
+            listOf(MissionRecipientSelection("coder", "s-1"), MissionRecipientSelection("reviewer", "s-2")),
+            sel2,
+        )
+        // Rejoining member with a new sessionId replaces the stale binding instead of removing the handle.
+        val replaced = MissionProjector.toggleRecipientSelection(sel2, "coder", "s-99")
+        assertEquals(
+            listOf(MissionRecipientSelection("coder", "s-99"), MissionRecipientSelection("reviewer", "s-2")),
+            replaced,
+        )
+
+        val fullFeatures = setOf(POST_FEATURE, UPLOAD_FEATURE, POST_ATTACHMENTS_FEATURE)
+        val readyPhoto = PhotoDraftState(
+            items = listOf(
+                PhotoDraftItem(
+                    photo = PreparedPhoto(
+                        payload = PhotoPayload.InMemory(byteArrayOf(1, 2, 3)),
+                        mediaType = "image/png",
+                        name = "a.png",
+                        width = 100,
+                        height = 100,
+                        thumbnailPng = byteArrayOf(1),
+                        sourceFormat = PhotoSourceFormat.Png,
+                    ),
+                    preparing = false,
+                ),
+            ),
+        )
+        // Blocked by leading @ even with ready photos.
+        assertFalse(
+            MissionProjector.canSendMissionPost(
+                online = true,
+                isRunning = true,
+                liveFeatures = fullFeatures,
+                sending = false,
+                text = "@typo check this",
+                selectedRecipients = emptyList(),
+                unavailableRecipients = emptySet(),
+                photoState = readyPhoto,
+            ),
+        )
+        // Photo-only post allowed without caption when online + running + capable.
+        assertTrue(
+            MissionProjector.canSendMissionPost(
+                online = true,
+                isRunning = true,
+                liveFeatures = fullFeatures,
+                sending = false,
+                text = "",
+                selectedRecipients = sel2,
+                unavailableRecipients = emptySet(),
+                photoState = readyPhoto,
+            ),
+        )
+        // Blocked when any selected recipient is unavailable.
+        assertFalse(
+            MissionProjector.canSendMissionPost(
+                online = true,
+                isRunning = true,
+                liveFeatures = fullFeatures,
+                sending = false,
+                text = "hi",
+                selectedRecipients = sel2,
+                unavailableRecipients = setOf("coder"),
+                photoState = readyPhoto,
+            ),
+        )
+        // Blocked on legacy host lacking upload/postAttachments while plain text stays allowed.
+        assertFalse(
+            MissionProjector.canSendMissionPost(
+                online = true,
+                isRunning = true,
+                liveFeatures = setOf(POST_FEATURE),
+                sending = false,
+                text = "hi",
+                selectedRecipients = emptyList(),
+                unavailableRecipients = emptySet(),
+                photoState = readyPhoto,
+            ),
+        )
+        assertTrue(
+            MissionProjector.canSendMissionPost(
+                online = true,
+                isRunning = true,
+                liveFeatures = setOf(POST_FEATURE),
+                sending = false,
+                text = "hi",
+                selectedRecipients = emptyList(),
+                unavailableRecipients = emptySet(),
+                photoState = PhotoDraftState(),
+            ),
+        )
     }
 
     @Test

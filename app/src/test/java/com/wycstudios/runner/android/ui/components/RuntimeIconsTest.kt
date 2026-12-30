@@ -74,6 +74,7 @@ class RuntimeIconsTest {
         assertEquals(dark.accent, shellDark.tint)
         assertEquals(1f, shellDark.alpha, 0.0001f)
         assertEquals(0.45f, resolveRuntimeMark("shell", dark, stopped = true).alpha, 0.0001f)
+        assertEquals(RunnerIcons.SquareTerminal, resolveRuntimeFallbackIcon(RuntimeMarkKind.Shell))
 
         val shellLight = resolveRuntimeMark("shell", light, stopped = false)
         assertEquals(light.accent, shellLight.tint)
@@ -85,6 +86,9 @@ class RuntimeIconsTest {
             assertEquals(dark.fg2, resolved.tint)
             assertEquals(0.45f, resolveRuntimeMark(unknown, light, stopped = true).alpha, 0.0001f)
         }
+        assertEquals(RunnerIcons.Terminal, resolveRuntimeFallbackIcon(RuntimeMarkKind.Unknown))
+        assertTrue(RunnerIcons.SquareTerminal != RunnerIcons.Terminal)
+        assertTrue(RunnerIcons.SquareTerminal != RunnerIcons.Columns2)
     }
 
     @Test

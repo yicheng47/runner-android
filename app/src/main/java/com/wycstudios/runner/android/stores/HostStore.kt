@@ -35,6 +35,7 @@ import com.wycstudios.runner.android.models.companion.ProjectCreatedResult
 import com.wycstudios.runner.android.models.companion.Resized
 import com.wycstudios.runner.android.models.companion.Session
 import com.wycstudios.runner.android.models.companion.SessionCreatedResult
+import com.wycstudios.runner.android.models.companion.SessionKind
 import com.wycstudios.runner.android.models.companion.SessionRequest
 import com.wycstudios.runner.android.models.companion.SessionStatus
 import com.wycstudios.runner.android.models.companion.Snapshot
@@ -43,17 +44,29 @@ import com.wycstudios.runner.android.models.companion.StatusPush
 import com.wycstudios.runner.android.models.companion.TERMINAL_CHUNK_SIZE
 import com.wycstudios.runner.android.models.companion.Tab
 import com.wycstudios.runner.android.models.companion.TerminalBytes
+import com.wycstudios.runner.android.models.companion.TerminalPasteUploadsRequest
+import com.wycstudios.runner.android.models.companion.TerminalPasteUploadsResult
 import com.wycstudios.runner.android.models.companion.ViewportRequest
 import com.wycstudios.runner.android.models.companion.Welcome
 import com.wycstudios.runner.android.models.companion.WorktreeSpec
+import com.wycstudios.runner.android.models.companion.canPastePhotos
+import com.wycstudios.runner.android.models.companion.canPostPhotos
 import com.wycstudios.runner.android.models.companion.terminalChunks
 import com.wycstudios.runner.android.services.connection.HostClient
 import com.wycstudios.runner.android.services.connection.HostConnectionState
 import com.wycstudios.runner.android.services.connection.HostEvent
 import com.wycstudios.runner.android.services.connection.OutboundWriteStatus
+import com.wycstudios.runner.android.services.connection.PhotoChannel
 import com.wycstudios.runner.android.services.connection.ReceiptToken
 import com.wycstudios.runner.android.services.connection.monotonicTimeMs
+import com.wycstudios.runner.android.services.photos.AndroidPhotoCodec
+import com.wycstudios.runner.android.services.photos.FeedImageStore
+import com.wycstudios.runner.android.services.photos.PhotoDeliveryResult
+import com.wycstudios.runner.android.services.photos.PhotoDraftController
+import com.wycstudios.runner.android.services.photos.PhotoImageCodec
+import com.wycstudios.runner.android.services.photos.PhotoPayload
 import com.wycstudios.runner.android.terminal.TerminalController
+import com.wycstudios.runner.android.ui.missions.MissionPresentation
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -76,6 +89,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.decodeFromJsonElement
+import java.util.concurrent.atomic.AtomicLong
 
 data class MissionFeedState(
     val missionId: String,
@@ -88,10 +102,20 @@ data class MissionFeedState(
     val hasLoadedPage: Boolean = false,
 )
 
+data class MissionRecipientSelection(
+    val handle: String,
+    val sessionId: String? = null,
+)
+
 data class MissionComposeDraft(
     val text: String = "",
     val recipients: List<String> = emptyList(),
-)
+    val selectedRecipients: List<MissionRecipientSelection> = recipients.map { MissionRecipientSelection(it) },
+    val unavailableRecipients: Set<String> = emptySet(),
+) {
+    val hasUnavailableRecipient: Boolean
+        get() = unavailableRecipients.isNotEmpty()
+}
 
 /**
  * Opaque identity of a single deferred terminal frame on a specific live connection.
@@ -160,6 +184,11 @@ data class TerminalSessionState(
     val unackedReceipts: Int = 0,
     val ackedCreditBytes: Long = 0L,
     val draftText: String = "",
+    val draftSelectionStart: Int = -1,
+    val draftSelectionEnd: Int = -1,
+    val draftExternalRevision: Long = 0L,
+    val returnToDraftAfterReview: Boolean = false,
+    val returnKeyboardOpenAfterReview: Boolean = false,
     val closedReason: ClosedReason? = null,
     val clipboardTarget: String? = null,
     val clipboardText: String? = null,
@@ -199,6 +228,11 @@ class HostStore(
     private val maxReplayBytes: Int = DEFAULT_MAX_REPLAY_BYTES,
     private val onActivity: (() -> Unit)? = null,
     private val monotonicMs: () -> Long = ::monotonicTimeMs,
+    private val photoCodec: PhotoImageCodec = AndroidPhotoCodec,
+    private val photoPayloadStore: (ByteArray) -> PhotoPayload = { PhotoPayload.InMemory(it) },
+    feedImageValidator: (ByteArray) -> Boolean = { bytes ->
+        AndroidPhotoCodec.validateDecodedImageBounds(bytes) != null
+    },
 ) {
     private data class DesiredAttachment(
         val cols: Int,
@@ -264,6 +298,82 @@ class HostStore(
     private val _connectionState = MutableStateFlow<HostConnectionState>(HostConnectionState.Disconnected)
     val connectionState: StateFlow<HostConnectionState> = _connectionState.asStateFlow()
 
+    private val _connectionGeneration = MutableStateFlow(0L)
+    val connectionGeneration: StateFlow<Long> = _connectionGeneration.asStateFlow()
+
+    private val _activeFeatures = MutableStateFlow<Set<String>>(emptySet())
+    val activeFeatures: StateFlow<Set<String>> = _activeFeatures.asStateFlow()
+
+    private val _hasKnownCapabilities = MutableStateFlow(false)
+    val hasKnownCapabilities: StateFlow<Boolean> = _hasKnownCapabilities.asStateFlow()
+
+    val feedImageStore: FeedImageStore = FeedImageStore(validateImageBytes = feedImageValidator)
+
+    private val photoDraftsLock = Any()
+    private val terminalPhotoDrafts = LinkedHashMap<String, PhotoDraftController>()
+    private val missionPhotoDrafts = LinkedHashMap<String, PhotoDraftController>()
+
+    @Volatile
+    private var lastKnownFeatures: Set<String> = emptySet()
+
+    val liveFeatures: Set<String>
+        get() = (_connectionState.value as? HostConnectionState.Connected)?.welcome?.features?.toSet().orEmpty()
+
+    fun photoChannel(): PhotoChannel? = boundClient
+
+    fun terminalPhotoDraft(sessionId: String): PhotoDraftController = synchronized(photoDraftsLock) {
+        terminalPhotoDrafts.getOrPut(sessionId) {
+            PhotoDraftController(
+                scope = scope,
+                codec = photoCodec,
+                payloadStore = photoPayloadStore,
+            )
+        }
+    }
+
+    fun missionPhotoDraft(missionId: String): PhotoDraftController = synchronized(photoDraftsLock) {
+        missionPhotoDrafts.getOrPut(missionId) {
+            PhotoDraftController(
+                scope = scope,
+                codec = photoCodec,
+                payloadStore = photoPayloadStore,
+            )
+        }
+    }
+
+    fun clearFeedImageCache() {
+        feedImageStore.clear()
+    }
+
+    private fun interruptAllPhotoUploads() {
+        val all = synchronized(photoDraftsLock) {
+            terminalPhotoDrafts.values.toList() + missionPhotoDrafts.values.toList()
+        }
+        for (draft in all) {
+            draft.cancel(interrupted = true)
+        }
+    }
+
+    private fun interruptTerminalPhotoUpload(sessionId: String) {
+        synchronized(photoDraftsLock) { terminalPhotoDrafts[sessionId] }?.cancel(interrupted = true)
+    }
+
+    private fun clearAllPhotoDrafts() {
+        val all = synchronized(photoDraftsLock) {
+            val copy = terminalPhotoDrafts.values.toList() + missionPhotoDrafts.values.toList()
+            terminalPhotoDrafts.clear()
+            missionPhotoDrafts.clear()
+            copy
+        }
+        for (draft in all) {
+            draft.forceClear()
+        }
+    }
+
+    private fun clearTerminalPhotoDraft(sessionId: String) {
+        synchronized(photoDraftsLock) { terminalPhotoDrafts.remove(sessionId) }?.forceClear()
+    }
+
     private val _overview = MutableStateFlow<Overview?>(null)
     val overview: StateFlow<Overview?> = _overview.asStateFlow()
     private val _isLoadingOverview = MutableStateFlow(false)
@@ -282,6 +392,10 @@ class HostStore(
 
     private val _missionDrafts = MutableStateFlow<Map<String, MissionComposeDraft>>(emptyMap())
     val missionDrafts: StateFlow<Map<String, MissionComposeDraft>> = _missionDrafts.asStateFlow()
+
+    private val nextExternalDraftRevision = AtomicLong(1L)
+    private val _missionDraftExternalRevisions = MutableStateFlow<Map<String, Long>>(emptyMap())
+    val missionDraftExternalRevisions: StateFlow<Map<String, Long>> = _missionDraftExternalRevisions.asStateFlow()
 
     private val _questionReplyDrafts = MutableStateFlow<Map<Pair<String, String>, String>>(emptyMap())
     val questionReplyDrafts: StateFlow<Map<Pair<String, String>, String>> = _questionReplyDrafts.asStateFlow()
@@ -345,7 +459,15 @@ class HostStore(
                 }
             }
             _terminals.update { map ->
-                map + (id to TerminalSessionState(id, draftText = map[id]?.draftText.orEmpty(), closedReason = initialClosedReason))
+                val prior = map[id]
+                map + (id to TerminalSessionState(
+                    sessionId = id,
+                    draftText = prior?.draftText.orEmpty(),
+                    draftSelectionStart = prior?.draftSelectionStart ?: -1,
+                    draftSelectionEnd = prior?.draftSelectionEnd ?: -1,
+                    draftExternalRevision = prior?.draftExternalRevision ?: 0L,
+                    closedReason = initialClosedReason,
+                ))
             }
             setManualReceiptMode(id, true)
             TerminalController(this, id, scope, clockMs = monotonicMs)
@@ -353,6 +475,7 @@ class HostStore(
     }
 
     internal fun releaseTerminal(id: String) = synchronized(controllers) {
+        interruptTerminalPhotoUpload(id)
         controllers.remove(id)?.let {
             it.dispose()
             setManualReceiptMode(id, false)
@@ -366,9 +489,17 @@ class HostStore(
             }
             synchronized(viewportDebounceJobs) { viewportDebounceJobs.remove(id)?.cancel() }
             _terminals.update { map ->
-                val draft = map[id]?.draftText.orEmpty()
-                if (draft.isEmpty()) map - id else map + (id to TerminalSessionState(id, draftText = draft))
+                val prior = map[id]
+                val draft = prior?.draftText.orEmpty()
+                if (draft.isEmpty()) map - id else map + (id to TerminalSessionState(
+                    sessionId = id,
+                    draftText = draft,
+                    draftSelectionStart = prior?.draftSelectionStart ?: -1,
+                    draftSelectionEnd = prior?.draftSelectionEnd ?: -1,
+                    draftExternalRevision = prior?.draftExternalRevision ?: 0L,
+                ))
             }
+            clearTerminalPhotoDraft(id)
         }
     }
 
@@ -486,6 +617,7 @@ class HostStore(
                     it.engine.disconnected()
                     it.cancelScrolling(dropQueuedDiscrete = true)
                 }
+                interruptTerminalPhotoUpload(sessionId)
             }
             ids
         }
@@ -653,7 +785,13 @@ class HostStore(
                 val retainedDrafts = LinkedHashMap<String, TerminalSessionState>()
                 for ((id, term) in map) {
                     if (term.draftText.isNotEmpty()) {
-                        retainedDrafts[id] = TerminalSessionState(sessionId = id, draftText = term.draftText)
+                        retainedDrafts[id] = TerminalSessionState(
+                            sessionId = id,
+                            draftText = term.draftText,
+                            draftSelectionStart = term.draftSelectionStart,
+                            draftSelectionEnd = term.draftSelectionEnd,
+                            draftExternalRevision = term.draftExternalRevision,
+                        )
                     }
                 }
                 retainedDrafts
@@ -664,6 +802,12 @@ class HostStore(
         _feeds.value = emptyMap()
         _overviewLoadFailed.value = false
         _isLoadingOverview.value = false
+        lastKnownFeatures = emptySet()
+        _activeFeatures.value = emptySet()
+        _hasKnownCapabilities.value = false
+        _connectionGeneration.value = 0L
+        clearAllPhotoDrafts()
+        feedImageStore.clear()
     }
 
     fun bindClient(client: HostClient, showLoadingSkeleton: Boolean = true) {
@@ -688,10 +832,15 @@ class HostStore(
             for (event in client.eventChannel) {
                 when (event) {
                     is HostEvent.Connected -> {
+                        val nextFeatures = event.welcome.features.toSet()
                         synchronized(subscriptionLock) {
                             activeConnectionId = event.connectionId
                             resumedSessionsOnActiveConn.clear()
                         }
+                        lastKnownFeatures = nextFeatures
+                        _activeFeatures.value = nextFeatures
+                        _hasKnownCapabilities.value = true
+                        _connectionGeneration.value = event.connectionId
                         restoreSubscriptionsIfNeeded(client, event.connectionId, event.welcome)
                     }
                     is HostEvent.Message -> applyHostMessage(event.message, client, event.receipt)
@@ -736,6 +885,7 @@ class HostStore(
             _overviewLoadFailed.value = false
         }
         clearTransientTransportState()
+        interruptAllPhotoUploads()
         synchronized(subscriptionLock) {
             activeConnectionId = 0L
             pendingDetachAcks.clear()
@@ -746,6 +896,7 @@ class HostStore(
             sessionStatusPushSeq.clear()
             lastAppliedOverviewSeq = ++overviewApplySeq
         }
+        _connectionGeneration.value = 0L
         if (!preserveState) {
             synchronized(subscriptionLock) {
                 desiredFollows.clear()
@@ -765,8 +916,23 @@ class HostStore(
             _overview.value = null
             _catalog.value = null
             _feeds.value = emptyMap()
+            val clearedMissionIds = _missionDrafts.value.keys
             _missionDrafts.value = emptyMap()
+            if (clearedMissionIds.isNotEmpty()) {
+                _missionDraftExternalRevisions.update { revMap ->
+                    val next = LinkedHashMap(revMap)
+                    for (mid in clearedMissionIds) {
+                        next[mid] = nextExternalDraftRevision.getAndIncrement()
+                    }
+                    next
+                }
+            }
             _questionReplyDrafts.value = emptyMap()
+            lastKnownFeatures = emptySet()
+            _activeFeatures.value = emptySet()
+            _hasKnownCapabilities.value = false
+            clearAllPhotoDrafts()
+            feedImageStore.clear()
         } else {
             resetTransportAttachmentsOnDisconnect()
         }
@@ -842,35 +1008,191 @@ class HostStore(
         return true
     }
 
-    fun updateDraft(sessionId: String, draftText: String) {
+    fun updateDraft(
+        sessionId: String,
+        draftText: String,
+        selectionStart: Int = -1,
+        selectionEnd: Int = -1,
+    ) {
         _terminals.update { map ->
             val current = map[sessionId] ?: TerminalSessionState(sessionId = sessionId)
-            map + (sessionId to current.copy(draftText = draftText))
+            val start = if (selectionStart >= 0) selectionStart.coerceIn(0, draftText.length) else current.draftSelectionStart.coerceIn(-1, draftText.length)
+            val end = if (selectionEnd >= 0) selectionEnd.coerceIn(0, draftText.length) else current.draftSelectionEnd.coerceIn(-1, draftText.length)
+            map + (sessionId to current.copy(
+                draftText = draftText,
+                draftSelectionStart = start,
+                draftSelectionEnd = end,
+            ))
+        }
+    }
+
+    fun setReviewReturnState(
+        sessionId: String,
+        returnToDraft: Boolean,
+        returnKeyboardOpen: Boolean = false,
+    ) {
+        _terminals.update { map ->
+            val current = map[sessionId] ?: TerminalSessionState(sessionId = sessionId)
+            if (current.returnToDraftAfterReview == returnToDraft &&
+                current.returnKeyboardOpenAfterReview == returnKeyboardOpen
+            ) {
+                map
+            } else {
+                map + (sessionId to current.copy(
+                    returnToDraftAfterReview = returnToDraft,
+                    returnKeyboardOpenAfterReview = returnKeyboardOpen,
+                ))
+            }
         }
     }
 
     fun clearDraft(sessionId: String) {
-        updateDraft(sessionId, "")
+        val extRev = nextExternalDraftRevision.getAndIncrement()
+        _terminals.update { map ->
+            val current = map[sessionId] ?: TerminalSessionState(sessionId = sessionId)
+            map + (sessionId to current.copy(
+                draftText = "",
+                draftSelectionStart = -1,
+                draftSelectionEnd = -1,
+                draftExternalRevision = extRev,
+            ))
+        }
+    }
+
+    fun updateMissionDraftText(missionId: String, text: String) {
+        _missionDrafts.update { map ->
+            val current = map[missionId]
+            if (current == null) {
+                if (text.isEmpty()) map else map + (missionId to MissionComposeDraft(text = text))
+            } else if (current.text == text) {
+                map
+            } else if (text.isEmpty() && current.selectedRecipients.isEmpty()) {
+                map - missionId
+            } else {
+                map + (missionId to current.copy(text = text))
+            }
+        }
     }
 
     fun updateMissionDraft(missionId: String, text: String, recipients: List<String>) {
-        val cleanedRecipients = recipients.map { it.trim().removePrefix("@") }.filter { it.isNotEmpty() }.distinct()
+        val currentDraft = _missionDrafts.value[missionId]
+        val existingByHandle = currentDraft?.selectedRecipients?.associateBy { it.handle }.orEmpty()
+        val missionMembers = _overview.value?.missions?.firstOrNull { it.id == missionId }?.members.orEmpty()
+            .associateBy { it.handle }
+        val selections = recipients
+            .map { it.trim().removePrefix("@") }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .map { handle ->
+                existingByHandle[handle]
+                    ?: MissionRecipientSelection(handle = handle, sessionId = missionMembers[handle]?.session)
+            }
+        updateMissionDraftSelections(missionId, text, selections)
+    }
+
+    fun updateMissionDraftSelections(
+        missionId: String,
+        text: String,
+        selections: List<MissionRecipientSelection>,
+    ) {
+        val cleaned = selections
+            .mapNotNull { sel ->
+                val h = sel.handle.trim().removePrefix("@")
+                if (h.isEmpty()) null else MissionRecipientSelection(handle = h, sessionId = sel.sessionId)
+            }
+            .distinctBy { it.handle }
+        val mission = _overview.value?.missions?.firstOrNull { it.id == missionId }
+        val unavailable = computeUnavailableRecipients(cleaned, mission)
+        var textChanged = false
         _missionDrafts.update { map ->
-            if (text.isEmpty() && cleanedRecipients.isEmpty()) {
+            val previousText = map[missionId]?.text.orEmpty()
+            textChanged = previousText != text
+            if (text.isEmpty() && cleaned.isEmpty()) {
                 map - missionId
             } else {
-                map + (missionId to MissionComposeDraft(text = text, recipients = cleanedRecipients))
+                map + (missionId to MissionComposeDraft(
+                    text = text,
+                    recipients = cleaned.map { it.handle },
+                    selectedRecipients = cleaned,
+                    unavailableRecipients = unavailable,
+                ))
             }
         }
+        if (textChanged) {
+            bumpMissionDraftExternalRevision(missionId)
+        }
+    }
+
+    fun clearMissionDraft(missionId: String) {
+        _missionDrafts.update { it - missionId }
+        bumpMissionDraftExternalRevision(missionId)
     }
 
     fun clearMissionDraftText(missionId: String) {
         _missionDrafts.update { map ->
             val current = map[missionId] ?: return@update map
-            if (current.recipients.isEmpty()) {
+            if (current.selectedRecipients.isEmpty()) {
                 map - missionId
             } else {
                 map + (missionId to current.copy(text = ""))
+            }
+        }
+        bumpMissionDraftExternalRevision(missionId)
+    }
+
+    private fun bumpMissionDraftExternalRevision(missionId: String) {
+        val rev = nextExternalDraftRevision.getAndIncrement()
+        _missionDraftExternalRevisions.update { it + (missionId to rev) }
+    }
+
+    private fun computeUnavailableRecipients(
+        selections: List<MissionRecipientSelection>,
+        mission: com.wycstudios.runner.android.models.companion.Mission?,
+    ): Set<String> {
+        if (selections.isEmpty()) return emptySet()
+        val members = mission?.members ?: return emptySet()
+        return selections.mapNotNullTo(LinkedHashSet()) { sel ->
+            val matches = members.any { member ->
+                member.handle == sel.handle && (sel.sessionId == null || member.session == sel.sessionId)
+            }
+            if (matches) null else sel.handle
+        }
+    }
+
+    private fun reconcileMissionDraftsWithOverview(overview: Overview) {
+        val currentDrafts = _missionDrafts.value
+        val invalidatedMissions = HashSet<String>()
+        if (currentDrafts.isNotEmpty()) {
+            _missionDrafts.update { map ->
+                var changed = false
+                val updated = LinkedHashMap<String, MissionComposeDraft>(map.size)
+                for ((mid, draft) in map) {
+                    val mission = overview.missions.firstOrNull { it.id == mid }
+                    val nextUnavailable = if (mission == null) {
+                        draft.selectedRecipients.mapTo(LinkedHashSet()) { it.handle }
+                    } else {
+                        computeUnavailableRecipients(draft.selectedRecipients, mission)
+                    }
+                    if (nextUnavailable.isNotEmpty()) {
+                        invalidatedMissions.add(mid)
+                    }
+                    if (nextUnavailable != draft.unavailableRecipients) {
+                        changed = true
+                        updated[mid] = draft.copy(unavailableRecipients = nextUnavailable)
+                    } else {
+                        updated[mid] = draft
+                    }
+                }
+                if (changed) updated else map
+            }
+        }
+        val trackedPhotoMissions = synchronized(photoDraftsLock) { missionPhotoDrafts.keys.toList() }
+        val unavailableMap = _unavailableSessions.value
+        for (mid in trackedPhotoMissions) {
+            val mission = overview.missions.firstOrNull { it.id == mid }
+            val running = mission != null && MissionPresentation.isMissionRunning(mission, overview.sessions, unavailableMap)
+            if (!running || mid in invalidatedMissions) {
+                synchronized(photoDraftsLock) { missionPhotoDrafts[mid] }?.cancel(interrupted = true)
             }
         }
     }
@@ -1373,6 +1695,156 @@ class HostStore(
         return client.request { id -> ClientMessage.Post(PostRequest(id, missionId, to, text)) }.map { }
     }
 
+    internal fun isTerminalAnsweringPrompt(sessionId: String): Boolean {
+        val session = _overview.value?.sessions?.get(sessionId) ?: return false
+        return session.kind != SessionKind.Shell && session.status.status.effective() == Status.NeedsYou
+    }
+
+    internal fun canDispatchTerminalPhotoPaste(sessionId: String, expectedConnectionId: Long): Boolean {
+        if (!canDispatchTerminalInput(sessionId, expectedConnectionId)) return false
+        if (!liveFeatures.canPastePhotos()) return false
+        if (isTerminalAnsweringPrompt(sessionId)) return false
+        val ov = _overview.value
+        if (ov != null && sessionId !in ov.sessions) return false
+        return true
+    }
+
+    fun startPasteTerminalPhotos(
+        sessionId: String,
+        generation: Long = activeConnectionId(),
+        extraEligible: () -> Boolean = { true },
+    ): Deferred<PhotoDeliveryResult> {
+        val client = boundClient ?: return CompletableDeferred(PhotoDeliveryResult.Failed(null))
+        if (generation == 0L || !canDispatchTerminalPhotoPaste(sessionId, generation) || !extraEligible()) {
+            return CompletableDeferred(PhotoDeliveryResult.Failed(null))
+        }
+        val draft = terminalPhotoDraft(sessionId)
+        val expectedCount = draft.state.value.items.size
+        val controller = synchronized(controllers) { controllers[sessionId] }
+        onActivity?.invoke()
+        return draft.startDelivery(
+            channel = client,
+            connectionId = generation,
+            terminalSession = sessionId,
+            eligible = {
+                boundClient === client &&
+                    canDispatchTerminalPhotoPaste(sessionId, generation) &&
+                    extraEligible()
+            },
+            beforeStart = {
+                // Allow any already-queued earlier multi-chunk user paste to finish cleanly before
+                // uploading and pasting photo paths, avoiding truncation or out-of-order interleaving.
+                controller?.awaitPendingDiscreteDrained()
+            },
+            buildFinal = { reqId, uploadIds ->
+                ClientMessage.TerminalPasteUploads(
+                    TerminalPasteUploadsRequest(id = reqId, session = sessionId, uploads = uploadIds),
+                )
+            },
+            validateFinal = { element ->
+                runCatching {
+                    CompanionJson.decodeFromJsonElement<TerminalPasteUploadsResult>(element).count == expectedCount
+                }.getOrDefault(false)
+            },
+        )
+    }
+
+    suspend fun pasteTerminalPhotos(
+        sessionId: String,
+        generation: Long = activeConnectionId(),
+        eligible: () -> Boolean = { true },
+    ): PhotoDeliveryResult = startPasteTerminalPhotos(sessionId, generation, eligible).await()
+
+    fun startPostMissionPhotos(
+        missionId: String,
+        submittedText: String,
+        submittedSelections: List<MissionRecipientSelection>,
+        generation: Long = activeConnectionId(),
+        extraEligible: () -> Boolean = { true },
+    ): Deferred<PhotoDeliveryResult> {
+        val client = boundClient ?: return CompletableDeferred(PhotoDeliveryResult.Failed(null))
+        if (generation == 0L || activeConnectionId() != generation || !liveFeatures.canPostPhotos()) {
+            return CompletableDeferred(PhotoDeliveryResult.Failed(null))
+        }
+        val draft = missionPhotoDraft(missionId)
+        val targets = submittedSelections.map { it.handle }
+        val trimmedText = submittedText.trim()
+        fun isMissionEligible(): Boolean {
+            if (boundClient !== client || activeConnectionId() != generation || !liveFeatures.canPostPhotos()) {
+                return false
+            }
+            val ov = _overview.value
+            val liveMission = ov?.missions?.firstOrNull { it.id == missionId }
+            if (ov != null) {
+                val liveRunning = liveMission != null && MissionPresentation.isMissionRunning(
+                    liveMission,
+                    ov.sessions,
+                    _unavailableSessions.value,
+                )
+                if (!liveRunning) return false
+            }
+            val latestDraft = _missionDrafts.value[missionId]
+            if (latestDraft != null) {
+                if (latestDraft.hasUnavailableRecipient) return false
+                if (latestDraft.selectedRecipients != submittedSelections) return false
+                if (latestDraft.text != submittedText) return false
+            } else if (submittedText.isNotEmpty() || submittedSelections.isNotEmpty()) {
+                return false
+            }
+            return extraEligible()
+        }
+        if (!isMissionEligible()) return CompletableDeferred(PhotoDeliveryResult.Failed(null))
+        onActivity?.invoke()
+        return draft.startDelivery(
+            channel = client,
+            connectionId = generation,
+            terminalSession = null,
+            eligible = ::isMissionEligible,
+            buildFinal = { reqId, uploadIds ->
+                ClientMessage.Post(
+                    PostRequest(
+                        id = reqId,
+                        mission = missionId,
+                        to = targets,
+                        text = trimmedText,
+                        uploads = uploadIds,
+                    ),
+                )
+            },
+            validateFinal = { true },
+            onConfirmed = {
+                val latest = _missionDrafts.value[missionId]
+                if (latest == null || (latest.text == submittedText && latest.selectedRecipients == submittedSelections)) {
+                    clearMissionDraft(missionId)
+                }
+                scope.launch { loadFeedPage(missionId) }
+            },
+        )
+    }
+
+    suspend fun postMissionPhotos(
+        missionId: String,
+        to: List<String>,
+        text: String,
+        generation: Long,
+        eligible: () -> Boolean = { true },
+    ): PhotoDeliveryResult {
+        val currentDraft = _missionDrafts.value[missionId]
+        val selections = if (currentDraft != null && currentDraft.recipients == to) {
+            currentDraft.selectedRecipients
+        } else {
+            to.map { MissionRecipientSelection(it) }
+        }
+        val rawText = if (currentDraft != null && currentDraft.text.trim() == text.trim()) currentDraft.text else text
+        return startPostMissionPhotos(
+            missionId = missionId,
+            submittedText = rawText,
+            submittedSelections = selections,
+            generation = generation,
+            extraEligible = eligible,
+        ).await()
+    }
+
     suspend fun answerMission(missionId: String, questionId: String, text: String): Result<Unit> =
         answerMissionAsk(missionId = missionId, questionId = questionId, text = text)
 
@@ -1728,6 +2200,7 @@ class HostStore(
                 map + (sessionId to cur.copy(attached = false, controller = Controller.None))
             }
             controllers[sessionId]?.cancelScrolling(dropQueuedDiscrete = true)
+            interruptTerminalPhotoUpload(sessionId)
             pair
         }
         if (client == null || detachDeferred == null) return Result.failure(IllegalStateException("Host is not connected."))
@@ -2021,6 +2494,7 @@ class HostStore(
         resubscribeJob?.cancel()
         resubscribeJob = null
         clearTransientTransportState()
+        interruptAllPhotoUploads()
         synchronized(subscriptionLock) {
             activeConnectionId = 0L
             pendingDetachAcks.clear()
@@ -2029,11 +2503,14 @@ class HostStore(
             resumedSessionsOnActiveConn.clear()
             invalidatedTerminalSessions.clear()
         }
+        _connectionGeneration.value = 0L
         resetTransportAttachmentsOnDisconnect()
     }
 
     private fun handleRouteUpgraded(client: HostClient, connectionId: Long, welcome: Welcome) {
         clearTransientTransportState()
+        interruptAllPhotoUploads()
+        val nextFeatures = welcome.features.toSet()
         synchronized(subscriptionLock) {
             activeConnectionId = connectionId
             pendingDetachAcks.clear()
@@ -2042,6 +2519,10 @@ class HostStore(
             resumedSessionsOnActiveConn.clear()
             invalidatedTerminalSessions.clear()
         }
+        lastKnownFeatures = nextFeatures
+        _activeFeatures.value = nextFeatures
+        _hasKnownCapabilities.value = true
+        _connectionGeneration.value = connectionId
         resetTransportAttachmentsOnDisconnect()
         restoreSubscriptionsIfNeeded(client, connectionId, welcome)
     }
@@ -2264,6 +2745,14 @@ class HostStore(
         _overview.value = next
         _overviewLoadFailed.value = false
         _isLoadingOverview.value = false
+        reconcileMissionDraftsWithOverview(next)
+        for ((sid, session) in next.sessions) {
+            if (session.hasNoLiveTerminal() ||
+                (session.kind != SessionKind.Shell && session.status.status.effective() == Status.NeedsYou)
+            ) {
+                interruptTerminalPhotoUpload(sid)
+            }
+        }
         return reconcileTerminalsWithOverviewLocked(previous = previous, next = next)
     }
 
@@ -2432,6 +2921,7 @@ class HostStore(
             }
             for (sid in toDetach) {
                 controllers[sid]?.let { controllersToClose.add(it) }
+                interruptTerminalPhotoUpload(sid)
             }
         }
         return controllersToClose
@@ -2484,7 +2974,11 @@ class HostStore(
                     ))
                 }
                 controllerToClose = controllers[sessionId]
+                interruptTerminalPhotoUpload(sessionId)
             } else {
+                if (updated.kind != SessionKind.Shell && updated.status.status.effective() == Status.NeedsYou) {
+                    interruptTerminalPhotoUpload(sessionId)
+                }
                 val shouldClearClosed = synchronized(subscriptionLock) {
                     sessionStatusPushSeq[sessionId] = ++overviewApplySeq
                     resumedSessionsOnActiveConn.remove(sessionId)
@@ -2683,6 +3177,9 @@ class HostStore(
             }
             controller.revision.update { value -> value + 1 }
         }
+        if (resized.controller != Controller.You) {
+            interruptTerminalPhotoUpload(resized.session)
+        }
         if (shouldConverge) {
             scheduleViewportConvergence(resized.session)
         }
@@ -2730,6 +3227,7 @@ class HostStore(
             ))
         }
         controllers[closed.session]?.closed()
+        interruptTerminalPhotoUpload(closed.session)
     }
 
     /**

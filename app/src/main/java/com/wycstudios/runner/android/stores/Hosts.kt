@@ -24,6 +24,9 @@ import com.wycstudios.runner.android.services.connection.RelayCooldownTracker
 import com.wycstudios.runner.android.services.connection.RouteTarget
 import com.wycstudios.runner.android.services.connection.WebSocketDialer
 import com.wycstudios.runner.android.services.connection.monotonicTimeMs
+import com.wycstudios.runner.android.services.photos.AndroidPhotoCodec
+import com.wycstudios.runner.android.services.photos.PhotoImageCodec
+import com.wycstudios.runner.android.services.photos.PhotoPayload
 import com.wycstudios.runner.android.services.keystore.LocalComputer
 import com.wycstudios.runner.android.services.keystore.LocalComputerStore
 import com.wycstudios.runner.android.services.keystore.PairedHostKeys
@@ -126,6 +129,11 @@ class Hosts(
     private val monotonicMs: () -> Long = ::monotonicTimeMs,
     private val standbyProbeMinIntervalMs: Long = DEFAULT_STANDBY_PROBE_MIN_INTERVAL_MS,
     private val directHeadStartMs: Long = HostClient.DEFAULT_DIRECT_HEAD_START_MS,
+    private val photoCodec: PhotoImageCodec = AndroidPhotoCodec,
+    private val photoPayloadStore: (ByteArray) -> PhotoPayload = { PhotoPayload.InMemory(it) },
+    private val feedImageValidator: (ByteArray) -> Boolean = { bytes ->
+        AndroidPhotoCodec.validateDecodedImageBounds(bytes) != null
+    },
 ) {
     private val reconcileMutex = Mutex()
     private val standbyProbeSemaphore = Semaphore(STANDBY_PROBE_CONCURRENCY)
@@ -198,6 +206,7 @@ class Hosts(
 
     init {
         scope.launch {
+            var previousSignedIn: Pair<String, String>? = null
             accountStore.state
                 .map { st ->
                     when (st) {
@@ -206,7 +215,11 @@ class Hosts(
                     }
                 }
                 .distinctUntilChanged()
-                .collect {
+                .collect { current ->
+                    if (previousSignedIn != null && current == null) {
+                        clearAllFeedImageCaches()
+                    }
+                    previousSignedIn = current
                     reconcileActiveHost()
                 }
         }
@@ -295,7 +308,17 @@ class Hosts(
                 fingerprint = fingerprint,
                 scope = scope,
                 onActivity = onHostActivity,
+                photoCodec = photoCodec,
+                photoPayloadStore = photoPayloadStore,
+                feedImageValidator = feedImageValidator,
             )
+        }
+    }
+
+    fun clearAllFeedImageCaches() {
+        val stores = synchronized(storesLock) { hostStores.values.toList() }
+        for (store in stores) {
+            store.clearFeedImageCache()
         }
     }
 

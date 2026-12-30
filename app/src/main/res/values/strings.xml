@@ -441,7 +441,7 @@
     <string name="mission_choose_recipient_cd">Choose recipient</string>
     <string name="mission_send_message_cd">Send message</string>
     <string name="mission_recipient_crew">Crew</string>
-    <string name="mission_composer_placeholder_crew">Message the crew</string>
+    <string name="mission_composer_placeholder_crew">Message the crew or @someone</string>
     <string name="mission_composer_placeholder_targets">Message %1$s</string>
     <string name="mission_signal_started">Mission started</string>
     <string name="mission_signal_stopped">Mission stopped</string>
@@ -490,6 +490,22 @@
         <item quantity="one">Synced %1$d account computer.</item>
         <item quantity="other">Synced %1$d account computers.</item>
     </plurals>
+    <plurals name="photo_count">
+        <item quantity="one">%1$d photo</item>
+        <item quantity="other">%1$d photos</item>
+    </plurals>
+    <plurals name="photo_pasted_paths">
+        <item quantity="one">Pasted %1$d path</item>
+        <item quantity="other">Pasted %1$d paths</item>
+    </plurals>
+    <plurals name="photo_bytes_exact">
+        <item quantity="one">%1$d byte</item>
+        <item quantity="other">%1$d bytes</item>
+    </plurals>
+    <plurals name="feed_attachments_on_host">
+        <item quantity="one">%1$d attachment on %2$s</item>
+        <item quantity="other">%1$d attachments on %2$s</item>
+    </plurals>
 
     <!-- Terminal -->
     <string name="terminal_title_default">Terminal</string>
@@ -508,7 +524,8 @@
     <string name="terminal_read_only">Read-only</string>
     <string name="terminal_needs_you_hint">↑ ↓ choose option, return answers.</string>
     <string name="terminal_draft_label">Draft</string>
-    <string name="terminal_draft_hint">Pastes as one block, then Return</string>
+    <string name="terminal_live_button">Live</string>
+    <string name="terminal_live_button_cd">Switch to Live keyboard</string>
     <string name="terminal_encode_draft_failed">Could not encode draft</string>
     <string name="terminal_chat_stopped_title">Chat stopped</string>
     <string name="terminal_session_ended_title">Session ended</string>
@@ -528,6 +545,64 @@
     <string name="terminal_key_more">More keys</string>
     <string name="terminal_keyboard_hide">Hide keyboard</string>
     <string name="terminal_keyboard_show">Show keyboard</string>
+
+    <!-- Photos & Mission Attachments -->
+    <string name="photo_menu_write_draft">Write a draft</string>
+    <string name="photo_menu_library">Photo library</string>
+    <string name="photo_menu_camera">Camera</string>
+    <string name="photo_menu_address_member">Address a member</string>
+    <string name="photo_add_terminal_cd">Write a draft or add photos</string>
+    <string name="photo_add_photos_cd">Add photos</string>
+    <string name="photo_add_feed_cd">Add photos or address a member</string>
+    <string name="photo_review_no_return">No automatic Return</string>
+    <string name="photo_review_paste">Paste photos</string>
+    <string name="photo_preview_cd">Preview photo %1$d of %2$d</string>
+    <string name="photo_remove_cd">Remove photo %1$d of %2$d</string>
+    <string name="photo_use_smaller_copy">Use smaller copy</string>
+    <string name="photo_use_smaller_copy_cd">Use smaller copy of photo %1$d</string>
+    <string name="photo_unsupported_format">Choose a PNG, JPEG, HEIF, or static WebP photo.</string>
+    <string name="photo_limit_side">Limit 16,384 pixels per side</string>
+    <string name="photo_limit_pixels">Limit 33,554,432 pixels</string>
+    <string name="photo_limit_bytes">Limit 10 MiB</string>
+    <string name="photo_limit_total">%1$s · Limit 32 MiB</string>
+    <string name="photo_limit_count">Remove a photo first. The limit is 8.</string>
+    <string name="photo_resize_failed">Couldn’t resize this photo.</string>
+    <string name="photo_item_dimensions_size">%1$d × %2$d · %3$s</string>
+    <string name="photo_count_and_size">%1$s · %2$s</string>
+    <string name="photo_uploading_item">%1$d of %2$d</string>
+    <string name="photo_uploading_bytes">%1$s of %2$s</string>
+    <string name="photo_uploading_announce">Uploading photo %1$d of %2$d</string>
+    <string name="photo_waiting_confirmation">Waiting for confirmation…</string>
+    <string name="photo_delivery_unconfirmed_title">Delivery unconfirmed</string>
+    <string name="photo_unconfirmed_terminal">Delivery unconfirmed. Check the prompt before retrying.</string>
+    <string name="photo_unconfirmed_feed">Delivery unconfirmed. Check the Feed before retrying.</string>
+    <string name="photo_i_checked">I checked</string>
+    <string name="photo_upload_interrupted">Upload interrupted. Try again.</string>
+    <string name="photo_posted">Photos posted</string>
+    <string name="photo_camera_unavailable_title">Camera unavailable</string>
+    <string name="photo_camera_unavailable_body">Camera access is unavailable. Choose existing photos from your library instead.</string>
+    <string name="photo_unavailable_title">Photos unavailable</string>
+    <string name="photo_terminal_unsupported">Update Runner on this computer to paste photos.</string>
+    <string name="photo_terminal_ineligible">Photos need control of a running terminal with no pending answer.</string>
+    <string name="photo_feed_unsupported">Update Runner on this computer to send photos.</string>
+    <string name="photo_feed_unsupported_remove">Update Runner on this computer to send photos, or remove them to send text.</string>
+    <string name="photo_feed_connect_running">Connect to a running mission to add photos.</string>
+    <string name="photo_feed_read_unsupported">Update Runner on %1$s to view or send photos in Feed.</string>
+    <string name="mission_composer_stopped_placeholder">Resume to message the crew</string>
+    <string name="mission_recipient_unavailable">Recipient unavailable. Remove or replace the member.</string>
+    <string name="mission_recipient_remove_cd">Remove recipient @%1$s</string>
+    <string name="mission_recipient_remove_unavailable_cd">Remove unavailable recipient @%1$s</string>
+    <string name="mission_recipient_leading_at_hint">Select a member or remove the leading @ before sending.</string>
+    <string name="mission_recipient_no_match">No matching members</string>
+    <string name="feed_photo_missing">Photo missing</string>
+    <string name="feed_photo_open_cd">Open photo</string>
+    <string name="feed_photo_viewer_position">%1$d of %2$d</string>
+    <string name="feed_photo_prev_cd">Previous photo</string>
+    <string name="feed_photo_next_cd">Next photo</string>
+    <string name="feed_photo_share_cd">Share</string>
+    <string name="feed_photo_save">Save image</string>
+    <string name="feed_photo_saved">Image saved</string>
+    <string name="feed_photo_save_failed">Couldn’t save this image.</string>
 
     <!-- Settings Index & Account -->
     <string name="settings_title">Settings</string>

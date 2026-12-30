@@ -1,9 +1,11 @@
 package com.wycstudios.runner.android.ui.missions
 
 import android.text.format.DateFormat
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.content.contentReceiver
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -28,7 +30,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -52,15 +58,26 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -72,16 +89,29 @@ import com.wycstudios.runner.android.models.companion.ActionTarget
 import com.wycstudios.runner.android.models.companion.Controller
 import com.wycstudios.runner.android.models.companion.Mission
 import com.wycstudios.runner.android.models.companion.Session
+import com.wycstudios.runner.android.models.companion.canPostPhotos
 import com.wycstudios.runner.android.services.connection.HostConnectionState
+import com.wycstudios.runner.android.services.photos.PhotoDeliveryResult
+import com.wycstudios.runner.android.services.photos.PhotoDraftController
+import com.wycstudios.runner.android.services.photos.PhotoDraftNotice
+import com.wycstudios.runner.android.services.photos.PhotoDraftState
+import com.wycstudios.runner.android.services.photos.PhotoInput
 import com.wycstudios.runner.android.stores.AppPreferences
 import com.wycstudios.runner.android.stores.HostStore
 import com.wycstudios.runner.android.stores.MissionComposeDraft
+import com.wycstudios.runner.android.stores.MissionRecipientSelection
+import com.wycstudios.runner.android.ui.components.PhotoTransferStatusBar
+import com.wycstudios.runner.android.ui.components.PhotoTray
 import com.wycstudios.runner.android.ui.components.PixelAvatarSpec
 import com.wycstudios.runner.android.ui.components.RoleAvatar
 import com.wycstudios.runner.android.ui.components.RunnerCard
 import com.wycstudios.runner.android.ui.components.RunnerIcons
 import com.wycstudios.runner.android.ui.components.RunnerSecondaryButton
 import com.wycstudios.runner.android.ui.components.StatusGlyph
+import com.wycstudios.runner.android.ui.components.announceForAccessibility
+import com.wycstudios.runner.android.ui.components.localizedPhotoNotice
+import com.wycstudios.runner.android.ui.components.rememberImageReceiveContentListener
+import com.wycstudios.runner.android.ui.components.rememberPhotoPickerActions
 import com.wycstudios.runner.android.ui.i18n.LocalAppLocale
 import com.wycstudios.runner.android.ui.navigation.AppRouter
 import com.wycstudios.runner.android.ui.navigation.Destination
@@ -92,6 +122,7 @@ import com.wycstudios.runner.android.ui.terminal.canReconnectTerminal
 import com.wycstudios.runner.android.ui.theme.RunnerThemeTokens
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -138,6 +169,15 @@ internal fun MissionScreen(
     val drafts by hostStore.missionDrafts.collectAsState()
     val questionReplyDrafts by hostStore.questionReplyDrafts.collectAsState()
     val connection by hostStore.connectionState.collectAsState()
+    val activeFeatures by hostStore.activeFeatures.collectAsState()
+    val hasKnownCapabilities by hostStore.hasKnownCapabilities.collectAsState()
+    val connectionGeneration by hostStore.connectionGeneration.collectAsState()
+
+    val missionPhotoDraft = remember(hostStore, missionId) { hostStore.missionPhotoDraft(missionId) }
+    val photoState by missionPhotoDraft.state.collectAsState()
+    val hostView = LocalView.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
 
     val mission = overview?.missions?.firstOrNull { it.id == missionId }
     val feedState = feeds[missionId]
@@ -221,6 +261,7 @@ internal fun MissionScreen(
         onDispose {
             onActiveAgentChanged(null)
             if (!destination.isSameMission(router.state.value.current)) {
+                missionPhotoDraft.cancel(interrupted = true)
                 latestSelectedAgent.value?.let { hostStore.releaseTerminal(it) }
                 appScope.launch { hostStore.unfollowMission(missionId) }
             }
@@ -298,7 +339,10 @@ internal fun MissionScreen(
         switcherOpen = false
         when (mode) {
             MissionViewMode.Feed -> switchSelectedAgent(null)
-            is MissionViewMode.Agent -> switchSelectedAgent(mode.sessionId)
+            is MissionViewMode.Agent -> {
+                missionPhotoDraft.cancel(interrupted = true)
+                switchSelectedAgent(mode.sessionId)
+            }
         }
     }
 
@@ -417,6 +461,7 @@ internal fun MissionScreen(
         if (activeView is MissionViewMode.Feed) {
             MissionFeedBody(
                 hostName = hostName,
+                hostStore = hostStore,
                 missionId = missionId,
                 mission = mission,
                 presentation = presentation,
@@ -424,6 +469,9 @@ internal fun MissionScreen(
                 switcher = switcher,
                 connection = connection,
                 online = online,
+                activeFeatures = activeFeatures,
+                hasKnownCapabilities = hasKnownCapabilities,
+                connectionGeneration = connectionGeneration,
                 canAnswerQuestions = canAnswerQuestions,
                 canDismissQuestions = canDismissQuestions,
                 canReopenQuestions = canReopenQuestions,
@@ -433,6 +481,8 @@ internal fun MissionScreen(
                 loadingOlder = loadingOlder,
                 actionError = actionError,
                 composeDraft = composeDraft,
+                photoDraftController = missionPhotoDraft,
+                photoState = photoState,
                 questionReplyDrafts = questionReplyDrafts,
                 sendingMessage = sendingMessage,
                 inFlightQuestionIds = questionMutationState.inFlight,
@@ -464,29 +514,86 @@ internal fun MissionScreen(
                         actionError = currentContext.getString(R.string.mission_error_replacement_not_loaded)
                     }
                 },
-                onUpdateDraft = { text, recipients ->
-                    hostStore.updateMissionDraft(missionId, text, recipients)
+                onUpdateDraft = { text, selections ->
+                    if (photoState.items.isEmpty() && photoState.notice != null) {
+                        missionPhotoDraft.setNotice(null)
+                    }
+                    hostStore.updateMissionDraftSelections(missionId, text, selections)
                 },
-                onSendMessage = {
-                    if (sendingMessage || !online) return@MissionFeedBody
-                    val trimmed = composeDraft.text.trim()
-                    if (trimmed.isEmpty()) return@MissionFeedBody
-                    sendingMessage = true
+                onUpdateDraftText = { text ->
+                    if (photoState.items.isEmpty() && photoState.notice != null) {
+                        missionPhotoDraft.setNotice(null)
+                    }
+                    hostStore.updateMissionDraftText(missionId, text)
+                },
+                onSendMessage = { liveText ->
+                    if (sendingMessage || photoState.locked || !online) return@MissionFeedBody
+                    // Sync the live editor text into the store atomically without touching recipients,
+                    // then read a single immutable snapshot for BOTH validation and dispatch.
+                    hostStore.updateMissionDraftText(missionId, liveText)
+                    val submittedDraft = hostStore.missionDrafts.value[missionId] ?: MissionComposeDraft(text = liveText)
+                    val currentPhotos = missionPhotoDraft.state.value
+                    val liveFeatures = hostStore.liveFeatures
+                    if (!MissionProjector.canSendMissionPost(
+                            online = online,
+                            isRunning = presentation.isRunning,
+                            liveFeatures = liveFeatures,
+                            sending = sendingMessage,
+                            text = submittedDraft.text,
+                            selectedRecipients = submittedDraft.selectedRecipients,
+                            unavailableRecipients = submittedDraft.unavailableRecipients,
+                            photoState = currentPhotos,
+                        )
+                    ) {
+                        return@MissionFeedBody
+                    }
+                    val trimmed = submittedDraft.text.trim()
+                    val targets = submittedDraft.selectedRecipients.map { it.handle }
+                    val submittedSelections = submittedDraft.selectedRecipients
                     actionError = null
-                    val targets = composeDraft.recipients
-                    scope.launch {
-                        try {
-                            hostStore.postMissionMessage(missionId, targets, trimmed)
-                                .onFailure { actionError = it.message ?: currentContext.getString(R.string.mission_error_send_failed) }
-                                .onSuccess { hostStore.clearMissionDraftText(missionId) }
-                        } finally {
-                            sendingMessage = false
+                    if (currentPhotos.items.isEmpty()) {
+                        sendingMessage = true
+                        scope.launch {
+                            try {
+                                missionPhotoDraft.setNotice(null)
+                                hostStore.postMissionMessage(missionId, targets, trimmed)
+                                    .onFailure {
+                                        actionError = it.message ?: currentContext.getString(R.string.mission_error_send_failed)
+                                    }
+                                    .onSuccess {
+                                        val latest = hostStore.missionDrafts.value[missionId]
+                                        if (latest == null || (latest.text == submittedDraft.text && latest.selectedRecipients == submittedSelections)) {
+                                            hostStore.clearMissionDraft(missionId)
+                                        }
+                                        focusManager.clearFocus()
+                                        keyboardController?.hide()
+                                    }
+                            } finally {
+                                sendingMessage = false
+                            }
                         }
+                    } else {
+                        val gen = hostStore.connectionGeneration.value
+                        hostStore.startPostMissionPhotos(
+                            missionId = missionId,
+                            submittedText = submittedDraft.text,
+                            submittedSelections = submittedSelections,
+                            generation = gen,
+                        )
                     }
                 },
                 missionStrings = missionStrings,
                 modifier = Modifier.weight(1f).fillMaxWidth(),
             )
+            LaunchedEffect(photoState.lastCompletion?.id) {
+                val completion = photoState.lastCompletion ?: return@LaunchedEffect
+                missionPhotoDraft.consumeCompletion(completion.id)
+                if (completion.result is PhotoDeliveryResult.Confirmed) {
+                    focusManager.clearFocus()
+                    keyboardController?.hide()
+                    announceForAccessibility(hostView, currentContext.getString(R.string.photo_posted))
+                }
+            }
         } else {
             val agentSid = (activeView as MissionViewMode.Agent).sessionId
             key(hostStore, agentSid) {
@@ -532,10 +639,12 @@ internal fun MissionScreen(
                 }
 
                 TerminalPaneBody(
+                    hostName = hostName,
                     host = hostStore,
                     sessionId = agentSid,
                     controller = controller,
                     presentation = termPresentation,
+                    reviewDestinationTitle = member?.let { "@${it.handle}" } ?: termPresentation.title,
                     connection = connection,
                     sessionPresent = session != null,
                     prefs = prefs,
@@ -879,6 +988,7 @@ private fun MissionHeaderBar(
 @Composable
 private fun MissionFeedBody(
     hostName: String,
+    hostStore: HostStore,
     missionId: String,
     mission: Mission?,
     presentation: MissionPresentation,
@@ -886,6 +996,9 @@ private fun MissionFeedBody(
     switcher: MissionSwitcherProjection,
     connection: HostConnectionState,
     online: Boolean,
+    activeFeatures: Set<String>,
+    hasKnownCapabilities: Boolean,
+    connectionGeneration: Long,
     canAnswerQuestions: Boolean,
     canDismissQuestions: Boolean,
     canReopenQuestions: Boolean,
@@ -895,6 +1008,8 @@ private fun MissionFeedBody(
     loadingOlder: Boolean,
     actionError: String?,
     composeDraft: MissionComposeDraft,
+    photoDraftController: PhotoDraftController,
+    photoState: PhotoDraftState,
     questionReplyDrafts: Map<Pair<String, String>, String>,
     sendingMessage: Boolean,
     inFlightQuestionIds: Map<String, QuestionMutation>,
@@ -907,13 +1022,15 @@ private fun MissionFeedBody(
     onReopenAsk: (String) -> Unit,
     onUpdateQuestionReplyDraft: (String, String) -> Unit,
     onReplacementNotLoaded: () -> Unit,
-    onUpdateDraft: (String, List<String>) -> Unit,
-    onSendMessage: () -> Unit,
+    onUpdateDraft: (String, List<MissionRecipientSelection>) -> Unit,
+    onUpdateDraftText: (String) -> Unit,
+    onSendMessage: (String) -> Unit,
     missionStrings: MissionStrings,
     modifier: Modifier = Modifier,
 ) {
     val colors = RunnerThemeTokens.colors
     val scope = rememberCoroutineScope()
+    var openGallery by remember(missionId) { mutableStateOf<FeedGallery?>(null) }
     val leadingItems = (if (presentation.isEnded) 1 else 0) + (if (projection.hasOlderHistory) 1 else 0)
     val lastRowKey = projection.rows.lastOrNull()?.key
     val rowIndexByKey = remember(projection.rows) {
@@ -1139,7 +1256,14 @@ private fun MissionFeedBody(
 
             items(projection.rows, key = { it.key }) { row ->
                 when (row) {
-                    is MissionFeedRow.MessageRow -> FeedMessageCard(row = row, missionStrings = missionStrings)
+                    is MissionFeedRow.MessageRow -> FeedMessageCard(
+                        row = row,
+                        missionId = missionId,
+                        hostName = hostName,
+                        hostStore = hostStore,
+                        missionStrings = missionStrings,
+                        onOpenGallery = { gallery -> openGallery = gallery },
+                    )
                     is MissionFeedRow.PendingAskRow -> {
                         val busy = row.questionId in inFlightQuestionIds
                         FeedPendingAskCard(
@@ -1178,18 +1302,37 @@ private fun MissionFeedBody(
             }
         }
 
-        // Composer + Recipient Picker
+        // Composer + Recipient Picker + Photo Attachments
         if (!presentation.isEnded) {
             MissionComposerBar(
+                missionId = missionId,
+                hostStore = hostStore,
                 members = switcher.members,
                 draft = composeDraft,
-                enabled = online && !sendingMessage,
+                photoDraftController = photoDraftController,
+                photoState = photoState,
+                online = online,
+                isRunning = presentation.isRunning,
+                sending = sendingMessage,
+                activeFeatures = activeFeatures,
+                hasKnownCapabilities = hasKnownCapabilities,
+                connectionGeneration = connectionGeneration,
                 missionStrings = missionStrings,
                 onUpdateDraft = onUpdateDraft,
+                onUpdateDraftText = onUpdateDraftText,
                 onSend = onSendMessage,
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
             )
         }
+    }
+
+    openGallery?.let { gallery ->
+        FeedPhotoViewerDialog(
+            gallery = gallery,
+            missionId = missionId,
+            hostStore = hostStore,
+            onDismiss = { openGallery = null },
+        )
     }
 }
 
@@ -1813,7 +1956,11 @@ private fun AskAnswerControls(
 @Composable
 private fun FeedMessageCard(
     row: MissionFeedRow.MessageRow,
+    missionId: String,
+    hostName: String,
+    hostStore: HostStore,
     missionStrings: MissionStrings,
+    onOpenGallery: (FeedGallery) -> Unit,
 ) {
     val colors = RunnerThemeTokens.colors
     val avatarSeed = if (row.isHuman) "human" else row.from
@@ -1898,6 +2045,14 @@ private fun FeedMessageCard(
             if (row.text.isNotBlank()) {
                 MarkdownContent(markdown = row.text)
             }
+
+            FeedAttachmentSection(
+                row = row,
+                missionId = missionId,
+                hostName = hostName,
+                hostStore = hostStore,
+                onOpenGallery = onOpenGallery,
+            )
         }
     }
 }
@@ -2198,175 +2353,767 @@ private fun FeedUnknownRow(row: MissionFeedRow.UnknownRow) {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
 private fun MissionComposerBar(
+    missionId: String,
+    hostStore: HostStore,
     members: List<MissionMemberOption>,
     draft: MissionComposeDraft,
-    enabled: Boolean,
+    photoDraftController: PhotoDraftController,
+    photoState: PhotoDraftState,
+    online: Boolean,
+    isRunning: Boolean,
+    sending: Boolean,
+    activeFeatures: Set<String>,
+    hasKnownCapabilities: Boolean,
+    connectionGeneration: Long,
     missionStrings: MissionStrings,
-    onUpdateDraft: (String, List<String>) -> Unit,
-    onSend: () -> Unit,
+    onUpdateDraft: (String, List<MissionRecipientSelection>) -> Unit,
+    onUpdateDraftText: (String) -> Unit,
+    onSend: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colors = RunnerThemeTokens.colors
-    var pickerOpen by remember { mutableStateOf(false) }
-    val targeted = draft.recipients.isNotEmpty()
-    val pillLabel = MissionProjector.formatRecipientPill(draft.recipients, missionStrings)
-    val placeholder = MissionProjector.formatComposerPlaceholder(draft.recipients, missionStrings)
-    val canSend = enabled && draft.text.isNotBlank()
+    val context = LocalContext.current
+    val currentContext by rememberUpdatedState(context)
+    val hostView = LocalView.current
+    val density = LocalDensity.current
 
-    Row(
+    val stopped = !isRunning
+    val frozen = photoState.locked || photoState.unconfirmed
+    val addEnabled = !frozen && online && isRunning && !sending
+    val hostCanPostPhotos = activeFeatures.canPostPhotos()
+    val liveCanPostPhotos = online && connectionGeneration != 0L && hostStore.liveFeatures.canPostPhotos()
+
+    var plusMenuOpen by remember(missionId) { mutableStateOf(false) }
+    var rosterOpen by remember(missionId) { mutableStateOf(false) }
+    var pendingPickerInputs by remember(hostStore, missionId) { mutableStateOf<List<PhotoInput>?>(null) }
+    val liveConnection by hostStore.connectionState.collectAsState()
+
+    val textFieldState = remember(hostStore, missionId) {
+        TextFieldState(initialText = draft.text, initialSelection = TextRange(draft.text.length))
+    }
+
+    val currentOnUpdateDraftText by rememberUpdatedState(onUpdateDraftText)
+
+    LaunchedEffect(hostStore, missionId, textFieldState) {
+        snapshotFlow { textFieldState.text.toString() }
+            .distinctUntilChanged()
+            .collect { text ->
+                // Update ONLY text in HostStore so a racing text change can never overwrite
+                // selectedRecipients with a stale pre-recomposition snapshot.
+                currentOnUpdateDraftText(text)
+            }
+    }
+
+    val missionDraftExternalRev by remember(hostStore, missionId) {
+        hostStore.missionDraftExternalRevisions
+            .map { it[missionId] ?: 0L }
+            .distinctUntilChanged()
+    }.collectAsState(initial = hostStore.missionDraftExternalRevisions.value[missionId] ?: 0L)
+
+    var lastAppliedTextExternalRev by remember(hostStore, missionId) {
+        mutableLongStateOf(missionDraftExternalRev)
+    }
+
+    LaunchedEffect(missionDraftExternalRev) {
+        if (missionDraftExternalRev != lastAppliedTextExternalRev) {
+            lastAppliedTextExternalRev = missionDraftExternalRev
+            val target = hostStore.missionDrafts.value[missionId]?.text.orEmpty()
+            if (textFieldState.text.toString() != target) {
+                textFieldState.edit {
+                    replace(0, length, target)
+                    selection = TextRange(target.length)
+                }
+            }
+        }
+    }
+
+    DisposableEffect(hostStore, missionId) {
+        onDispose {
+            pendingPickerInputs?.forEach { runCatching { it.cleanup() } }
+            pendingPickerInputs = null
+        }
+    }
+
+    val currentText = textFieldState.text.toString()
+    val leadingAtHandle = remember(currentText, draft.selectedRecipients) {
+        MissionProjector.extractLeadingAtHandle(
+            text = currentText,
+            hasExplicitRecipients = draft.selectedRecipients.isNotEmpty(),
+        )
+    }
+    val hasBlockedLeadingAt = leadingAtHandle != null
+    val hasContent = currentText.trim().isNotEmpty() || photoState.items.isNotEmpty()
+    val canSend = MissionProjector.canSendMissionPost(
+        online = online,
+        isRunning = isRunning,
+        liveFeatures = hostStore.liveFeatures,
+        sending = sending,
+        text = currentText,
+        selectedRecipients = draft.selectedRecipients,
+        unavailableRecipients = draft.unavailableRecipients,
+        photoState = photoState,
+    )
+
+    val currentStopped by rememberUpdatedState(stopped)
+    val currentSending by rememberUpdatedState(sending)
+
+    fun evaluateLiveMissionPickerReady(): Triple<Boolean, Boolean, Boolean> {
+        val liveConn = hostStore.connectionState.value
+        val liveGen = hostStore.activeConnectionId()
+        val liveOnline = liveConn is HostConnectionState.Connected
+        val liveFeatures = hostStore.liveFeatures
+        val liveCanPost = liveOnline && liveGen != 0L && liveFeatures.canPostPhotos()
+        val liveDraftState = photoDraftController.state.value
+        val liveFrozen = liveDraftState.locked || liveDraftState.unconfirmed
+        val liveOverview = hostStore.overview.value
+        val liveMission = liveOverview?.missions?.firstOrNull { it.id == missionId }
+        val liveRunning = if (liveOverview != null) {
+            liveMission != null && MissionPresentation.isMissionRunning(
+                liveMission,
+                liveOverview.sessions,
+                hostStore.unavailableSessions.value,
+            )
+        } else {
+            !currentStopped
+        }
+        val liveUnsupported = (hostStore.hasKnownCapabilities.value && !hostStore.activeFeatures.value.canPostPhotos()) ||
+            (liveOnline && !liveFeatures.canPostPhotos())
+        val permanentlyOffline = when (liveConn) {
+            HostConnectionState.Disconnected,
+            HostConnectionState.Connecting,
+            is HostConnectionState.Connected,
+            -> false
+            is HostConnectionState.Paused,
+            is HostConnectionState.RouteDisabled,
+            is HostConnectionState.Revoked,
+            is HostConnectionState.RelaySignedOut,
+            is HostConnectionState.Error,
+            -> true
+        }
+        val readyNow = !liveFrozen && liveRunning && !currentSending && liveCanPost
+        val waitForReconnect = !readyNow && !liveFrozen && liveRunning && !liveUnsupported && !permanentlyOffline && (!liveOnline || liveGen == 0L)
+        return Triple(readyNow, waitForReconnect, liveUnsupported)
+    }
+
+    fun addPhotos(inputs: List<PhotoInput>) {
+        if (inputs.isEmpty()) return
+        val liveDraftState = photoDraftController.state.value
+        if (liveDraftState.locked || liveDraftState.unconfirmed) {
+            inputs.forEach { runCatching { it.cleanup() } }
+            return
+        }
+        val (readyNow, _, liveUnsupported) = evaluateLiveMissionPickerReady()
+        if (!readyNow) {
+            inputs.forEach { runCatching { it.cleanup() } }
+            val msg = if (liveUnsupported) {
+                currentContext.getString(R.string.photo_feed_unsupported)
+            } else {
+                currentContext.getString(R.string.photo_feed_connect_running)
+            }
+            photoDraftController.setNotice(PhotoDraftNotice.Custom(msg))
+            return
+        }
+        photoDraftController.add(inputs)
+    }
+
+    val photoPicker = rememberPhotoPickerActions(
+        destinationKey = "mission:${hostStore.fingerprint}:$missionId",
+        remaining = photoState.remaining,
+        onPhotosPicked = { inputs ->
+            val (readyNow, waitForReconnect, _) = evaluateLiveMissionPickerReady()
+            if (readyNow) {
+                addPhotos(inputs)
+            } else if (waitForReconnect) {
+                pendingPickerInputs?.forEach { runCatching { it.cleanup() } }
+                pendingPickerInputs = inputs
+            } else {
+                addPhotos(inputs)
+            }
+        },
+    )
+
+    LaunchedEffect(
+        pendingPickerInputs,
+        liveConnection,
+        online,
+        connectionGeneration,
+        addEnabled,
+        liveCanPostPhotos,
+        stopped,
+        frozen,
+        hasKnownCapabilities,
+        hostCanPostPhotos,
+    ) {
+        val pending = pendingPickerInputs ?: return@LaunchedEffect
+        val (readyNow, waitForReconnect, _) = evaluateLiveMissionPickerReady()
+        when {
+            readyNow -> {
+                pendingPickerInputs = null
+                addPhotos(pending)
+            }
+            !waitForReconnect -> {
+                pendingPickerInputs = null
+                addPhotos(pending)
+            }
+            else -> {
+                delay(8_000L)
+                if (pendingPickerInputs === pending) {
+                    pendingPickerInputs = null
+                    addPhotos(pending)
+                }
+            }
+        }
+    }
+
+    val receiveContentListener = rememberImageReceiveContentListener(
+        enabled = !frozen && !stopped,
+        onReceiveImages = { inputs -> addPhotos(inputs) },
+    )
+
+    LaunchedEffect(stopped) {
+        if (stopped) {
+            photoPicker.invalidate()
+        }
+    }
+
+    LaunchedEffect(photoState.progress?.item, photoState.progress?.totalItems) {
+        val prog = photoState.progress ?: return@LaunchedEffect
+        announceForAccessibility(
+            hostView,
+            currentContext.getString(R.string.photo_uploading_announce, prog.item, prog.totalItems),
+        )
+    }
+
+    LaunchedEffect(photoState.unconfirmed) {
+        if (photoState.unconfirmed) {
+            announceForAccessibility(
+                hostView,
+                currentContext.getString(R.string.photo_delivery_unconfirmed_title),
+            )
+        }
+    }
+
+    LaunchedEffect(leadingAtHandle) {
+        rosterOpen = leadingAtHandle != null
+    }
+
+    val showRoster = !frozen && !stopped && rosterOpen
+    val largeFont = density.fontScale >= 1.3f
+    val inlineSingleChip = draft.selectedRecipients.size == 1 && photoState.items.isEmpty() && !largeFont
+
+    val placeholder = when {
+        stopped -> stringResource(R.string.mission_composer_stopped_placeholder)
+        draft.selectedRecipients.isEmpty() -> missionStrings.messageCrewPlaceholder
+        else -> MissionProjector.formatComposerPlaceholder(draft.recipients, missionStrings)
+    }
+
+    Column(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(26.dp))
-            .background(colors.panel)
-            .border(1.dp, colors.lineStrong, RoundedCornerShape(26.dp))
-            .padding(start = 7.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
-        verticalAlignment = Alignment.Bottom,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+            .alpha(if (stopped) 0.65f else 1f),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Box {
-            Row(
-                modifier = Modifier
-                    .height(36.dp)
-                    .clip(CircleShape)
-                    .background(if (targeted) colors.accentTint else colors.raised)
-                    .let {
-                        if (targeted) it.border(1.dp, colors.accentBorder, CircleShape) else it
+        if (showRoster) {
+            AddressMemberPanel(
+                members = members,
+                selectedRecipients = draft.selectedRecipients,
+                filter = leadingAtHandle.orEmpty(),
+                fromLeadingAt = leadingAtHandle != null,
+                onSelectMember = { member ->
+                    if (leadingAtHandle != null) {
+                        val stripped = MissionProjector.stripLeadingAtToken(textFieldState.text.toString())
+                        // Update store atomically FIRST before editing textFieldState so no text
+                        // observer can race ahead with empty recipients.
+                        onUpdateDraft(
+                            stripped,
+                            listOf(MissionRecipientSelection(handle = member.handle, sessionId = member.sessionId)),
+                        )
+                        textFieldState.edit {
+                            replace(0, length, stripped)
+                            selection = TextRange(stripped.length)
+                        }
+                        rosterOpen = false
+                    } else {
+                        val next = MissionProjector.toggleRecipientSelection(
+                            current = draft.selectedRecipients,
+                            handle = member.handle,
+                            sessionId = member.sessionId,
+                        )
+                        onUpdateDraft(textFieldState.text.toString(), next)
                     }
-                    .clickable { pickerOpen = true }
-                    .padding(horizontal = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                Text(
-                    text = pillLabel,
-                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                    color = if (targeted) colors.accentText else colors.fg,
-                    maxLines = 1,
+                },
+                onClearRecipients = {
+                    onUpdateDraft(textFieldState.text.toString(), emptyList())
+                    rosterOpen = false
+                },
+                onDismiss = { rosterOpen = false },
+            )
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(25.dp))
+                .background(colors.panel)
+                .border(1.dp, colors.lineStrong, RoundedCornerShape(25.dp))
+                .padding(3.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            if (photoState.items.isNotEmpty()) {
+                PhotoTray(
+                    state = photoState,
+                    showAddTile = false,
+                    onAddLibrary = { photoPicker.launchLibrary(photoState.remaining) },
+                    onAddCamera = { photoPicker.launchCamera() },
+                    onRemove = { id -> photoDraftController.remove(id) },
+                    onShrink = { id -> photoDraftController.shrink(id) },
+                    modifier = Modifier.padding(start = 8.dp, end = 8.dp, top = 6.dp),
                 )
-                Icon(
-                    imageVector = RunnerIcons.ChevronDown,
-                    contentDescription = stringResource(R.string.mission_choose_recipient_cd),
-                    tint = if (targeted) colors.accentText else colors.fg2,
-                    modifier = Modifier.size(14.dp),
+                if (!hostCanPostPhotos && hasKnownCapabilities) {
+                    Text(
+                        text = stringResource(R.string.photo_feed_unsupported_remove),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.warnText,
+                        modifier = Modifier.padding(horizontal = 10.dp),
+                    )
+                }
+            } else if (photoState.notice != null) {
+                Text(
+                    text = localizedPhotoNotice(photoState.notice),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.warnText,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                 )
             }
 
-            DropdownMenu(
-                expanded = pickerOpen,
-                onDismissRequest = { pickerOpen = false },
-                modifier = Modifier
-                    .width(236.dp)
-                    .border(1.dp, colors.lineStrong, RoundedCornerShape(18.dp)),
-                containerColor = colors.panel,
-                shape = RoundedCornerShape(18.dp),
-            ) {
-                // Crew broadcast row
-                Row(
+            if (draft.hasUnavailableRecipient) {
+                Text(
+                    text = stringResource(R.string.mission_recipient_unavailable),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.dangerText,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 2.dp),
+                )
+            } else if (hasBlockedLeadingAt) {
+                Text(
+                    text = stringResource(R.string.mission_recipient_leading_at_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.warnText,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 2.dp),
+                )
+            }
+
+            if (draft.selectedRecipients.isNotEmpty() && !inlineSingleChip) {
+                FlowRow(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 8.dp, vertical = 2.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(if (!targeted) colors.raised else Color.Transparent)
-                        .clickable {
-                            onUpdateDraft(draft.text, emptyList())
-                            pickerOpen = false
-                        }
-                        .padding(horizontal = 10.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        .padding(start = 8.dp, end = 8.dp, top = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Icon(RunnerIcons.Users, null, tint = colors.fg2, modifier = Modifier.size(18.dp))
-                    Text(
-                        text = stringResource(R.string.mission_recipient_crew),
-                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                        color = colors.fg,
-                        modifier = Modifier.weight(1f),
-                    )
-                    if (!targeted) {
-                        Icon(RunnerIcons.Check, stringResource(R.string.common_selected), tint = colors.accent, modifier = Modifier.size(16.dp))
+                    for (recipient in draft.selectedRecipients) {
+                        RecipientChip(
+                            recipient = recipient,
+                            unavailable = recipient.handle in draft.unavailableRecipients,
+                            frozen = frozen,
+                            constrainedWidth = false,
+                            onRemove = {
+                                val next = draft.selectedRecipients.filterNot { it.handle == recipient.handle }
+                                onUpdateDraft(textFieldState.text.toString(), next)
+                            },
+                        )
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.Bottom,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Box {
+                    val addCd = if (hostCanPostPhotos) {
+                        stringResource(R.string.photo_add_feed_cd)
+                    } else {
+                        stringResource(R.string.mission_choose_recipient_cd)
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clickable(
+                                enabled = addEnabled,
+                                role = Role.Button,
+                                onClick = {
+                                    if (hostCanPostPhotos) {
+                                        plusMenuOpen = true
+                                    } else {
+                                        rosterOpen = !rosterOpen
+                                    }
+                                },
+                            )
+                            .semantics { contentDescription = addCd },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(colors.raised),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = RunnerIcons.Plus,
+                                contentDescription = null,
+                                tint = if (addEnabled) colors.fg else colors.fg3,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+
+                    DropdownMenu(
+                        expanded = plusMenuOpen,
+                        onDismissRequest = { plusMenuOpen = false },
+                        containerColor = colors.panel,
+                        shape = RoundedCornerShape(16.dp),
+                    ) {
+                        DropdownMenuItem(
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = RunnerIcons.Images,
+                                    contentDescription = null,
+                                    tint = if (photoState.remaining > 0) colors.fg else colors.fg3,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            },
+                            text = { Text(stringResource(R.string.photo_menu_library), color = if (photoState.remaining > 0) colors.fg else colors.fg3) },
+                            enabled = photoState.remaining > 0 && addEnabled,
+                            onClick = {
+                                plusMenuOpen = false
+                                photoPicker.launchLibrary(photoState.remaining)
+                            },
+                        )
+                        DropdownMenuItem(
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = RunnerIcons.Camera,
+                                    contentDescription = null,
+                                    tint = if (photoState.remaining > 0) colors.fg else colors.fg3,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            },
+                            text = { Text(stringResource(R.string.photo_menu_camera), color = if (photoState.remaining > 0) colors.fg else colors.fg3) },
+                            enabled = photoState.remaining > 0 && addEnabled,
+                            onClick = {
+                                plusMenuOpen = false
+                                photoPicker.launchCamera()
+                            },
+                        )
+                        HorizontalDivider(thickness = 1.dp, color = colors.line)
+                        DropdownMenuItem(
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = RunnerIcons.AtSign,
+                                    contentDescription = null,
+                                    tint = colors.fg,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            },
+                            text = { Text(stringResource(R.string.photo_menu_address_member), color = colors.fg) },
+                            enabled = addEnabled,
+                            onClick = {
+                                plusMenuOpen = false
+                                rosterOpen = true
+                            },
+                        )
                     }
                 }
 
-                if (members.isNotEmpty()) {
-                    HorizontalDivider(
-                        thickness = 1.dp,
-                        color = colors.line,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                if (inlineSingleChip) {
+                    val single = draft.selectedRecipients.first()
+                    RecipientChip(
+                        recipient = single,
+                        unavailable = single.handle in draft.unavailableRecipients,
+                        frozen = frozen,
+                        constrainedWidth = true,
+                        onRemove = {
+                            onUpdateDraft(textFieldState.text.toString(), emptyList())
+                        },
                     )
-                    for (member in members) {
-                        val isSelected = member.handle in draft.recipients
-                        val memberColor = Color(PixelAvatarSpec.resolveColorHex(member.handle, colors.spec.avatar))
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 8.dp, vertical = 2.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(if (isSelected) colors.raised else Color.Transparent)
-                                .clickable {
-                                    val next = MissionProjector.toggleRecipient(draft.recipients, member.handle)
-                                    onUpdateDraft(draft.text, next)
-                                }
-                                .padding(horizontal = 10.dp, vertical = 9.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            RoleAvatar(seed = member.handle, size = 22.dp)
-                            Text(
-                                text = "@${member.handle}",
-                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                                color = memberColor,
-                                modifier = Modifier.weight(1f),
-                            )
-                            if (isSelected) {
-                                Icon(RunnerIcons.Check, stringResource(R.string.common_selected), tint = colors.accent, modifier = Modifier.size(16.dp))
+                }
+
+                BasicTextField(
+                    state = textFieldState,
+                    enabled = !stopped && (online || currentText.isNotEmpty()),
+                    readOnly = frozen,
+                    textStyle = TextStyle(color = colors.fg, fontSize = 15.sp, lineHeight = 20.sp),
+                    cursorBrush = SolidColor(colors.accent),
+                    lineLimits = TextFieldLineLimits.MultiLine(minHeightInLines = 1, maxHeightInLines = 5),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 44.dp)
+                        .contentReceiver(receiveContentListener)
+                        .onFocusChanged { focus ->
+                            if (focus.isFocused && leadingAtHandle == null) {
+                                rosterOpen = false
                             }
+                        }
+                        .padding(horizontal = 4.dp, vertical = 10.dp),
+                    decorator = { inner ->
+                        Box(contentAlignment = Alignment.CenterStart) {
+                            if (currentText.isEmpty()) {
+                                Text(
+                                    text = placeholder,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = colors.fg3,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            inner()
+                        }
+                    },
+                )
+
+                if (hasContent && !frozen && photoState.failure == null) {
+                    val sendCd = stringResource(R.string.mission_send_message_cd)
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clickable(enabled = canSend, role = Role.Button) {
+                                onSend(textFieldState.text.toString())
+                            }
+                            .semantics { contentDescription = sendCd },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(if (canSend) colors.accentButtonBg else colors.raised),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = RunnerIcons.ArrowUp,
+                                contentDescription = null,
+                                tint = if (canSend) colors.accentInk else colors.fg3,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (photoState.locked || photoState.unconfirmed || photoState.failure != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 10.dp, end = 10.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    PhotoTransferStatusBar(
+                        state = photoState,
+                        isTerminal = false,
+                        onCancelTransfer = { photoDraftController.cancel(interrupted = false) },
+                        onCheckedDestination = { photoDraftController.checkedDestination() },
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (photoState.failure != null) {
+                        Button(
+                            onClick = { onSend(textFieldState.text.toString()) },
+                            enabled = canSend,
+                            shape = CircleShape,
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = colors.accentButtonBg,
+                                contentColor = colors.accentInk,
+                            ),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.common_retry),
+                                fontWeight = FontWeight.SemiBold,
+                            )
                         }
                     }
                 }
             }
         }
+    }
+}
 
-        BasicTextField(
-            value = draft.text,
-            onValueChange = { onUpdateDraft(it, draft.recipients) },
-            textStyle = TextStyle(color = colors.fg, fontSize = 15.sp, lineHeight = 20.sp),
-            cursorBrush = SolidColor(colors.accent),
-            maxLines = 4,
+@Composable
+private fun RecipientChip(
+    recipient: MissionRecipientSelection,
+    unavailable: Boolean,
+    frozen: Boolean,
+    constrainedWidth: Boolean,
+    onRemove: () -> Unit,
+) {
+    val colors = RunnerThemeTokens.colors
+    val removeCd = if (unavailable) {
+        stringResource(R.string.mission_recipient_remove_unavailable_cd, recipient.handle)
+    } else {
+        stringResource(R.string.mission_recipient_remove_cd, recipient.handle)
+    }
+    Box(
+        modifier = Modifier
+            .heightIn(min = 44.dp)
+            .let { if (constrainedWidth) it.widthIn(max = 124.dp) else it }
+            .clickable(enabled = !frozen, role = Role.Button, onClick = onRemove)
+            .semantics { contentDescription = removeCd },
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        Row(
             modifier = Modifier
-                .weight(1f)
-                .padding(vertical = 8.dp),
-            decorationBox = { inner ->
-                Box(contentAlignment = Alignment.CenterStart) {
-                    if (draft.text.isEmpty()) {
+                .clip(RoundedCornerShape(9.dp))
+                .background(if (unavailable) colors.dangerTint else colors.accentTint)
+                .border(
+                    1.dp,
+                    if (unavailable) colors.dangerBorder else colors.accentBorder,
+                    RoundedCornerShape(9.dp),
+                )
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            if (unavailable) {
+                Icon(
+                    imageVector = RunnerIcons.AlertTriangle,
+                    contentDescription = null,
+                    tint = colors.dangerText,
+                    modifier = Modifier.size(13.dp),
+                )
+            }
+            Text(
+                text = "@${recipient.handle}",
+                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                color = if (unavailable) colors.dangerText else colors.accentText,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            if (!frozen) {
+                Icon(
+                    imageVector = RunnerIcons.Close,
+                    contentDescription = null,
+                    tint = if (unavailable) colors.dangerText else colors.accentText,
+                    modifier = Modifier.size(12.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AddressMemberPanel(
+    members: List<MissionMemberOption>,
+    selectedRecipients: List<MissionRecipientSelection>,
+    filter: String,
+    fromLeadingAt: Boolean,
+    onSelectMember: (MissionMemberOption) -> Unit,
+    onClearRecipients: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = RunnerThemeTokens.colors
+    val selectedHandles = remember(selectedRecipients) { selectedRecipients.mapTo(HashSet()) { it.handle } }
+    val filtered = remember(members, filter) {
+        if (filter.isEmpty()) members
+        else members.filter { it.handle.contains(filter, ignoreCase = true) }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .background(colors.panel)
+            .border(1.dp, colors.lineStrong, RoundedCornerShape(18.dp))
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = stringResource(R.string.photo_menu_address_member),
+                style = MaterialTheme.typography.labelLarge,
+                color = colors.fg2,
+                modifier = Modifier.weight(1f).padding(start = 4.dp),
+            )
+            if (selectedRecipients.isNotEmpty() && !fromLeadingAt) {
+                TextButton(
+                    onClick = onClearRecipients,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.mission_recipient_crew),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.accentText,
+                    )
+                }
+            }
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier.size(44.dp),
+            ) {
+                Icon(
+                    imageVector = RunnerIcons.Close,
+                    contentDescription = stringResource(R.string.common_cancel),
+                    tint = colors.fg2,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
+
+        if (filtered.isEmpty()) {
+            Text(
+                text = stringResource(R.string.mission_recipient_no_match),
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.fg3,
+                modifier = Modifier.padding(start = 4.dp, bottom = 10.dp),
+            )
+        } else {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 180.dp)
+                    .verticalScroll(rememberScrollState()),
+            ) {
+                for (member in filtered) {
+                    val isSelected = member.handle in selectedHandles
+                    val memberColor = Color(PixelAvatarSpec.resolveColorHex(member.handle, colors.spec.avatar))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (isSelected) colors.raised else Color.Transparent)
+                            .clickable(role = Role.Button) { onSelectMember(member) }
+                            .padding(horizontal = 8.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        RoleAvatar(seed = member.handle, size = 24.dp)
                         Text(
-                            text = placeholder,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = colors.fg3,
+                            text = "@${member.handle}",
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = memberColor,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
                         )
+                        if (isSelected) {
+                            Icon(
+                                imageVector = RunnerIcons.Check,
+                                contentDescription = stringResource(R.string.common_selected),
+                                tint = colors.accent,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
                     }
-                    inner()
                 }
-            },
-        )
-
-        Box(
-            modifier = Modifier
-                .size(36.dp)
-                .clip(CircleShape)
-                .background(if (canSend) colors.accentButtonBg else colors.raised)
-                .clickable(enabled = canSend, onClick = onSend),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                imageVector = RunnerIcons.ArrowUp,
-                contentDescription = stringResource(R.string.mission_send_message_cd),
-                tint = if (canSend) colors.accentInk else colors.fg3,
-                modifier = Modifier.size(18.dp),
-            )
+            }
         }
     }
 }
