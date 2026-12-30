@@ -8,6 +8,10 @@ import kotlinx.serialization.Serializable
 sealed interface Status {
     val wireValue: String
     fun effective(): Status = if (this is Unrecognized) Idle else this
+    fun hasNoLiveTerminal(): Boolean {
+        val eff = effective()
+        return eff == Stopped || eff == Error
+    }
 
     data object NeedsYou : Status { override val wireValue = "needsYou" }
     data object Working : Status { override val wireValue = "working" }

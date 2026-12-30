@@ -90,6 +90,7 @@ import com.wycstudios.runner.android.models.companion.SessionKind
 import com.wycstudios.runner.android.models.companion.Status
 import com.wycstudios.runner.android.services.connection.HostConnectionState
 import com.wycstudios.runner.android.stores.HostStore
+import com.wycstudios.runner.android.stores.TerminalUnavailableKind
 import com.wycstudios.runner.android.stores.Hosts
 import com.wycstudios.runner.android.ui.components.BannerTone
 import com.wycstudios.runner.android.ui.components.CrewAvatarGrid
@@ -149,6 +150,9 @@ fun SessionsScreen(
     val overview: Overview? by key(activeComputer?.fingerprint) {
         activeStore?.overview?.collectAsState() ?: remember { mutableStateOf<Overview?>(null) }
     }
+    val unavailableSessions: Map<String, TerminalUnavailableKind> by key(activeComputer?.fingerprint) {
+        activeStore?.unavailableSessions?.collectAsState() ?: remember { mutableStateOf(emptyMap()) }
+    }
     val storeLoadingOverview: Boolean by key(activeComputer?.fingerprint) {
         activeStore?.isLoadingOverview?.collectAsState() ?: remember { mutableStateOf(false) }
     }
@@ -199,7 +203,7 @@ fun SessionsScreen(
 
     fun openContextSheet(item: SessionListItem) {
         val fp = activeComputer?.fingerprint ?: return
-        val actions = SessionRowActions.resolveActions(item, overview, hostFeatures, online)
+        val actions = SessionRowActions.resolveActions(item, overview, hostFeatures, online, unavailableSessions)
         if (actions.isEmpty()) return
         contextTarget = SessionRowActions.pinTarget(fp, item)
     }
@@ -265,16 +269,18 @@ fun SessionsScreen(
         router.syncActiveHost(activeComputer?.fingerprint)
     }
 
-    val liveContextItem = remember(contextTarget, activeComputer?.fingerprint, overview) {
+    val liveContextItem = remember(contextTarget, activeComputer?.fingerprint, overview, unavailableSessions) {
         val pinned = contextTarget ?: return@remember null
-        SessionRowActions.resolvePinnedItem(pinned, activeComputer?.fingerprint, overview)
+        SessionRowActions.resolvePinnedItem(pinned, activeComputer?.fingerprint, overview, unavailableSessions)
     }
-    val liveContextActions = remember(liveContextItem, overview, hostFeatures, online) {
-        liveContextItem?.let { SessionRowActions.resolveActions(it, overview, hostFeatures, online) }.orEmpty()
+    val liveContextActions = remember(liveContextItem, overview, hostFeatures, online, unavailableSessions) {
+        liveContextItem?.let {
+            SessionRowActions.resolveActions(it, overview, hostFeatures, online, unavailableSessions)
+        }.orEmpty()
     }
-    val liveRenameItem = remember(renameTarget, activeComputer?.fingerprint, overview) {
+    val liveRenameItem = remember(renameTarget, activeComputer?.fingerprint, overview, unavailableSessions) {
         val pinned = renameTarget ?: return@remember null
-        SessionRowActions.resolvePinnedItem(pinned, activeComputer?.fingerprint, overview)
+        SessionRowActions.resolvePinnedItem(pinned, activeComputer?.fingerprint, overview, unavailableSessions)
     }
 
     LaunchedEffect(contextTarget, liveContextItem, liveContextActions, online) {
@@ -292,7 +298,7 @@ fun SessionsScreen(
         }
     }
 
-    LaunchedEffect(pendingConfirmation, activeComputer?.fingerprint, overview, hostFeatures, online) {
+    LaunchedEffect(pendingConfirmation, activeComputer?.fingerprint, overview, hostFeatures, online, unavailableSessions) {
         val pending = pendingConfirmation ?: return@LaunchedEffect
         if (SessionRowActions.validateConfirmation(
                 confirmation = pending,
@@ -300,6 +306,7 @@ fun SessionsScreen(
                 overview = overview,
                 features = hostFeatures,
                 online = online,
+                unavailableSessions = unavailableSessions,
             ) == null
         ) {
             pendingConfirmation = null
@@ -348,6 +355,7 @@ fun SessionsScreen(
                 SearchResultsList(
                     hostName = activeComputer?.name ?: stringResource(R.string.common_computer_fallback),
                     overview = overview,
+                    unavailableSessions = unavailableSessions,
                     query = navState.searchQuery,
                     onOpenSession = { tabRow ->
                         val fp = activeComputer?.fingerprint ?: return@SearchResultsList
@@ -546,7 +554,7 @@ fun SessionsScreen(
                         SessionsView.Projects -> {
                             val ov = overview
                             if (ov != null) {
-                                val proj = SessionsProjector.projectProjects(ov, navState.collapsedProjects)
+                                val proj = SessionsProjector.projectProjects(ov, navState.collapsedProjects, unavailableSessions)
                                 if (proj.pinned.isNotEmpty()) {
                                     item(key = "hdr_pinned") {
                                         SectionHeaderRow(title = stringResource(R.string.sessions_section_pinned))
@@ -648,7 +656,7 @@ fun SessionsScreen(
                         SessionsView.Active -> {
                             val ov = overview
                             if (ov != null) {
-                                val activeProj = SessionsProjector.projectActive(ov)
+                                val activeProj = SessionsProjector.projectActive(ov, unavailableSessions)
                                 if (activeProj.pinned.isNotEmpty()) {
                                     item(key = "hdr_active_pinned") {
                                         SectionHeaderRow(title = stringResource(R.string.sessions_section_pinned))
@@ -960,14 +968,20 @@ fun SessionsScreen(
                             pinned = pinnedContext,
                             activeHostFingerprint = activeComputer?.fingerprint,
                             overview = activeStore.overview.value,
+                            unavailableSessions = activeStore.unavailableSessions.value,
                         ) ?: return@SessionContextActionsSheet
-                        renameTarget = SessionRowActions.pinTarget(pinnedContext.hostFingerprint, freshTarget)
+                        renameTarget = SessionRowActions.pinTarget(
+                            hostFingerprint = pinnedContext.hostFingerprint,
+                            item = freshTarget,
+                            enforceRunAction = false,
+                        )
                     }
                     SessionRowAction.MoveToProject -> {
                         if (SessionRowActions.resolvePinnedItem(
                                 pinned = pinnedContext,
                                 activeHostFingerprint = activeComputer?.fingerprint,
                                 overview = activeStore.overview.value,
+                                unavailableSessions = activeStore.unavailableSessions.value,
                             ) == null
                         ) {
                             contextTarget = null
@@ -987,6 +1001,7 @@ fun SessionsScreen(
                             overview = activeStore.overview.value,
                             features = hostFeatures,
                             online = online,
+                            unavailableSessions = activeStore.unavailableSessions.value,
                         ) ?: return@SessionContextActionsSheet
                         val fallbackRes = if (action == SessionRowAction.Pin) {
                             R.string.sessions_pin_failed
@@ -1001,10 +1016,12 @@ fun SessionsScreen(
                     -> {
                         contextTarget = null
                         val freshOverview = activeStore.overview.value
+                        val freshUnavailable = activeStore.unavailableSessions.value
                         val freshTarget = SessionRowActions.resolvePinnedItem(
                             pinned = pinnedContext,
                             activeHostFingerprint = activeComputer?.fingerprint,
                             overview = freshOverview,
+                            unavailableSessions = freshUnavailable,
                         ) ?: return@SessionContextActionsSheet
                         pendingConfirmation = SessionRowActions.buildConfirmation(
                             item = freshTarget,
@@ -1014,6 +1031,7 @@ fun SessionsScreen(
                             overview = freshOverview,
                             features = hostFeatures,
                             online = online,
+                            unavailableSessions = freshUnavailable,
                         )
                     }
                 }
@@ -1056,6 +1074,7 @@ fun SessionsScreen(
                     overview = activeStore.overview.value,
                     features = hostFeatures,
                     online = online,
+                    unavailableSessions = activeStore.unavailableSessions.value,
                 ) ?: return@ActionConfirmationDialog
                 val fallbackRes = when (validated) {
                     is ValidatedWireAction.CloseShell -> R.string.sessions_close_terminal_failed
@@ -1109,6 +1128,7 @@ fun SessionsScreen(
                             features = hostFeatures,
                             online = online,
                             newName = trimmed,
+                            unavailableSessions = activeStore.unavailableSessions.value,
                         ) ?: return@TextButton
                         dispatchSessionsAction(
                             originHostFp = pinnedRename.hostFingerprint,
@@ -1670,6 +1690,7 @@ private fun SearchTopBar(
 private fun SearchResultsList(
     hostName: String,
     overview: Overview?,
+    unavailableSessions: Map<String, TerminalUnavailableKind>,
     query: String,
     onOpenSession: (SessionListItem.TabRow) -> Unit,
     onOpenMission: (MissionItem) -> Unit,
@@ -1683,7 +1704,9 @@ private fun SearchResultsList(
         }
         return
     }
-    val projection = remember(overview, query) { SessionsProjector.projectSearch(overview, query) }
+    val projection = remember(overview, unavailableSessions, query) {
+        SessionsProjector.projectSearch(overview, query, unavailableSessions)
+    }
     LazyColumn(
         modifier = modifier.fillMaxWidth(),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),

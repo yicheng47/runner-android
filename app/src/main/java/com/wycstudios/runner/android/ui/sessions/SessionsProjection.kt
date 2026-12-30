@@ -16,6 +16,7 @@ import com.wycstudios.runner.android.models.companion.SessionKind
 import com.wycstudios.runner.android.models.companion.SidebarNodeKind
 import com.wycstudios.runner.android.models.companion.Status
 import com.wycstudios.runner.android.models.companion.Tab
+import com.wycstudios.runner.android.stores.TerminalUnavailableKind
 import com.wycstudios.runner.android.ui.missions.MissionPresentation
 
 enum class RollupTone { NeedsYou, Working, Neutral }
@@ -36,6 +37,7 @@ data class MissionItem(
     val unread: Boolean,
     val pinned: Boolean,
     val running: Boolean,
+    val hasOpenError: Boolean = false,
     val askCount: Int,
     val memberCount: Int,
     val linkedChatSessionId: String?,
@@ -52,12 +54,15 @@ sealed interface SessionListItem {
     val unread: Boolean
     val pinned: Boolean
     val isStoppedForAction: Boolean
+    val canStopOrResume: Boolean
     val actionTarget: ActionTarget
 
     data class TabRow(
         val tabId: String,
         val primarySessionId: String?,
         val primarySessionStatus: Status,
+        val primarySessionPresent: Boolean = primarySessionId != null,
+        val primarySessionCanResume: Boolean = true,
         override val title: String,
         override val projectId: String?,
         override val projectName: String?,
@@ -81,7 +86,13 @@ sealed interface SessionListItem {
             get() = !isSplit &&
                 singleSessionId != null &&
                 kind == SessionKind.Chat &&
-                (primarySessionStatus.effective() == Status.Stopped || primarySessionStatus.effective() == Status.Error)
+                primarySessionStatus.hasNoLiveTerminal()
+        override val canStopOrResume: Boolean
+            get() = !isSplit &&
+                singleSessionId != null &&
+                kind == SessionKind.Chat &&
+                primarySessionPresent &&
+                (!isStoppedForAction || primarySessionCanResume)
     }
 
     data class MissionRow(
@@ -97,6 +108,8 @@ sealed interface SessionListItem {
         override val pinned: Boolean = mission.pinned
         override val isStoppedForAction: Boolean
             get() = !mission.running
+        override val canStopOrResume: Boolean
+            get() = true
         override val actionTarget: ActionTarget = mission.actionTarget
     }
 }
@@ -216,6 +229,7 @@ object SessionsProjector {
     fun projectProjects(
         overview: Overview,
         collapsedProjects: Set<String> = emptySet(),
+        unavailableSessions: Map<String, TerminalUnavailableKind> = emptyMap(),
     ): ProjectsProjection {
         val projectNames = LinkedHashMap<String, String>(overview.projects.size)
         for (p in overview.projects) projectNames[p.id] = p.name
@@ -242,7 +256,7 @@ object SessionsProjector {
         val standaloneMissions = ArrayList<MissionItem>()
         for (mission in overview.missions) {
             for (member in mission.members) missionMemberIds.add(member.session)
-            val item = mission.toMissionItem(overview.sessions, projectNames)
+            val item = mission.toMissionItem(overview.sessions, projectNames, unavailableSessions)
             val linkedSession = mission.linkedChat?.takeIf { !it.archived }?.sessionId
             val parentTabId = linkedSession?.let { sessionToTabId[it] }
             if (parentTabId != null) {
@@ -262,7 +276,7 @@ object SessionsProjector {
         // Single pass over tabs.
         overview.tabs.forEachIndexed { idx, tab ->
             val linked = linkedByTabId[tab.id].orEmpty()
-            val row = tab.toTabRow(overview.sessions, projectNames, linked, missionMemberIds)
+            val row = tab.toTabRow(overview.sessions, projectNames, linked, missionMemberIds, unavailableSessions)
             val key = SidebarNodeKind.Tab to tab.id
             val order = sidebarPos[key] ?: idx.toLong()
             if (row.pinned) {
@@ -335,7 +349,10 @@ object SessionsProjector {
      * Single-pass projection for the `Active` view: preserves the dedicated `Pinned` section in
      * sidebar pinned order without duplicating items into `Active` or `Terminals`.
      */
-    fun projectActive(overview: Overview): ActiveProjection {
+    fun projectActive(
+        overview: Overview,
+        unavailableSessions: Map<String, TerminalUnavailableKind> = emptyMap(),
+    ): ActiveProjection {
         val projectNames = HashMap<String, String>(overview.projects.size)
         for (p in overview.projects) projectNames[p.id] = p.name
 
@@ -359,11 +376,11 @@ object SessionsProjector {
         val standaloneMissions = ArrayList<MissionItem>()
         for (mission in overview.missions) {
             for (member in mission.members) missionMemberIds.add(member.session)
-            val item = mission.toMissionItem(overview.sessions, projectNames)
+            val item = mission.toMissionItem(overview.sessions, projectNames, unavailableSessions)
             val isActive = item.running ||
                 item.status.effective() == Status.NeedsYou ||
                 item.status.effective() == Status.Working ||
-                item.status.effective() == Status.Error ||
+                item.hasOpenError ||
                 item.unread
             if (!isActive && !item.pinned) continue
             val linkedSession = mission.linkedChat?.takeIf { !it.archived }?.sessionId
@@ -381,16 +398,24 @@ object SessionsProjector {
 
         overview.tabs.forEachIndexed { idx, tab ->
             val linked = linkedByTabId[tab.id].orEmpty()
-            val row = tab.toTabRow(overview.sessions, projectNames, linked, missionMemberIds)
+            val row = tab.toTabRow(overview.sessions, projectNames, linked, missionMemberIds, unavailableSessions)
             val key = SidebarNodeKind.Tab to tab.id
             if (row.pinned) {
                 val pOrder = pinnedPos[key] ?: sidebarPos[key] ?: idx.toLong()
                 pinnedEntries.add(pOrder to row)
                 return@forEachIndexed
             }
-            val eff = row.status.effective()
-            val isLive = eff != Status.Stopped || row.unread || linked.isNotEmpty()
-            if (!isLive) return@forEachIndexed
+            val paneIds = (tab.panes.sessionIds() + tab.shells).distinct()
+            val hasLivePane = paneIds.any { sid ->
+                val s = overview.sessions[sid] ?: return@any false
+                !s.hasNoLiveTerminal() && sid !in unavailableSessions
+            }
+            val hasOpenErrorPane = paneIds.any { sid ->
+                val s = overview.sessions[sid] ?: return@any false
+                s.hasOpenError() || unavailableSessions[sid] == TerminalUnavailableKind.NotRunning
+            }
+            val isActiveTab = hasLivePane || hasOpenErrorPane || row.unread || linked.isNotEmpty()
+            if (!isActiveTab) return@forEachIndexed
             if (row.kind.effective() == SessionKind.Shell) {
                 terminals.add(row)
             } else {
@@ -421,7 +446,11 @@ object SessionsProjector {
     /**
      * Single-pass whole-host search across tabs, missions, and projects.
      */
-    fun projectSearch(overview: Overview, query: String): SearchProjection {
+    fun projectSearch(
+        overview: Overview,
+        query: String,
+        unavailableSessions: Map<String, TerminalUnavailableKind> = emptyMap(),
+    ): SearchProjection {
         val needle = query.trim().lowercase()
         val projectNames = HashMap<String, String>(overview.projects.size)
         for (p in overview.projects) projectNames[p.id] = p.name
@@ -433,13 +462,13 @@ object SessionsProjector {
         }
 
         for (tab in overview.tabs) {
-            val row = tab.toTabRow(overview.sessions, projectNames, emptyList(), missionMemberIds)
+            val row = tab.toTabRow(overview.sessions, projectNames, emptyList(), missionMemberIds, unavailableSessions)
             if (needle.isEmpty() || matchesTab(row, needle)) {
                 results.add(SearchResultItem.SessionMatch(row))
             }
         }
         for (mission in overview.missions) {
-            val item = mission.toMissionItem(overview.sessions, projectNames)
+            val item = mission.toMissionItem(overview.sessions, projectNames, unavailableSessions)
             if (needle.isEmpty() || matchesMission(item, needle)) {
                 results.add(SearchResultItem.SessionMatch(SessionListItem.MissionRow(item)))
             }
@@ -490,36 +519,52 @@ object SessionsProjector {
             (item.projectName?.lowercase()?.contains(needle) == true) ||
             (item.branch?.lowercase()?.contains(needle) == true)
 
+    private fun effectiveSessionStatus(
+        sessionId: String,
+        session: Session,
+        unavailableSessions: Map<String, TerminalUnavailableKind>,
+    ): Status = when (unavailableSessions[sessionId]) {
+        TerminalUnavailableKind.NotRunning ->
+            if (session.hasNoLiveTerminal()) session.status.status else Status.Error
+        TerminalUnavailableKind.NotFound -> Status.Stopped
+        null -> session.status.status
+    }
+
     internal fun Tab.toTabRow(
         sessions: Map<String, Session>,
         projectNames: Map<String, String>,
         linkedMissions: List<MissionItem>,
         missionMemberIds: Set<String> = emptySet(),
+        unavailableSessions: Map<String, TerminalUnavailableKind> = emptyMap(),
     ): SessionListItem.TabRow {
         val rawPaneIds = panes.sessionIds()
         val livePaneIds = rawPaneIds.filter { it in sessions }
         val liveDrawerShellIds = shells.filter { it in sessions }
         val split = isSplitTab(this)
         val singleDirect = resolveSingleDirectSession(this, sessions, missionMemberIds)
-        val tabSessions = if (livePaneIds.isNotEmpty()) {
-            livePaneIds.mapNotNull { sessions[it] }
-        } else {
-            liveDrawerShellIds.mapNotNull { sessions[it] }
-        }
+        val tabSessionEntries = (if (livePaneIds.isNotEmpty()) livePaneIds else liveDrawerShellIds)
+            .mapNotNull { sid -> sessions[sid]?.let { sid to it } }
         val primaryId = singleDirect?.sessionId
             ?: livePaneIds.firstOrNull()
             ?: liveDrawerShellIds.firstOrNull()
             ?: rawPaneIds.firstOrNull()
         val primary = singleDirect?.session ?: primaryId?.let { sessions[it] }
-        val primaryStatus = primary?.status?.status ?: Status.Idle
-        val effectiveStatus = pickWorstStatus(tabSessions.map { it.status.status }) ?: Status.Idle
-        val anyUnread = tabSessions.any { it.status.unread }
+        val primaryUnavailable = primaryId?.let { unavailableSessions[it] }
+        val primaryPresent = primary != null && primaryUnavailable != TerminalUnavailableKind.NotFound
+        val primaryStatus = when {
+            primary == null -> Status.Idle
+            else -> effectiveSessionStatus(primaryId!!, primary, unavailableSessions)
+        }
+        val effectiveStatus = pickWorstStatus(
+            tabSessionEntries.map { (sid, session) -> effectiveSessionStatus(sid, session, unavailableSessions) },
+        ) ?: Status.Idle
+        val anyUnread = tabSessionEntries.any { (_, session) -> session.status.unread }
         val branch = (primary?.checkout as? Checkout.Git)?.branch
         val rollup = computeRollup(linkedMissions)
         val displayTitle = name.ifBlank { primary?.title?.ifBlank { null } ?: primary?.cwd?.ifBlank { null } ?: id }
         val resolvedKind = when {
             singleDirect != null -> singleDirect.session.kind
-            tabSessions.isNotEmpty() && tabSessions.all { it.kind == SessionKind.Shell } -> SessionKind.Shell
+            tabSessionEntries.isNotEmpty() && tabSessionEntries.all { (_, session) -> session.kind == SessionKind.Shell } -> SessionKind.Shell
             else -> primary?.kind ?: SessionKind.Chat
         }
         val visiblePaneCount = maxOf(panes.leafCount(), livePaneIds.size) + if (hasLocalFiles) 1 else 0
@@ -527,6 +572,8 @@ object SessionsProjector {
             tabId = id,
             primarySessionId = primaryId,
             primarySessionStatus = primaryStatus,
+            primarySessionPresent = primaryPresent,
+            primarySessionCanResume = primaryPresent && primary?.canResumeConversation() == true,
             title = displayTitle,
             projectId = project,
             projectName = project?.let { projectNames[it] },
@@ -550,16 +597,22 @@ object SessionsProjector {
     internal fun Mission.toMissionItem(
         sessions: Map<String, Session>,
         projectNames: Map<String, String>,
+        unavailableSessions: Map<String, TerminalUnavailableKind> = emptyMap(),
     ): MissionItem {
-        val memberSessions = members.mapNotNull { sessions[it.session] }
+        val memberEntries = members.mapNotNull { member -> sessions[member.session]?.let { member.session to it } }
+        val memberStatuses = memberEntries.map { (sid, session) -> effectiveSessionStatus(sid, session, unavailableSessions) }
+        val hasAnyMemberError = memberStatuses.any { it.effective() == Status.Error }
+        val hasOpenMemberError = memberEntries.any { (sid, session) ->
+            session.hasOpenError() || unavailableSessions[sid] == TerminalUnavailableKind.NotRunning
+        }
         val derivedStatus = when {
             asks.isNotEmpty() || phase?.effective() == MissionPhase.NeedsYou -> Status.NeedsYou
-            phase?.effective() == MissionPhase.Failed -> Status.Error
+            phase?.effective() == MissionPhase.Failed || hasAnyMemberError -> Status.Error
             state.effective() == MissionState.Stopped || phase?.effective() == MissionPhase.Ended -> Status.Stopped
             phase?.effective() == MissionPhase.Working -> Status.Working
-            else -> pickWorstStatus(memberSessions.map { it.status.status }) ?: Status.Idle
+            else -> pickWorstStatus(memberStatuses) ?: Status.Idle
         }
-        val unread = memberSessions.any { it.status.unread } || asks.isNotEmpty()
+        val unread = memberEntries.any { (_, session) -> session.status.unread } || asks.isNotEmpty()
         val branch = (checkout as? Checkout.Git)?.branch
         return MissionItem(
             id = id,
@@ -571,7 +624,8 @@ object SessionsProjector {
             status = derivedStatus,
             unread = unread,
             pinned = pinned,
-            running = MissionPresentation.isMissionRunning(this, sessions),
+            running = MissionPresentation.isMissionRunning(this, sessions, unavailableSessions),
+            hasOpenError = phase?.effective() == MissionPhase.Failed || hasOpenMemberError,
             askCount = asks.size,
             memberCount = members.size,
             linkedChatSessionId = linkedChat?.takeIf { !it.archived }?.sessionId,

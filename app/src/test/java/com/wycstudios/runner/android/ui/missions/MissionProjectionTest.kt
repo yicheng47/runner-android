@@ -839,4 +839,71 @@ class MissionProjectionTest {
         val resolved = afterRemoteAnswer.rows.single() as MissionFeedRow.ResolvedAskRow
         assertEquals(ResolvedQuestionOutcome.Answered("yes", "merged"), resolved.outcome)
     }
+
+    @Test
+    fun missionRunningAndSwitcherPreserveErrorWhileTreatingCrashedAgentsAsNotRunning() {
+        val missionAllCrashed = sampleMission(
+            state = MissionState.Running,
+            phase = MissionPhase.Failed,
+            asks = listOf(Ask("q-stale", "lead", "Old question?")),
+        )
+        val allCrashedOverview = sampleOverview(
+            mission = missionAllCrashed,
+            leadStatus = Status.Error,
+            coderStatus = Status.Error,
+            reviewerStatus = Status.Stopped,
+        )
+        assertFalse(MissionPresentation.isMissionRunning(missionAllCrashed, allCrashedOverview.sessions))
+        val crashedPres = MissionPresentation.project(
+            overviewLoaded = true,
+            missionId = "m-1",
+            mission = missionAllCrashed,
+            sessions = allCrashedOverview.sessions,
+        )
+        assertFalse(crashedPres.isRunning)
+        assertTrue(crashedPres.canToggleRunning)
+
+        val feedSwitcher = MissionProjector.projectSwitcher(
+            mission = missionAllCrashed,
+            overview = allCrashedOverview,
+            presentation = crashedPres,
+            selectedView = MissionViewMode.Feed,
+            pendingAsks = listOf(PendingAskSummary("q-stale", "lead", "Old?", null, null, false, "ask:e1")),
+        )
+        assertEquals(Status.Error, feedSwitcher.headerStatus)
+        assertEquals(0, feedSwitcher.pendingAskCount)
+
+        val coderSwitcher = MissionProjector.projectSwitcher(
+            mission = missionAllCrashed,
+            overview = allCrashedOverview,
+            presentation = crashedPres,
+            selectedView = MissionViewMode.Agent("s-coder"),
+            pendingAsks = emptyList(),
+        )
+        assertEquals(Status.Error, coderSwitcher.headerStatus)
+
+        // When one member crashed while another is still working, mission stays running and error stays visible.
+        val partialCrashedOverview = sampleOverview(
+            mission = missionAllCrashed,
+            leadStatus = Status.Working,
+            coderStatus = Status.Error,
+            reviewerStatus = Status.Idle,
+        )
+        assertTrue(MissionPresentation.isMissionRunning(missionAllCrashed, partialCrashedOverview.sessions))
+        val partialPres = MissionPresentation.project(
+            overviewLoaded = true,
+            missionId = "m-1",
+            mission = missionAllCrashed,
+            sessions = partialCrashedOverview.sessions,
+        )
+        assertTrue(partialPres.isRunning)
+        val partialFeed = MissionProjector.projectSwitcher(
+            mission = missionAllCrashed.copy(asks = emptyList()),
+            overview = partialCrashedOverview,
+            presentation = partialPres,
+            selectedView = MissionViewMode.Feed,
+            pendingAsks = emptyList(),
+        )
+        assertEquals(Status.Error, partialFeed.headerStatus)
+    }
 }

@@ -133,6 +133,7 @@ internal fun MissionScreen(
     val missionId = destination.missionId
 
     val overview by hostStore.overview.collectAsState()
+    val unavailableSessions by hostStore.unavailableSessions.collectAsState()
     val feeds by hostStore.feeds.collectAsState()
     val drafts by hostStore.missionDrafts.collectAsState()
     val questionReplyDrafts by hostStore.questionReplyDrafts.collectAsState()
@@ -251,6 +252,7 @@ internal fun MissionScreen(
         missionId = missionId,
         mission = mission,
         sessions = overview?.sessions,
+        unavailableSessions = unavailableSessions,
         lastKnownMission = cache.mission,
         confirmedAbsent = confirmedAbsent,
         refreshFailed = refreshFailed,
@@ -374,7 +376,23 @@ internal fun MissionScreen(
             onTakeAgentControl = {
                 overflowOpen = false
                 val ctrl = activeAgentController ?: return@MissionHeaderBar
-                runMissionAction { ctrl.takeControl() }
+                if (actionBusy) return@MissionHeaderBar
+                actionBusy = true
+                ctrl.error.value = null
+                scope.launch {
+                    try {
+                        ctrl.takeControl()
+                            .onFailure {
+                                if (!ctrl.isDisposed) {
+                                    ctrl.error.value =
+                                        it.message ?: currentContext.getString(R.string.common_action_failed)
+                                }
+                            }
+                            .onSuccess { hostStore.refreshOverview() }
+                    } finally {
+                        actionBusy = false
+                    }
+                }
             },
             onToggleMissionRunning = {
                 overflowOpen = false
@@ -471,10 +489,11 @@ internal fun MissionScreen(
             )
         } else {
             val agentSid = (activeView as MissionViewMode.Agent).sessionId
-            key(agentSid) {
+            key(hostStore, agentSid) {
                 val controller = activeAgentController ?: remember(hostStore, agentSid) { hostStore.openTerminal(agentSid) }
                 val session = overview?.sessions?.get(agentSid)
-                var lastAgentSession by remember(agentSid) { mutableStateOf<Session?>(null) }
+                var lastAgentSession by remember(hostStore, agentSid) { mutableStateOf<Session?>(null) }
+                var agentActionBusy by remember(hostStore, agentSid) { mutableStateOf(false) }
                 LaunchedEffect(session) {
                     if (session != null) lastAgentSession = session
                 }
@@ -491,6 +510,27 @@ internal fun MissionScreen(
                     strings = terminalStrings,
                 )
 
+                fun runAgentAction(block: suspend () -> Result<Unit>) {
+                    if (agentActionBusy) return
+                    agentActionBusy = true
+                    val targetController = controller
+                    targetController.error.value = null
+                    scope.launch {
+                        try {
+                            block()
+                                .onFailure {
+                                    if (!targetController.isDisposed) {
+                                        targetController.error.value =
+                                            it.message ?: currentContext.getString(R.string.common_action_failed)
+                                    }
+                                }
+                                .onSuccess { hostStore.refreshOverview() }
+                        } finally {
+                            agentActionBusy = false
+                        }
+                    }
+                }
+
                 TerminalPaneBody(
                     host = hostStore,
                     sessionId = agentSid,
@@ -499,9 +539,9 @@ internal fun MissionScreen(
                     connection = connection,
                     sessionPresent = session != null,
                     prefs = prefs,
-                    busy = actionBusy,
+                    busy = actionBusy || agentActionBusy,
                     onReconnect = onReconnect,
-                    onAction = ::runMissionAction,
+                    onAction = ::runAgentAction,
                     onBackFromEnded = { selectView(MissionViewMode.Feed) },
                     modifier = Modifier.weight(1f).fillMaxWidth(),
                 )

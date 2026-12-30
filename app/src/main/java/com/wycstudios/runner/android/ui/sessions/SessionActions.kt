@@ -17,6 +17,7 @@ import com.wycstudios.runner.android.models.companion.SidebarNodeKind
 import com.wycstudios.runner.android.models.companion.Status
 import com.wycstudios.runner.android.models.companion.Tab
 import com.wycstudios.runner.android.stores.HostStore
+import com.wycstudios.runner.android.stores.TerminalUnavailableKind
 import com.wycstudios.runner.android.ui.missions.MissionPresentation
 import com.wycstudios.runner.android.ui.missions.MissionProjector
 import com.wycstudios.runner.android.ui.theme.RunnerThemeTokens
@@ -42,6 +43,8 @@ data class PinnedRowTarget(
     val itemKey: String,
     val expectedSingleSessionId: String? = null,
     val expectedSingleSessionKind: SessionKind? = null,
+    val expectedRunAction: SessionRowAction? = null,
+    val enforceRunActionPin: Boolean = true,
     val showingMovePicker: Boolean = false,
 )
 
@@ -165,10 +168,20 @@ internal fun isSplitTab(tab: Tab): Boolean {
     return false
 }
 
-internal fun isChatStoppedForAction(session: Session): Boolean {
-    val effective = session.status.status.effective()
-    return effective == Status.Stopped || effective == Status.Error
-}
+internal fun isChatStoppedForAction(session: Session): Boolean = session.hasNoLiveTerminal()
+
+internal fun isSessionNoLiveTerminal(
+    sessionId: String,
+    session: Session,
+    unavailableSessions: Map<String, TerminalUnavailableKind> = emptyMap(),
+): Boolean = session.hasNoLiveTerminal() || sessionId in unavailableSessions
+
+internal fun canResumeSession(
+    sessionId: String,
+    session: Session,
+    unavailableSessions: Map<String, TerminalUnavailableKind> = emptyMap(),
+): Boolean = unavailableSessions[sessionId] != TerminalUnavailableKind.NotFound &&
+    session.canResumeConversation()
 
 internal fun resolveSingleDirectSession(
     tab: Tab,
@@ -218,16 +231,34 @@ internal fun isShellSession(
 
 object SessionRowActions {
 
-    fun pinTarget(hostFingerprint: String, item: SessionListItem): PinnedRowTarget = when (item) {
+    fun expectedRunActionFor(item: SessionListItem): SessionRowAction? = when (item) {
+        is SessionListItem.TabRow -> when {
+            !item.canStopOrResume -> null
+            item.isStoppedForAction -> SessionRowAction.Resume
+            else -> SessionRowAction.Stop
+        }
+        is SessionListItem.MissionRow ->
+            if (item.isStoppedForAction) SessionRowAction.Resume else SessionRowAction.Stop
+    }
+
+    fun pinTarget(
+        hostFingerprint: String,
+        item: SessionListItem,
+        enforceRunAction: Boolean = true,
+    ): PinnedRowTarget = when (item) {
         is SessionListItem.TabRow -> PinnedRowTarget(
             hostFingerprint = hostFingerprint,
             itemKey = item.key,
             expectedSingleSessionId = item.singleSessionId,
             expectedSingleSessionKind = if (item.singleSessionId != null) item.kind else null,
+            expectedRunAction = expectedRunActionFor(item),
+            enforceRunActionPin = enforceRunAction,
         )
         is SessionListItem.MissionRow -> PinnedRowTarget(
             hostFingerprint = hostFingerprint,
             itemKey = item.key,
+            expectedRunAction = expectedRunActionFor(item),
+            enforceRunActionPin = enforceRunAction,
         )
     }
 
@@ -235,12 +266,18 @@ object SessionRowActions {
         pinned: PinnedRowTarget,
         activeHostFingerprint: String?,
         overview: Overview?,
+        unavailableSessions: Map<String, TerminalUnavailableKind> = emptyMap(),
     ): SessionListItem? {
         if (activeHostFingerprint != pinned.hostFingerprint) return null
-        val liveItem = resolveLiveItem(pinned.itemKey, overview) ?: return null
+        val liveItem = resolveLiveItem(pinned.itemKey, overview, unavailableSessions) ?: return null
         if (liveItem is SessionListItem.TabRow) {
             if (liveItem.singleSessionId != pinned.expectedSingleSessionId) return null
             if (pinned.expectedSingleSessionId != null && liveItem.kind != pinned.expectedSingleSessionKind) {
+                return null
+            }
+        }
+        if (pinned.enforceRunActionPin && !pinned.showingMovePicker) {
+            if (expectedRunActionFor(liveItem) != pinned.expectedRunAction) {
                 return null
             }
         }
@@ -327,7 +364,11 @@ object SessionRowActions {
         return ordered
     }
 
-    fun resolveLiveItem(itemKey: String, overview: Overview?): SessionListItem? {
+    fun resolveLiveItem(
+        itemKey: String,
+        overview: Overview?,
+        unavailableSessions: Map<String, TerminalUnavailableKind> = emptyMap(),
+    ): SessionListItem? {
         val ov = overview ?: return null
         val projectNames = LinkedHashMap<String, String>(ov.projects.size)
         for (project in ov.projects) projectNames[project.id] = project.name
@@ -338,14 +379,14 @@ object SessionRowActions {
                 val missionMemberIds = HashSet<String>(ov.missions.size * 3)
                 for (m in ov.missions) for (member in m.members) missionMemberIds.add(member.session)
                 with(SessionsProjector) {
-                    tab.toTabRow(ov.sessions, projectNames, emptyList(), missionMemberIds)
+                    tab.toTabRow(ov.sessions, projectNames, emptyList(), missionMemberIds, unavailableSessions)
                 }
             }
             itemKey.startsWith("mission:") -> {
                 val missionId = itemKey.removePrefix("mission:")
                 val mission = ov.missions.firstOrNull { it.id == missionId } ?: return null
                 with(SessionsProjector) {
-                    SessionListItem.MissionRow(mission.toMissionItem(ov.sessions, projectNames))
+                    SessionListItem.MissionRow(mission.toMissionItem(ov.sessions, projectNames, unavailableSessions))
                 }
             }
             else -> null
@@ -357,6 +398,7 @@ object SessionRowActions {
         overview: Overview?,
         features: Set<String>,
         online: Boolean,
+        unavailableSessions: Map<String, TerminalUnavailableKind> = emptyMap(),
     ): List<SessionRowAction> {
         if (!online || overview == null) return emptyList()
         return when (item) {
@@ -368,13 +410,22 @@ object SessionRowActions {
                 candidates.add(SessionRowAction.MoveToProject)
                 val single = resolveSingleDirectSession(tab, overview)
                 if (single != null) {
+                    val notFound = unavailableSessions[single.sessionId] == TerminalUnavailableKind.NotFound
                     when (single.session.kind) {
-                        SessionKind.Chat -> {
-                            val stopped = isChatStoppedForAction(single.session)
-                            candidates.add(if (stopped) SessionRowAction.Resume else SessionRowAction.Stop)
+                        SessionKind.Chat -> if (!notFound) {
+                            val noLiveTerminal = isSessionNoLiveTerminal(
+                                single.sessionId,
+                                single.session,
+                                unavailableSessions,
+                            )
+                            if (!noLiveTerminal) {
+                                candidates.add(SessionRowAction.Stop)
+                            } else if (canResumeSession(single.sessionId, single.session, unavailableSessions)) {
+                                candidates.add(SessionRowAction.Resume)
+                            }
                             candidates.add(SessionRowAction.ArchiveChat)
                         }
-                        SessionKind.Shell -> {
+                        SessionKind.Shell -> if (!notFound) {
                             candidates.add(SessionRowAction.CloseTerminal)
                         }
                         SessionKind.Agent, is SessionKind.Unrecognized -> Unit
@@ -384,7 +435,7 @@ object SessionRowActions {
             }
             is SessionListItem.MissionRow -> {
                 val mission = overview.missions.firstOrNull { it.id == item.mission.id } ?: return emptyList()
-                val running = MissionPresentation.isMissionRunning(mission, overview.sessions)
+                val running = MissionPresentation.isMissionRunning(mission, overview.sessions, unavailableSessions)
                 val candidates = listOf(
                     SessionRowAction.Rename,
                     SessionRowAction.Pin,
@@ -404,8 +455,11 @@ object SessionRowActions {
         overview: Overview?,
         features: Set<String>,
         online: Boolean,
+        unavailableSessions: Map<String, TerminalUnavailableKind> = emptyMap(),
     ): ActionConfirmation? {
-        if (overview == null || action !in resolveActions(item, overview, features, online)) return null
+        if (overview == null || action !in resolveActions(item, overview, features, online, unavailableSessions)) {
+            return null
+        }
         return when (action) {
             SessionRowAction.ArchiveChat -> {
                 val tabRow = item as? SessionListItem.TabRow ?: return null
@@ -413,13 +467,14 @@ object SessionRowActions {
                 val tab = overview.tabs.firstOrNull { it.id == tabRow.tabId } ?: return null
                 val single = resolveSingleDirectSession(tab, overview) ?: return null
                 if (single.sessionId != expectedSessionId || single.session.kind != SessionKind.Chat) return null
+                if (unavailableSessions[single.sessionId] == TerminalUnavailableKind.NotFound) return null
                 ActionConfirmation.ArchiveChat(
                     hostFingerprint = hostFingerprint,
                     tabId = tab.id,
                     sessionId = single.sessionId,
                     titleArg = tab.name.ifBlank { single.session.title.ifBlank { tabRow.title } },
                     runtimeDisplayName = MissionProjector.formatRuntimeDisplay(single.session.runtime),
-                    isStopped = isChatStoppedForAction(single.session),
+                    isStopped = isSessionNoLiveTerminal(single.sessionId, single.session, unavailableSessions),
                     hostName = hostName,
                 )
             }
@@ -429,6 +484,7 @@ object SessionRowActions {
                 val tab = overview.tabs.firstOrNull { it.id == tabRow.tabId } ?: return null
                 val single = resolveSingleDirectSession(tab, overview) ?: return null
                 if (single.sessionId != expectedSessionId || single.session.kind != SessionKind.Shell) return null
+                if (unavailableSessions[single.sessionId] == TerminalUnavailableKind.NotFound) return null
                 ActionConfirmation.CloseTerminal(
                     hostFingerprint = hostFingerprint,
                     tabId = tab.id,
@@ -462,11 +518,13 @@ object SessionRowActions {
         overview: Overview?,
         features: Set<String>,
         online: Boolean,
+        unavailableSessions: Map<String, TerminalUnavailableKind> = emptyMap(),
     ): ValidatedWireAction? {
         if (!online || overview == null || activeHostFingerprint != confirmation.hostFingerprint) return null
         return when (confirmation) {
             is ActionConfirmation.ArchiveChat -> {
                 if ("archive" !in features) return null
+                if (unavailableSessions[confirmation.sessionId] == TerminalUnavailableKind.NotFound) return null
                 val liveSession: Session = if (confirmation.tabId != null) {
                     val tab = overview.tabs.firstOrNull { it.id == confirmation.tabId } ?: return null
                     val single = resolveSingleDirectSession(tab, overview) ?: return null
@@ -481,13 +539,16 @@ object SessionRowActions {
                     overview.sessions[confirmation.sessionId] ?: return null
                 }
                 // A stopped-chat dialog omits the stop warning, so invalidate it if the chat resumed.
-                if (confirmation.isStopped && !isChatStoppedForAction(liveSession)) {
+                if (confirmation.isStopped &&
+                    !isSessionNoLiveTerminal(confirmation.sessionId, liveSession, unavailableSessions)
+                ) {
                     return null
                 }
                 ValidatedWireAction.ArchiveSession(confirmation.sessionId)
             }
             is ActionConfirmation.CloseTerminal -> {
                 if ("close" !in features) return null
+                if (unavailableSessions[confirmation.sessionId] == TerminalUnavailableKind.NotFound) return null
                 if (confirmation.tabId != null) {
                     val tab = overview.tabs.firstOrNull { it.id == confirmation.tabId } ?: return null
                     val single = resolveSingleDirectSession(tab, overview) ?: return null
@@ -549,10 +610,11 @@ object SessionRowActions {
         features: Set<String>,
         online: Boolean,
         newName: String? = null,
+        unavailableSessions: Map<String, TerminalUnavailableKind> = emptyMap(),
     ): ValidatedWireAction? {
         if (!online || overview == null || activeHostFingerprint != pinned.hostFingerprint) return null
-        val liveItem = resolvePinnedItem(pinned, activeHostFingerprint, overview) ?: return null
-        if (action !in resolveActions(liveItem, overview, features, online)) return null
+        val liveItem = resolvePinnedItem(pinned, activeHostFingerprint, overview, unavailableSessions) ?: return null
+        if (action !in resolveActions(liveItem, overview, features, online, unavailableSessions)) return null
         return when (liveItem) {
             is SessionListItem.TabRow -> {
                 val tab = overview.tabs.firstOrNull { it.id == liveItem.tabId } ?: return null
@@ -566,7 +628,7 @@ object SessionRowActions {
                         val single = resolveSingleDirectSession(tab, overview) ?: return null
                         if (single.sessionId != pinned.expectedSingleSessionId ||
                             single.session.kind != SessionKind.Chat ||
-                            isChatStoppedForAction(single.session)
+                            isSessionNoLiveTerminal(single.sessionId, single.session, unavailableSessions)
                         ) {
                             null
                         } else {
@@ -577,7 +639,8 @@ object SessionRowActions {
                         val single = resolveSingleDirectSession(tab, overview) ?: return null
                         if (single.sessionId != pinned.expectedSingleSessionId ||
                             single.session.kind != SessionKind.Chat ||
-                            !isChatStoppedForAction(single.session)
+                            !isSessionNoLiveTerminal(single.sessionId, single.session, unavailableSessions) ||
+                            !canResumeSession(single.sessionId, single.session, unavailableSessions)
                         ) {
                             null
                         } else {
@@ -593,7 +656,7 @@ object SessionRowActions {
             }
             is SessionListItem.MissionRow -> {
                 val mission = overview.missions.firstOrNull { it.id == liveItem.mission.id } ?: return null
-                val running = MissionPresentation.isMissionRunning(mission, overview.sessions)
+                val running = MissionPresentation.isMissionRunning(mission, overview.sessions, unavailableSessions)
                 when (action) {
                     SessionRowAction.Rename -> {
                         val trimmed = newName?.trim().orEmpty()

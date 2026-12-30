@@ -15,6 +15,7 @@ import com.wycstudios.runner.android.models.companion.QuestionUpdateStatus
 import com.wycstudios.runner.android.models.companion.Session
 import com.wycstudios.runner.android.models.companion.Status
 import com.wycstudios.runner.android.stores.MissionFeedState
+import com.wycstudios.runner.android.stores.TerminalUnavailableKind
 import com.wycstudios.runner.android.ui.i18n.AppLocale
 import com.wycstudios.runner.android.ui.i18n.SupportedLanguage
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -352,13 +353,18 @@ data class MissionPresentation(
         fun isMissionRunning(
             mission: Mission,
             sessions: Map<String, Session>? = null,
+            unavailableSessions: Map<String, TerminalUnavailableKind> = emptyMap(),
         ): Boolean {
             if (mission.state.effective() != MissionState.Running) return false
             if (mission.phase?.effective() == MissionPhase.Ended) return false
             if (sessions == null || mission.members.isEmpty()) return true
-            val memberSessions = mission.members.mapNotNull { sessions[it.session] }
+            val memberSessions = mission.members.mapNotNull { member ->
+                sessions[member.session]?.let { member.session to it }
+            }
             if (memberSessions.isEmpty()) return false
-            return memberSessions.any { it.status.status.effective() != Status.Stopped }
+            return memberSessions.any { (sid, session) ->
+                !session.hasNoLiveTerminal() && sid !in unavailableSessions
+            }
         }
 
         fun project(
@@ -366,6 +372,7 @@ data class MissionPresentation(
             missionId: String,
             mission: Mission?,
             sessions: Map<String, Session>? = null,
+            unavailableSessions: Map<String, TerminalUnavailableKind> = emptyMap(),
             lastKnownMission: Mission? = null,
             confirmedAbsent: Boolean = false,
             refreshFailed: Boolean = false,
@@ -375,7 +382,7 @@ data class MissionPresentation(
             val isEnded = overviewLoaded && mission == null && (hasSeenLive || confirmedAbsent)
             val isLoading = mission == null && !isEnded && !refreshFailed
             val effective = mission ?: lastKnownMission
-            val running = mission != null && isMissionRunning(mission, sessions)
+            val running = mission != null && isMissionRunning(mission, sessions, unavailableSessions)
             val title = mission?.title?.ifBlank { null }
                 ?: lastKnownMission?.title?.ifBlank { null }
                 ?: when {

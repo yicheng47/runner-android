@@ -39,15 +39,21 @@ import com.wycstudios.runner.android.services.connection.WebSocketDialResult
 import com.wycstudios.runner.android.services.connection.WebSocketDialer
 import com.wycstudios.runner.android.services.keystore.PairedHostKeys
 import com.wycstudios.runner.android.stores.HostStore
+import com.wycstudios.runner.android.stores.TerminalUnavailableKind
 import com.wycstudios.runner.android.testsupport.FakeRunnerHost
 import com.wycstudios.runner.android.ui.navigation.Destination
 import com.wycstudios.runner.android.ui.terminal.PinnedTerminalRename
 import com.wycstudios.runner.android.ui.terminal.PostRemovalNavigation
 import com.wycstudios.runner.android.ui.terminal.TerminalArchiveDecision
 import com.wycstudios.runner.android.ui.terminal.TerminalMenuAction
+import com.wycstudios.runner.android.ui.terminal.TerminalMenuPin
 import com.wycstudios.runner.android.ui.terminal.TerminalOverlay
+import com.wycstudios.runner.android.ui.terminal.TerminalPresentation
 import com.wycstudios.runner.android.ui.terminal.canAddPaneToTerminalTab
+import com.wycstudios.runner.android.ui.terminal.canDispatchTerminalRunAction
+import com.wycstudios.runner.android.ui.terminal.isTerminalMenuPinValid
 import com.wycstudios.runner.android.ui.terminal.isTerminalRenameTargetValid
+import com.wycstudios.runner.android.ui.terminal.overlay
 import com.wycstudios.runner.android.ui.terminal.liveTabPaneIds
 import com.wycstudios.runner.android.ui.terminal.paneIdentityTitle
 import com.wycstudios.runner.android.ui.terminal.resolveOwningTerminalTab
@@ -1649,5 +1655,577 @@ class SessionActionsTest {
         } finally {
             scope.cancel()
         }
+    }
+
+    @Test
+    fun intersectionOfCrashedRecoveryAndPaneScopedActionsPreservesBothContracts() {
+        val ov = fixtureOverview()
+
+        // 1. Split tab and Files tab NEVER acquire Stop, Resume, ArchiveChat, or CloseTerminal after pane crashes or NotRunning/NotFound.
+        val crashedSplitOv = ov.copy(
+            sessions = ov.sessions + mapOf(
+                "s-split-chat" to ov.sessions["s-split-chat"]!!.copy(
+                    status = SessionStatus(status = Status.Error, unread = false),
+                    resumable = true,
+                ),
+                "s-split-shell" to ov.sessions["s-split-shell"]!!.copy(
+                    status = SessionStatus(status = Status.Error, unread = false),
+                ),
+                "s-files-chat" to Session(
+                    kind = SessionKind.Chat,
+                    title = "Files chat",
+                    runtime = "codex",
+                    status = SessionStatus(status = Status.Error, unread = false),
+                    resumable = true,
+                ),
+            ),
+            tabs = ov.tabs + Tab(
+                id = "t-files",
+                project = "p-runner",
+                name = "Files workspace",
+                pinned = false,
+                panes = Pane.Leaf("s-files-chat"),
+                shells = emptyList(),
+                hasLocalFiles = true,
+            ),
+        )
+        val crashedUnavailable = mapOf(
+            "s-split-chat" to TerminalUnavailableKind.NotRunning,
+            "s-files-chat" to TerminalUnavailableKind.NotRunning,
+        )
+        for (tabKey in listOf("tab:t-split", "tab:t-files")) {
+            val row = SessionRowActions.resolveLiveItem(tabKey, crashedSplitOv, crashedUnavailable) as SessionListItem.TabRow
+            assertTrue(row.isSplit)
+            assertNull(row.singleSessionId)
+            assertEquals(
+                listOf(SessionRowAction.Rename, SessionRowAction.Pin, SessionRowAction.MoveToProject),
+                SessionRowActions.resolveActions(row, crashedSplitOv, allFeatures, online = true, unavailableSessions = crashedUnavailable),
+            )
+            assertNull(
+                SessionRowActions.buildConfirmation(
+                    row,
+                    SessionRowAction.ArchiveChat,
+                    "fp-1",
+                    "Mac Studio",
+                    crashedSplitOv,
+                    allFeatures,
+                    online = true,
+                    unavailableSessions = crashedUnavailable,
+                ),
+            )
+        }
+
+        // 2. Non-resumable crashed direct chat keeps ArchiveChat (stopped warning) but offers neither Stop nor Resume in Sessions or Terminal.
+        val nonResOv = ov.copy(
+            sessions = ov.sessions + (
+                "s-chat-run" to ov.sessions["s-chat-run"]!!.copy(
+                    status = SessionStatus(status = Status.Error, unread = false),
+                    resumable = false,
+                )
+            ),
+        )
+        val nonResRow = SessionRowActions.resolveLiveItem("tab:t-chat-run", nonResOv) as SessionListItem.TabRow
+        assertEquals(
+            listOf(
+                SessionRowAction.Rename,
+                SessionRowAction.Pin,
+                SessionRowAction.MoveToProject,
+                SessionRowAction.ArchiveChat,
+            ),
+            SessionRowActions.resolveActions(nonResRow, nonResOv, allFeatures, online = true),
+        )
+        val nonResConfirm = SessionRowActions.buildConfirmation(
+            nonResRow,
+            SessionRowAction.ArchiveChat,
+            "fp-1",
+            "Mac Studio",
+            nonResOv,
+            allFeatures,
+            online = true,
+        ) as ActionConfirmation.ArchiveChat
+        assertTrue(nonResConfirm.isStopped)
+        assertNull(
+            SessionRowActions.validateDirectAction(
+                SessionRowActions.pinTarget("fp-1", nonResRow),
+                SessionRowAction.Resume,
+                "fp-1",
+                nonResOv,
+                allFeatures,
+                online = true,
+            ),
+        )
+        assertEquals(
+            listOf(TerminalMenuAction.Rename, TerminalMenuAction.ArchiveChat),
+            resolveTerminalMenuActions(
+                sessionId = "s-chat-run",
+                overview = nonResOv,
+                features = allFeatures,
+                online = true,
+                readOnly = false,
+                overlay = TerminalOverlay.Ended,
+            ),
+        )
+        assertFalse(
+            canDispatchTerminalRunAction(
+                TerminalMenuAction.Resume,
+                "s-chat-run",
+                nonResOv,
+                allFeatures,
+                online = true,
+            ),
+        )
+        assertFalse(
+            canDispatchTerminalRunAction(
+                TerminalMenuAction.Stop,
+                "s-chat-run",
+                nonResOv,
+                allFeatures,
+                online = true,
+            ),
+        )
+        assertEquals(
+            TerminalArchiveDecision.Immediate("s-chat-run"),
+            resolveTerminalArchiveDecision(
+                sessionId = "s-chat-run",
+                hostFingerprint = "fp-1",
+                hostName = "Mac Studio",
+                tab = nonResOv.tabs.first { it.id == "t-chat-run" },
+                overview = nonResOv,
+                features = allFeatures,
+                online = true,
+                fallbackTitle = "Fix tab shortcuts",
+            ),
+        )
+
+        // 3. Stale Working overview + host-confirmed NotRunning switches Sessions and Terminal from Stop to Resume and Immediate archive.
+        val notRunningMap = mapOf("s-chat-run" to TerminalUnavailableKind.NotRunning)
+        val nrRow = SessionRowActions.resolveLiveItem("tab:t-chat-run", ov, notRunningMap) as SessionListItem.TabRow
+        assertEquals(
+            listOf(
+                SessionRowAction.Rename,
+                SessionRowAction.Pin,
+                SessionRowAction.MoveToProject,
+                SessionRowAction.Resume,
+                SessionRowAction.ArchiveChat,
+            ),
+            SessionRowActions.resolveActions(nrRow, ov, allFeatures, online = true, unavailableSessions = notRunningMap),
+        )
+        val nrConfirm = SessionRowActions.buildConfirmation(
+            nrRow,
+            SessionRowAction.ArchiveChat,
+            "fp-1",
+            "Mac Studio",
+            ov,
+            allFeatures,
+            online = true,
+            unavailableSessions = notRunningMap,
+        ) as ActionConfirmation.ArchiveChat
+        assertTrue(nrConfirm.isStopped)
+        // If NotRunning clears (external desktop resume back to live), the stopped-chat confirmation is invalidated!
+        assertNull(
+            SessionRowActions.validateConfirmation(
+                nrConfirm,
+                "fp-1",
+                ov,
+                allFeatures,
+                online = true,
+                unavailableSessions = emptyMap(),
+            ),
+        )
+        assertEquals(
+            listOf(TerminalMenuAction.Rename, TerminalMenuAction.Resume, TerminalMenuAction.ArchiveChat),
+            resolveTerminalMenuActions(
+                sessionId = "s-chat-run",
+                overview = ov,
+                features = allFeatures,
+                online = true,
+                readOnly = false,
+                overlay = TerminalOverlay.Stopped,
+                closedReason = ClosedReason.Exited,
+                unavailableSessions = notRunningMap,
+            ),
+        )
+        assertFalse(
+            canDispatchTerminalRunAction(
+                TerminalMenuAction.Stop,
+                "s-chat-run",
+                ov,
+                allFeatures,
+                online = true,
+                closedReason = ClosedReason.Exited,
+                unavailableSessions = notRunningMap,
+            ),
+        )
+        assertTrue(
+            canDispatchTerminalRunAction(
+                TerminalMenuAction.Resume,
+                "s-chat-run",
+                ov,
+                allFeatures,
+                online = true,
+                closedReason = ClosedReason.Exited,
+                unavailableSessions = notRunningMap,
+            ),
+        )
+        assertEquals(
+            TerminalArchiveDecision.Immediate("s-chat-run"),
+            resolveTerminalArchiveDecision(
+                sessionId = "s-chat-run",
+                hostFingerprint = "fp-1",
+                hostName = "Mac Studio",
+                tab = ov.tabs.first { it.id == "t-chat-run" },
+                overview = ov,
+                features = allFeatures,
+                online = true,
+                fallbackTitle = "Fix tab shortcuts",
+                closedReason = ClosedReason.Exited,
+                unavailableSessions = notRunningMap,
+            ),
+        )
+
+        // 4. Host-confirmed NotFound removes Stop, Resume, ArchiveChat, and CloseTerminal in both Sessions and Terminal.
+        val notFoundMap = mapOf(
+            "s-chat-run" to TerminalUnavailableKind.NotFound,
+            "s-shell-run" to TerminalUnavailableKind.NotFound,
+        )
+        assertEquals(
+            listOf(TerminalMenuAction.Rename),
+            resolveTerminalMenuActions(
+                sessionId = "s-chat-run",
+                overview = ov,
+                features = allFeatures,
+                online = true,
+                readOnly = false,
+                overlay = TerminalOverlay.Ended,
+                unavailableSessions = notFoundMap,
+            ),
+        )
+        assertEquals(
+            TerminalArchiveDecision.Ignore,
+            resolveTerminalArchiveDecision(
+                sessionId = "s-chat-run",
+                hostFingerprint = "fp-1",
+                hostName = "Mac Studio",
+                tab = ov.tabs.first { it.id == "t-chat-run" },
+                overview = ov,
+                features = allFeatures,
+                online = true,
+                fallbackTitle = "Fix tab shortcuts",
+                unavailableSessions = notFoundMap,
+            ),
+        )
+        assertEquals(
+            listOf(TerminalMenuAction.Rename),
+            resolveTerminalMenuActions(
+                sessionId = "s-shell-run",
+                overview = ov,
+                features = allFeatures,
+                online = true,
+                readOnly = false,
+                overlay = TerminalOverlay.Ended,
+                unavailableSessions = notFoundMap,
+            ),
+        )
+        assertNull(
+            resolveTerminalCloseConfirmation(
+                sessionId = "s-shell-run",
+                hostFingerprint = "fp-1",
+                hostName = "Mac Studio",
+                tab = ov.tabs.first { it.id == "t-shell-run" },
+                overview = ov,
+                features = allFeatures,
+                online = true,
+                fallbackTitle = "Build logs",
+                unavailableSessions = notFoundMap,
+            ),
+        )
+
+        // 5. Post-resume attached window before overview refresh allows Stop (not Resume) and keeps running Archive warning.
+        val postResumeErrOv = ov.copy(
+            sessions = ov.sessions + (
+                "s-chat-stop" to ov.sessions["s-chat-stop"]!!.copy(
+                    status = SessionStatus(status = Status.Error, unread = false),
+                    resumable = true,
+                )
+            ),
+        )
+        assertEquals(
+            listOf(TerminalMenuAction.Rename, TerminalMenuAction.Stop, TerminalMenuAction.ArchiveChat),
+            resolveTerminalMenuActions(
+                sessionId = "s-chat-stop",
+                overview = postResumeErrOv,
+                features = allFeatures,
+                online = true,
+                readOnly = false,
+                overlay = null,
+                attached = true,
+            ),
+        )
+        assertTrue(
+            canDispatchTerminalRunAction(
+                TerminalMenuAction.Stop,
+                "s-chat-stop",
+                postResumeErrOv,
+                allFeatures,
+                online = true,
+                attached = true,
+            ),
+        )
+        assertFalse(
+            canDispatchTerminalRunAction(
+                TerminalMenuAction.Resume,
+                "s-chat-stop",
+                postResumeErrOv,
+                allFeatures,
+                online = true,
+                attached = true,
+            ),
+        )
+        val postResumeArchive = resolveTerminalArchiveDecision(
+            sessionId = "s-chat-stop",
+            hostFingerprint = "fp-1",
+            hostName = "Mac Studio",
+            tab = postResumeErrOv.tabs.first { it.id == "t-chat-stop" },
+            overview = postResumeErrOv,
+            features = allFeatures,
+            online = true,
+            fallbackTitle = "Stopped chat",
+            attached = true,
+        )
+        assertTrue(
+            "Attached post-resume chat must still show running-chat Archive warning",
+            postResumeArchive is TerminalArchiveDecision.Confirm && !postResumeArchive.confirmation.isStopped,
+        )
+
+        // 6. Crashed mission agent in Terminal honors resumable flag and never exposes ArchiveChat or CloseTerminal.
+        val crashedAgentsOv = ov.copy(
+            sessions = ov.sessions + mapOf(
+                "s-m1-coder" to ov.sessions["s-m1-coder"]!!.copy(
+                    status = SessionStatus(status = Status.Error, unread = false),
+                    resumable = true,
+                ),
+                "s-m2-coder" to ov.sessions["s-m2-coder"]!!.copy(
+                    status = SessionStatus(status = Status.Error, unread = false),
+                    resumable = false,
+                ),
+            ),
+        )
+        assertEquals(
+            listOf(TerminalMenuAction.Rename, TerminalMenuAction.Resume),
+            resolveTerminalMenuActions("s-m1-coder", crashedAgentsOv, allFeatures, online = true, readOnly = false, overlay = TerminalOverlay.Stopped),
+        )
+        assertTrue(canDispatchTerminalRunAction(TerminalMenuAction.Resume, "s-m1-coder", crashedAgentsOv, allFeatures, online = true))
+        assertEquals(
+            listOf(TerminalMenuAction.Rename),
+            resolveTerminalMenuActions("s-m2-coder", crashedAgentsOv, allFeatures, online = true, readOnly = false, overlay = TerminalOverlay.Ended),
+        )
+        assertFalse(canDispatchTerminalRunAction(TerminalMenuAction.Resume, "s-m2-coder", crashedAgentsOv, allFeatures, online = true))
+
+        // 7. Split tab hidden-pane protection: archiving crashed chat from Terminal targets only that chat and switches to surviving shell pane.
+        val splitTab = crashedSplitOv.tabs.first { it.id == "t-split" }
+        assertEquals(
+            TerminalArchiveDecision.Immediate("s-split-chat"),
+            resolveTerminalArchiveDecision(
+                sessionId = "s-split-chat",
+                hostFingerprint = "fp-1",
+                hostName = "Mac Studio",
+                tab = splitTab,
+                overview = crashedSplitOv,
+                features = allFeatures,
+                online = true,
+                fallbackTitle = "Split workspace",
+            ),
+        )
+        val afterSplitChatArchived = crashedSplitOv.copy(
+            sessions = crashedSplitOv.sessions - "s-split-chat",
+            tabs = crashedSplitOv.tabs.map { if (it.id == "t-split") it.copy(panes = Pane.Leaf("s-split-shell")) else it },
+        )
+        val originDest = Destination.Terminal("fp-1", "s-split-chat", "t-split")
+        assertEquals(
+            PostRemovalNavigation.SwitchToPane(Destination.Terminal("fp-1", "s-split-shell", "t-split")),
+            resolvePostRemovalNavigation(originDest, originDest, "s-split-chat", "t-split", afterSplitChatArchived),
+        )
+
+        // 8. Rename pin (enforceRunAction = false) and Move picker (showingMovePicker = true) tolerate a status flip while still dismissing on session swap.
+        val liveRow = SessionRowActions.resolveLiveItem("tab:t-chat-run", ov) as SessionListItem.TabRow
+        val renamePin = SessionRowActions.pinTarget("fp-1", liveRow, enforceRunAction = false)
+        val movePickerPin = SessionRowActions.pinTarget("fp-1", liveRow).copy(showingMovePicker = true)
+        val crashedSingleOv = ov.copy(
+            sessions = ov.sessions + (
+                "s-chat-run" to ov.sessions["s-chat-run"]!!.copy(
+                    status = SessionStatus(status = Status.Error, unread = false),
+                    resumable = true,
+                )
+            ),
+        )
+        assertNotNull(SessionRowActions.resolvePinnedItem(renamePin, "fp-1", crashedSingleOv))
+        assertNotNull(SessionRowActions.resolvePinnedItem(movePickerPin, "fp-1", crashedSingleOv))
+        // Returning from Move picker back to main sheet (showingMovePicker = false) immediately detects the Stop -> Resume flip and dismisses!
+        assertNull(SessionRowActions.resolvePinnedItem(movePickerPin.copy(showingMovePicker = false), "fp-1", crashedSingleOv))
+
+        // 9. Terminal overflow menu pin synchronously rejects stale taps after exit before dismissal, while newly opened stopped menu stays immediate.
+        val runningMenuPin = TerminalMenuPin("s-chat-run", TerminalMenuAction.Stop, isLive = true)
+        assertTrue(isTerminalMenuPinValid(runningMenuPin, "s-chat-run", ov, allFeatures, online = true))
+        val livePinnedArchive = resolveTerminalArchiveDecision(
+            sessionId = "s-chat-run",
+            hostFingerprint = "fp-1",
+            hostName = "Mac Studio",
+            tab = ov.tabs.first { it.id == "t-chat-run" },
+            overview = ov,
+            features = allFeatures,
+            online = true,
+            fallbackTitle = "Fix tab shortcuts",
+            menuPin = runningMenuPin,
+        )
+        assertTrue(livePinnedArchive is TerminalArchiveDecision.Confirm && !livePinnedArchive.confirmation.isStopped)
+
+        // Chat exits to resumable Error while the Stop menu is still open -> stale Archive and Stop taps are ignored.
+        assertFalse(isTerminalMenuPinValid(runningMenuPin, "s-chat-run", crashedSingleOv, allFeatures, online = true))
+        assertEquals(
+            TerminalArchiveDecision.Ignore,
+            resolveTerminalArchiveDecision(
+                sessionId = "s-chat-run",
+                hostFingerprint = "fp-1",
+                hostName = "Mac Studio",
+                tab = crashedSingleOv.tabs.first { it.id == "t-chat-run" },
+                overview = crashedSingleOv,
+                features = allFeatures,
+                online = true,
+                fallbackTitle = "Fix tab shortcuts",
+                menuPin = runningMenuPin,
+            ),
+        )
+        assertFalse(
+            canDispatchTerminalRunAction(
+                TerminalMenuAction.Stop,
+                "s-chat-run",
+                crashedSingleOv,
+                allFeatures,
+                online = true,
+                menuPin = runningMenuPin,
+            ),
+        )
+        assertFalse(
+            canDispatchTerminalRunAction(
+                TerminalMenuAction.Resume,
+                "s-chat-run",
+                crashedSingleOv,
+                allFeatures,
+                online = true,
+                menuPin = runningMenuPin,
+            ),
+        )
+
+        // Even when host does not advertise "stop", live -> exited still invalidates the pinned running menu.
+        val archiveOnlyFeatures = setOf("rename", "archive")
+        val noStopRunningPin = TerminalMenuPin("s-chat-run", null, isLive = true)
+        assertFalse(isTerminalMenuPinValid(noStopRunningPin, "s-chat-run", crashedSingleOv, archiveOnlyFeatures, online = true))
+        assertEquals(
+            TerminalArchiveDecision.Ignore,
+            resolveTerminalArchiveDecision(
+                sessionId = "s-chat-run",
+                hostFingerprint = "fp-1",
+                hostName = "Mac Studio",
+                tab = crashedSingleOv.tabs.first { it.id == "t-chat-run" },
+                overview = crashedSingleOv,
+                features = archiveOnlyFeatures,
+                online = true,
+                fallbackTitle = "Fix tab shortcuts",
+                menuPin = noStopRunningPin,
+            ),
+        )
+
+        // Newly opened menu after exit (resumable or non-resumable) matches fresh state and archives immediately.
+        val stoppedResumablePin = TerminalMenuPin("s-chat-run", TerminalMenuAction.Resume, isLive = false)
+        assertTrue(isTerminalMenuPinValid(stoppedResumablePin, "s-chat-run", crashedSingleOv, allFeatures, online = true))
+        assertEquals(
+            TerminalArchiveDecision.Immediate("s-chat-run"),
+            resolveTerminalArchiveDecision(
+                sessionId = "s-chat-run",
+                hostFingerprint = "fp-1",
+                hostName = "Mac Studio",
+                tab = crashedSingleOv.tabs.first { it.id == "t-chat-run" },
+                overview = crashedSingleOv,
+                features = allFeatures,
+                online = true,
+                fallbackTitle = "Fix tab shortcuts",
+                menuPin = stoppedResumablePin,
+            ),
+        )
+        val nonResumableCrashedOv = ov.copy(
+            sessions = ov.sessions + (
+                "s-chat-run" to ov.sessions["s-chat-run"]!!.copy(
+                    status = SessionStatus(status = Status.Error, unread = false),
+                    resumable = false,
+                )
+            ),
+        )
+        val stoppedNonResumablePin = TerminalMenuPin("s-chat-run", null, isLive = false)
+        assertTrue(isTerminalMenuPinValid(stoppedNonResumablePin, "s-chat-run", nonResumableCrashedOv, allFeatures, online = true))
+        assertEquals(
+            TerminalArchiveDecision.Immediate("s-chat-run"),
+            resolveTerminalArchiveDecision(
+                sessionId = "s-chat-run",
+                hostFingerprint = "fp-1",
+                hostName = "Mac Studio",
+                tab = nonResumableCrashedOv.tabs.first { it.id == "t-chat-run" },
+                overview = nonResumableCrashedOv,
+                features = allFeatures,
+                online = true,
+                fallbackTitle = "Fix tab shortcuts",
+                menuPin = stoppedNonResumablePin,
+            ),
+        )
+
+        // External resume while stopped menu is open invalidates both Resume and immediate Archive, and wrong sessionId invalidates all menu actions.
+        assertFalse(isTerminalMenuPinValid(stoppedResumablePin, "s-chat-run", ov, allFeatures, online = true))
+        assertEquals(
+            TerminalArchiveDecision.Ignore,
+            resolveTerminalArchiveDecision(
+                sessionId = "s-chat-run",
+                hostFingerprint = "fp-1",
+                hostName = "Mac Studio",
+                tab = ov.tabs.first { it.id == "t-chat-run" },
+                overview = ov,
+                features = allFeatures,
+                online = true,
+                fallbackTitle = "Fix tab shortcuts",
+                menuPin = stoppedResumablePin,
+            ),
+        )
+        assertNull(
+            resolveTerminalCloseConfirmation(
+                sessionId = "s-shell-run",
+                hostFingerprint = "fp-1",
+                hostName = "Mac Studio",
+                tab = ov.tabs.first { it.id == "t-shell-run" },
+                overview = ov,
+                features = allFeatures,
+                online = true,
+                fallbackTitle = "Build logs",
+                menuPin = TerminalMenuPin("s-other", null, isLive = true),
+            ),
+        )
+
+        // 10. Unrecognized future session kind (e.g. notebook) never coerces to resumable chat in recovery card or menus.
+        val notebookSession = Session(
+            kind = SessionKind.Unrecognized("notebook"),
+            title = "Notebook",
+            status = SessionStatus(status = Status.Error, unread = false),
+            resumable = null,
+        )
+        assertFalse(notebookSession.canResumeConversation())
+        val notebookOv = ov.copy(
+            sessions = ov.sessions + ("s-notebook" to notebookSession),
+            tabs = ov.tabs + Tab("t-notebook", null, "Notebook", false, Pane.Leaf("s-notebook"), emptyList()),
+        )
+        val notebookPres = TerminalPresentation.project(true, "s-notebook", notebookSession, notebookOv.tabs.last())
+        assertFalse(notebookPres.canResume)
+        assertEquals(TerminalOverlay.Ended, notebookPres.overlay(null))
+        assertEquals(
+            listOf(TerminalMenuAction.Rename),
+            resolveTerminalMenuActions("s-notebook", notebookOv, allFeatures, online = true, readOnly = false, overlay = TerminalOverlay.Ended),
+        )
+        assertFalse(canDispatchTerminalRunAction(TerminalMenuAction.Resume, "s-notebook", notebookOv, allFeatures, online = true))
     }
 }
