@@ -53,6 +53,15 @@ data class Welcome(
 
     val supportsReopenQuestion: Boolean
         get() = REOPEN_QUESTION_FEATURE in features
+
+    val supportsPastePhotos: Boolean
+        get() = features.canPastePhotos()
+
+    val supportsPostPhotos: Boolean
+        get() = features.canPostPhotos()
+
+    val supportsReadPhotos: Boolean
+        get() = features.canReadPhotos()
 }
 
 @Serializable
@@ -80,12 +89,15 @@ data class AnswerRequest(
     val text: String,
 )
 
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class PostRequest(
     val id: Long,
     val mission: String,
     val to: List<String>,
     val text: String,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val uploads: List<String> = emptyList(),
 )
 
 @Serializable(with = ControlModeSerializer::class)
@@ -389,6 +401,7 @@ sealed class FeedContent {
     data class Message(
         val text: String,
         val attachmentCount: Int = 0,
+        val attachments: List<FeedAttachment>? = null,
     ) : FeedContent()
 
     data class Ask(
@@ -428,7 +441,11 @@ internal object FeedEntrySerializer : KSerializer<FeedEntry> {
     private val ENVELOPE_KEYS = setOf("id", "ts", "from", "to")
 
     @Serializable
-    private data class MessageFields(val text: String, val attachmentCount: Int = 0)
+    private data class MessageFields(
+        val text: String,
+        val attachmentCount: Int = 0,
+        val attachments: List<FeedAttachment>? = null,
+    )
 
     @Serializable
     private data class AskFields(
@@ -473,6 +490,7 @@ internal object FeedEntrySerializer : KSerializer<FeedEntry> {
                     put("kind", "message")
                     put("text", c.text)
                     if (c.attachmentCount != 0) put("attachmentCount", c.attachmentCount)
+                    if (c.attachments != null) put("attachments", jsonEncoder.json.encodeToJsonElement(c.attachments))
                 }
                 is FeedContent.Ask -> {
                     put("kind", "ask")
@@ -530,7 +548,7 @@ internal object FeedEntrySerializer : KSerializer<FeedEntry> {
         val content: FeedContent = when (kind) {
             "message" -> {
                 val f = jsonDecoder.json.decodeFromJsonElement<MessageFields>(remainder)
-                FeedContent.Message(f.text, f.attachmentCount)
+                FeedContent.Message(f.text, f.attachmentCount, f.attachments)
             }
             "ask" -> {
                 val f = jsonDecoder.json.decodeFromJsonElement<AskFields>(remainder)
@@ -727,9 +745,65 @@ sealed class ClientMessage {
         is Viewport -> request.id
         is Detach -> request.id
         is Ping -> request.id
+        is UploadStart -> request.id
+        is UploadChunk -> request.id
+        is UploadCancel -> request.id
+        is TerminalPasteUploads -> request.id
+        is AttachmentFetch -> request.id
         is Unknown -> request.id
         is Action -> request.id
     }
+
+    val wireType: String
+        get() = when (this) {
+            is HelloMessage -> "hello"
+            is Overview -> "overview"
+            is Feed -> "feed"
+            is Follow -> "follow"
+            is Unfollow -> "unfollow"
+            is Answer -> "answer"
+            is Post -> "post"
+            is Attach -> "attach"
+            is Input -> "input"
+            is TakeControl -> "takeControl"
+            is Viewport -> "viewport"
+            is Detach -> "detach"
+            is Ping -> "ping"
+            is UploadStart -> "uploadStart"
+            is UploadChunk -> "uploadChunk"
+            is UploadCancel -> "uploadCancel"
+            is TerminalPasteUploads -> "terminalPasteUploads"
+            is AttachmentFetch -> "attachmentFetch"
+            is Unknown -> request.requestType
+            is Action -> request.wireType
+        }
+
+    fun requiredDispatchFeatures(): Set<String>? = when (this) {
+        is UploadStart,
+        is UploadChunk,
+        is UploadCancel,
+        -> setOf(UPLOAD_FEATURE)
+        is TerminalPasteUploads -> setOf(UPLOAD_FEATURE, TERMINAL_PASTE_UPLOADS_FEATURE)
+        is AttachmentFetch -> setOf(POST_ATTACHMENTS_FEATURE)
+        is Post -> if (request.uploads.isNotEmpty()) {
+            setOf(POST_FEATURE, UPLOAD_FEATURE, POST_ATTACHMENTS_FEATURE)
+        } else {
+            setOf(POST_FEATURE)
+        }
+        else -> null
+    }
+
+    val usesPhotoTimeout: Boolean
+        get() = when (this) {
+            is UploadStart,
+            is UploadChunk,
+            is UploadCancel,
+            is TerminalPasteUploads,
+            is AttachmentFetch,
+            -> true
+            is Post -> request.uploads.isNotEmpty()
+            else -> false
+        }
 
     override fun toString(): String = "ClientMessage(id=${requestId()}, [redacted])"
 
@@ -746,6 +820,11 @@ sealed class ClientMessage {
     data class Viewport(val request: ViewportRequest) : ClientMessage() { override fun toString() = super.toString() }
     data class Detach(val request: SessionRequest) : ClientMessage() { override fun toString() = super.toString() }
     data class Ping(val request: PingRequest) : ClientMessage() { override fun toString() = super.toString() }
+    data class UploadStart(val request: UploadStartRequest) : ClientMessage() { override fun toString() = super.toString() }
+    data class UploadChunk(val request: UploadChunkRequest) : ClientMessage() { override fun toString() = super.toString() }
+    data class UploadCancel(val request: UploadCancelRequest) : ClientMessage() { override fun toString() = super.toString() }
+    data class TerminalPasteUploads(val request: TerminalPasteUploadsRequest) : ClientMessage() { override fun toString() = super.toString() }
+    data class AttachmentFetch(val request: AttachmentFetchRequest) : ClientMessage() { override fun toString() = super.toString() }
     data class Unknown(val request: UnknownRequest) : ClientMessage() { override fun toString() = super.toString() }
     data class Action(val request: ActionRequest) : ClientMessage() { override fun toString() = super.toString() }
 
@@ -793,7 +872,18 @@ sealed class ClientMessage {
                     "follow" -> ClientMessage.Follow(CompanionJson.decodeFromJsonElement(body))
                     "unfollow" -> ClientMessage.Unfollow(CompanionJson.decodeFromJsonElement(body))
                     "answer" -> ClientMessage.Answer(CompanionJson.decodeFromJsonElement(body))
-                    "post" -> ClientMessage.Post(CompanionJson.decodeFromJsonElement(body))
+                    "post" -> {
+                        val uploadsElem = body["uploads"]
+                        if (uploadsElem != null && uploadsElem !is JsonNull) {
+                            val arr = uploadsElem as? JsonArray ?: throw SerializationException("uploads must be an array of strings.")
+                            for (item in arr) {
+                                if ((item as? JsonPrimitive)?.isString != true) {
+                                    throw SerializationException("uploads must be an array of strings.")
+                                }
+                            }
+                        }
+                        ClientMessage.Post(CompanionJson.decodeFromJsonElement(body))
+                    }
                     "attach" -> {
                         validateU16(body["cols"])
                         validateU16(body["rows"])
@@ -820,6 +910,22 @@ sealed class ClientMessage {
                     }
                     "detach" -> ClientMessage.Detach(CompanionJson.decodeFromJsonElement(body))
                     "ping" -> ClientMessage.Ping(CompanionJson.decodeFromJsonElement(body))
+                    "uploadStart" -> {
+                        validateU64(body["size"])
+                        ClientMessage.UploadStart(CompanionJson.decodeFromJsonElement(body))
+                    }
+                    "uploadChunk" -> {
+                        validateU64(body["offset"])
+                        ClientMessage.UploadChunk(CompanionJson.decodeFromJsonElement(body))
+                    }
+                    "uploadCancel" -> ClientMessage.UploadCancel(CompanionJson.decodeFromJsonElement(body))
+                    "terminalPasteUploads" -> ClientMessage.TerminalPasteUploads(CompanionJson.decodeFromJsonElement(body))
+                    "attachmentFetch" -> {
+                        validateU32(body["index"])
+                        validateU64(body["offset"])
+                        validateOptionalU32(body["maxBytes"])
+                        ClientMessage.AttachmentFetch(CompanionJson.decodeFromJsonElement(body))
+                    }
                     in ActionRequest.NAMES -> ClientMessage.Action(decodeAction(type, body))
                     else -> ClientMessage.Unknown(
                         UnknownRequest(
@@ -978,9 +1084,13 @@ sealed class ClientMessage {
             validateU32(element)
         }
 
+        private fun validateU64(element: JsonElement?) {
+            if (parseNonNegativeLong(element) == null) throw SerializationException("Expected u64.")
+        }
+
         private fun validateOptionalU64(element: JsonElement?) {
             if (element == null || element is JsonNull) return
-            if (parseNonNegativeLong(element) == null) throw SerializationException("Expected u64.")
+            validateU64(element)
         }
 
         private fun validateU32Array(element: JsonElement?) {
@@ -1010,6 +1120,11 @@ internal object ClientMessageSerializer : KSerializer<ClientMessage> {
             is ClientMessage.Viewport -> withType("viewport", json.encodeToJsonElement(value.request).jsonObject)
             is ClientMessage.Detach -> withType("detach", json.encodeToJsonElement(value.request).jsonObject)
             is ClientMessage.Ping -> withType("ping", json.encodeToJsonElement(value.request).jsonObject)
+            is ClientMessage.UploadStart -> withType("uploadStart", json.encodeToJsonElement(value.request).jsonObject)
+            is ClientMessage.UploadChunk -> withType("uploadChunk", json.encodeToJsonElement(value.request).jsonObject)
+            is ClientMessage.UploadCancel -> withType("uploadCancel", json.encodeToJsonElement(value.request).jsonObject)
+            is ClientMessage.TerminalPasteUploads -> withType("terminalPasteUploads", json.encodeToJsonElement(value.request).jsonObject)
+            is ClientMessage.AttachmentFetch -> withType("attachmentFetch", json.encodeToJsonElement(value.request).jsonObject)
             is ClientMessage.Unknown -> buildJsonObject {
                 put("type", value.request.requestType)
                 put("id", value.request.id)

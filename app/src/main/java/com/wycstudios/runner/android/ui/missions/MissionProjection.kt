@@ -3,18 +3,24 @@ package com.wycstudios.runner.android.ui.missions
 import android.content.Context
 import com.wycstudios.runner.android.R
 import com.wycstudios.runner.android.models.companion.Ask
+import com.wycstudios.runner.android.models.companion.AttachmentKind
 import com.wycstudios.runner.android.models.companion.Checkout
+import com.wycstudios.runner.android.models.companion.FeedAttachment
 import com.wycstudios.runner.android.models.companion.FeedContent
 import com.wycstudios.runner.android.models.companion.FeedEntry
 import com.wycstudios.runner.android.models.companion.Mission
 import com.wycstudios.runner.android.models.companion.MissionPhase
 import com.wycstudios.runner.android.models.companion.MissionState
 import com.wycstudios.runner.android.models.companion.Overview
+import com.wycstudios.runner.android.models.companion.POST_FEATURE
 import com.wycstudios.runner.android.models.companion.QuestionOutcome
 import com.wycstudios.runner.android.models.companion.QuestionUpdateStatus
 import com.wycstudios.runner.android.models.companion.Session
 import com.wycstudios.runner.android.models.companion.Status
+import com.wycstudios.runner.android.models.companion.canPostPhotos
+import com.wycstudios.runner.android.services.photos.PhotoDraftState
 import com.wycstudios.runner.android.stores.MissionFeedState
+import com.wycstudios.runner.android.stores.MissionRecipientSelection
 import com.wycstudios.runner.android.stores.TerminalUnavailableKind
 import com.wycstudios.runner.android.ui.i18n.AppLocale
 import com.wycstudios.runner.android.ui.i18n.SupportedLanguage
@@ -34,7 +40,7 @@ data class MissionStrings(
     val unavailableMissionTitle: String = "Mission unavailable",
     val you: String = "you",
     val crew: String = "Crew",
-    val messageCrewPlaceholder: String = "Message the crew",
+    val messageCrewPlaceholder: String = "Message the crew or @someone",
     val messageTargetsPlaceholder: (String) -> String = { "Message $it" },
     val statusNeedsYou: String = "Needs you",
     val statusWorking: String = "Working",
@@ -457,7 +463,19 @@ sealed class MissionFeedRow {
         val text: String,
         val timestampLabel: String,
         val isGoal: Boolean = false,
-    ) : MissionFeedRow()
+        val attachments: List<FeedAttachment> = emptyList(),
+        val attachmentCount: Int = 0,
+    ) : MissionFeedRow() {
+        val imageAttachments: List<FeedAttachment>
+            get() = attachments.filter { it.kind == AttachmentKind.Image }
+
+        fun otherAttachmentCount(canReadPhotos: Boolean): Int {
+            if (!canReadPhotos) return maxOf(attachmentCount, attachments.size)
+            val nonImage = attachments.count { it.kind != AttachmentKind.Image }
+            val extraCountOnly = (attachmentCount - attachments.size).coerceAtLeast(0)
+            return nonImage + extraCountOnly
+        }
+    }
 
     data class PendingAskRow(
         override val key: String,
@@ -733,7 +751,6 @@ object MissionProjector {
             val tsLabel = formatTimestamp(entry.ts, zoneId, language, is24Hour)
             when (val content = entry.content) {
                 is FeedContent.Message -> {
-                    if (content.attachmentCount > 0 && content.text.isBlank()) continue
                     rows.add(
                         MissionFeedRow.MessageRow(
                             key = "msg:${entry.id}",
@@ -743,6 +760,8 @@ object MissionProjector {
                             recipients = entry.to,
                             text = content.text,
                             timestampLabel = tsLabel,
+                            attachments = content.attachments.orEmpty(),
+                            attachmentCount = content.attachmentCount,
                         ),
                     )
                 }
@@ -1107,6 +1126,76 @@ object MissionProjector {
         val cleaned = handle.trim().removePrefix("@")
         if (cleaned.isEmpty()) return current
         return if (cleaned in current) current - cleaned else current + cleaned
+    }
+
+    fun toggleRecipientSelection(
+        current: List<MissionRecipientSelection>,
+        handle: String,
+        sessionId: String?,
+    ): List<MissionRecipientSelection> {
+        val cleaned = handle.trim().removePrefix("@")
+        if (cleaned.isEmpty()) return current
+        val existingIdx = current.indexOfFirst { it.handle == cleaned }
+        return if (existingIdx >= 0) {
+            val existing = current[existingIdx]
+            if (existing.sessionId == sessionId) {
+                current.filterIndexed { idx, _ -> idx != existingIdx }
+            } else {
+                current.mapIndexed { idx, item ->
+                    if (idx == existingIdx) MissionRecipientSelection(handle = cleaned, sessionId = sessionId) else item
+                }
+            }
+        } else {
+            current + MissionRecipientSelection(handle = cleaned, sessionId = sessionId)
+        }
+    }
+
+    fun extractLeadingAtHandle(
+        text: String,
+        hasExplicitRecipients: Boolean,
+    ): String? {
+        if (hasExplicitRecipients) return null
+        val trimmed = text.trimStart()
+        if (!trimmed.startsWith("@")) return null
+        return trimmed.drop(1).takeWhile { !it.isWhitespace() && it != ',' && it != ':' }
+    }
+
+    fun stripLeadingAtToken(text: String): String {
+        val trimmed = text.trimStart()
+        if (!trimmed.startsWith("@")) return text
+        val handle = trimmed.drop(1).takeWhile { !it.isWhitespace() && it != ',' && it != ':' }
+        var rest = trimmed.drop(1 + handle.length)
+        if (rest.startsWith(",") || rest.startsWith(":")) {
+            rest = rest.drop(1)
+        }
+        return rest.trimStart()
+    }
+
+    fun hasBlockedLeadingAt(
+        text: String,
+        hasExplicitRecipients: Boolean,
+    ): Boolean = extractLeadingAtHandle(text, hasExplicitRecipients) != null
+
+    fun canSendMissionPost(
+        online: Boolean,
+        isRunning: Boolean,
+        liveFeatures: Set<String>,
+        sending: Boolean,
+        text: String,
+        selectedRecipients: List<MissionRecipientSelection>,
+        unavailableRecipients: Set<String>,
+        photoState: PhotoDraftState,
+    ): Boolean {
+        if (!online || !isRunning || sending) return false
+        if (POST_FEATURE !in liveFeatures) return false
+        if (unavailableRecipients.isNotEmpty()) return false
+        if (hasBlockedLeadingAt(text, hasExplicitRecipients = selectedRecipients.isNotEmpty())) return false
+        if (photoState.locked || photoState.unconfirmed) return false
+        return if (photoState.items.isNotEmpty()) {
+            photoState.ready && liveFeatures.canPostPhotos()
+        } else {
+            text.trim().isNotEmpty()
+        }
     }
 
     fun formatRecipientPill(

@@ -5,6 +5,10 @@ from pathlib import Path
 import subprocess
 
 COMMIT = "67d820c1bef6c3601d9a6d55a2fe20f5a303ba9a"
+IMAGES_COMMIT = "4e4839f3fd18790d356a1f607e1c5276ea4c06a3"
+IMAGES = """upload_start upload_start_unbound upload_chunk upload_cancel terminal_paste_uploads
+post_uploads attachment_fetch result_upload_start result_terminal_paste_uploads feed_appended_attachments
+result_attachment_fetch""".split()
 CLIENT = """role crew create_role update_role delete_role create_crew update_crew delete_crew
 add_slot update_slot remove_slot reorder_slots set_lead hello layout_split start_chat_role
 catalog runtime_task_start runtime_task usage folders start_chat start_shell stop mark_viewed
@@ -47,6 +51,9 @@ def main():
     commit = git("rev-parse", f"{COMMIT}^{{commit}}").decode().strip()
     if commit != COMMIT:
         raise SystemExit("pinned commit does not match")
+    images_commit = git("rev-parse", f"{IMAGES_COMMIT}^{{commit}}").decode().strip()
+    if images_commit != IMAGES_COMMIT:
+        raise SystemExit("pinned images commit does not match")
     root = Path(__file__).resolve().parents[1] / "app/src/test/resources/fixtures/companion"
     root.mkdir(parents=True, exist_ok=True)
     # Deterministically JSON-escape synthetic Unix home-path slashes so every imported fixture
@@ -57,11 +64,16 @@ def main():
         path = f"crates/runner-core/src/companion/fixtures/{name}.json"
         data = git("show", f"{commit}:{path}").replace(unix_home_raw, unix_home_escaped)
         (root / f"{name}.json").write_bytes(data)
+    for name in IMAGES:
+        path = f"crates/runner-core/src/companion/fixtures/{name}.json"
+        data = git("show", f"{images_commit}:{path}").replace(unix_home_raw, unix_home_escaped)
+        (root / f"{name}.json").write_bytes(data)
     for name in ("channel", "cpace-b3"):
         path = f"crates/runner-core/src/companion/channel/vectors/{name}.json"
         (root / f"{name}.json").write_bytes(git("show", f"{commit}:{path}"))
     (root / "README.md").write_text(
-        f"# Companion contract fixtures\n\nCopied from Runner commit `{commit}`, "
+        f"# Companion contract fixtures\n\nCopied from Runner commit `{commit}` "
+        f"(with image upload and attachment fixtures from `{images_commit}`), "
         "under `crates/runner-core/src/companion/fixtures/` and `channel/vectors/`, "
         "with RFC 8259 JSON slash escaping (`\\/`) applied to synthetic Unix home path examples so decoded JSON is identical while avoiding literal home-path prefixes in the repository. "
         "Run `make fixtures` (`python3 scripts/copy-companion-fixtures.py`) to refresh from the local Runner checkout.\n",

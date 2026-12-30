@@ -441,7 +441,7 @@
     <string name="mission_choose_recipient_cd">选择接收成员</string>
     <string name="mission_send_message_cd">发送消息</string>
     <string name="mission_recipient_crew">小队</string>
-    <string name="mission_composer_placeholder_crew">向小队发消息</string>
+    <string name="mission_composer_placeholder_crew">向小队发消息或 @成员</string>
     <string name="mission_composer_placeholder_targets">向 %1$s 发消息</string>
     <string name="mission_signal_started">任务已开始</string>
     <string name="mission_signal_stopped">任务已停止</string>
@@ -484,6 +484,18 @@
     <plurals name="account_synced_computers">
         <item quantity="other">已同步 %1$d 台账号电脑。</item>
     </plurals>
+    <plurals name="photo_count">
+        <item quantity="other">%1$d 张照片</item>
+    </plurals>
+    <plurals name="photo_pasted_paths">
+        <item quantity="other">已粘贴 %1$d 个路径</item>
+    </plurals>
+    <plurals name="photo_bytes_exact">
+        <item quantity="other">%1$d 字节</item>
+    </plurals>
+    <plurals name="feed_attachments_on_host">
+        <item quantity="other">%2$s 上有 %1$d 个附件</item>
+    </plurals>
 
     <!-- Terminal -->
     <string name="terminal_title_default">终端</string>
@@ -502,7 +514,8 @@
     <string name="terminal_read_only">只读</string>
     <string name="terminal_needs_you_hint">↑ ↓ 选择选项，回车回答。</string>
     <string name="terminal_draft_label">草稿</string>
-    <string name="terminal_draft_hint">作为整段粘贴，然后回车</string>
+    <string name="terminal_live_button">实时</string>
+    <string name="terminal_live_button_cd">切换到实时键盘</string>
     <string name="terminal_encode_draft_failed">无法编码草稿</string>
     <string name="terminal_chat_stopped_title">对话已停止</string>
     <string name="terminal_session_ended_title">会话已结束</string>
@@ -522,6 +535,64 @@
     <string name="terminal_key_more">更多按键</string>
     <string name="terminal_keyboard_hide">隐藏键盘</string>
     <string name="terminal_keyboard_show">显示键盘</string>
+
+    <!-- Photos & Mission Attachments -->
+    <string name="photo_menu_write_draft">编写草稿</string>
+    <string name="photo_menu_library">照片图库</string>
+    <string name="photo_menu_camera">相机</string>
+    <string name="photo_menu_address_member">指定成员</string>
+    <string name="photo_add_terminal_cd">编写草稿或添加照片</string>
+    <string name="photo_add_photos_cd">添加照片</string>
+    <string name="photo_add_feed_cd">添加照片或指定成员</string>
+    <string name="photo_review_no_return">不会自动回车</string>
+    <string name="photo_review_paste">粘贴照片</string>
+    <string name="photo_preview_cd">预览第 %1$d 张照片（共 %2$d 张）</string>
+    <string name="photo_remove_cd">移除第 %1$d 张照片（共 %2$d 张）</string>
+    <string name="photo_use_smaller_copy">使用较小副本</string>
+    <string name="photo_use_smaller_copy_cd">使用第 %1$d 张照片的较小副本</string>
+    <string name="photo_unsupported_format">请选择 PNG、JPEG、HEIF 或静态 WebP 照片。</string>
+    <string name="photo_limit_side">单边上限 16,384 像素</string>
+    <string name="photo_limit_pixels">总像素上限 33,554,432</string>
+    <string name="photo_limit_bytes">单张上限 10 MiB</string>
+    <string name="photo_limit_total">%1$s · 总计上限 32 MiB</string>
+    <string name="photo_limit_count">请先移除一张照片，最多 8 张。</string>
+    <string name="photo_resize_failed">无法缩放这张照片。</string>
+    <string name="photo_item_dimensions_size">%1$d × %2$d · %3$s</string>
+    <string name="photo_count_and_size">%1$s · %2$s</string>
+    <string name="photo_uploading_item">第 %1$d / %2$d 张</string>
+    <string name="photo_uploading_bytes">%1$s / %2$s</string>
+    <string name="photo_uploading_announce">正在上传第 %1$d 张照片，共 %2$d 张</string>
+    <string name="photo_waiting_confirmation">正在等待确认…</string>
+    <string name="photo_delivery_unconfirmed_title">尚未确认送达</string>
+    <string name="photo_unconfirmed_terminal">尚未确认送达。请先检查终端提示符再重试。</string>
+    <string name="photo_unconfirmed_feed">尚未确认送达。请先检查任务动态再重试。</string>
+    <string name="photo_i_checked">我已检查</string>
+    <string name="photo_upload_interrupted">上传已中断，请重试。</string>
+    <string name="photo_posted">照片已发送</string>
+    <string name="photo_camera_unavailable_title">相机不可用</string>
+    <string name="photo_camera_unavailable_body">相机当前不可用，你可以改为从照片图库选择现有照片。</string>
+    <string name="photo_unavailable_title">无法使用照片</string>
+    <string name="photo_terminal_unsupported">请更新这台电脑上的 Runner 以粘贴照片。</string>
+    <string name="photo_terminal_ineligible">粘贴照片需要控制运行中的终端，且没有待回答的提示。</string>
+    <string name="photo_feed_unsupported">请更新这台电脑上的 Runner 以发送照片。</string>
+    <string name="photo_feed_unsupported_remove">请更新这台电脑上的 Runner 以发送照片，或移除照片后仅发送文字。</string>
+    <string name="photo_feed_connect_running">请连接到运行中的任务后再添加照片。</string>
+    <string name="photo_feed_read_unsupported">请更新 %1$s 上的 Runner 以在任务动态中查看或发送照片。</string>
+    <string name="mission_composer_stopped_placeholder">恢复任务后可向小队发消息</string>
+    <string name="mission_recipient_unavailable">收件成员不可用，请移除或更换成员。</string>
+    <string name="mission_recipient_remove_cd">移除收件人 @%1$s</string>
+    <string name="mission_recipient_remove_unavailable_cd">移除不可用的收件人 @%1$s</string>
+    <string name="mission_recipient_leading_at_hint">发送前请选择成员或删除开头的 @。</string>
+    <string name="mission_recipient_no_match">没有匹配的成员</string>
+    <string name="feed_photo_missing">照片缺失</string>
+    <string name="feed_photo_open_cd">打开照片</string>
+    <string name="feed_photo_viewer_position">%1$d / %2$d</string>
+    <string name="feed_photo_prev_cd">上一张照片</string>
+    <string name="feed_photo_next_cd">下一张照片</string>
+    <string name="feed_photo_share_cd">分享</string>
+    <string name="feed_photo_save">保存图片</string>
+    <string name="feed_photo_saved">图片已保存</string>
+    <string name="feed_photo_save_failed">无法保存这张图片。</string>
 
     <!-- Settings Index & Account -->
     <string name="settings_title">设置</string>

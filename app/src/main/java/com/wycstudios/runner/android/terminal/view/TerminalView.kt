@@ -25,11 +25,13 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.OverScroller
 import androidx.core.content.getSystemService
 import androidx.core.graphics.withTranslation
+import com.wycstudios.runner.android.services.photos.PhotoInput
 import com.wycstudios.runner.android.stores.AppPreferences
 import com.wycstudios.runner.android.terminal.TerminalController
 import com.wycstudios.runner.android.terminal.TerminalKey
 import com.wycstudios.runner.android.terminal.TerminalScrollFlingDriver
 import com.wycstudios.runner.android.terminal.TerminalScrollGestureMachine
+import com.wycstudios.runner.android.ui.components.extractImageInputsFromClipboard
 import com.wycstudios.runner.android.ui.theme.RunnerThemeSpec
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -122,12 +124,25 @@ internal class TerminalView(context: Context, private val controller: TerminalCo
             if (!value) activeInput = null
             if (isAttachedToWindow && hasFocus()) context.getSystemService<InputMethodManager>()?.restartInput(this)
         }
+    var inputPaused = false
+        set(value) {
+            if (field == value) return
+            field = value
+            if (value) {
+                actions?.finish()
+                selection = null
+                scrollGesture.cancel(discardPendingRemote = true)
+            }
+        }
     var canAttach = false
     var clipboardLabel: String = "Terminal"
     var copyLabel: String = "Copy"
     var pasteLabel: String = "Paste"
     var onText: (String, Int) -> Unit = { _, _ -> }
     var onKey: (TerminalKey, Int) -> Unit = { _, _ -> }
+    var onPasteText: ((String) -> Unit)? = null
+    var onPastePhotos: ((List<PhotoInput>) -> Unit)? = null
+    var onCommitImage: ((Uri, () -> Unit) -> Boolean)? = null
 
     init {
         isFocusableInTouchMode = true
@@ -319,6 +334,10 @@ internal class TerminalView(context: Context, private val controller: TerminalCo
         activeInput?.flushComposing()
     }
 
+    fun clearComposing() {
+        activeInput?.clearComposing()
+    }
+
     override fun onCheckIsTextEditor() = live
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
@@ -326,11 +345,38 @@ internal class TerminalView(context: Context, private val controller: TerminalCo
             activeInput = null
             return null
         }
-        return TerminalInput(this, outAttrs, onText, onKey).also { activeInput = it }
+        return TerminalInput(
+            view = this,
+            info = outAttrs,
+            text = onText,
+            key = onKey,
+            isPaused = { inputPaused },
+            onCommitImage = onCommitImage,
+        ).also { activeInput = it }
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (inputPaused) return true
         if (live) {
+            if (keyCode == KeyEvent.KEYCODE_PASTE) {
+                val clipboard = context.getSystemService<ClipboardManager>()
+                val images = extractImageInputsFromClipboard(context, clipboard)
+                if (images.isNotEmpty()) {
+                    onPastePhotos?.invoke(images)
+                    return true
+                }
+                clipboard?.readText(context)?.takeIf { it.isNotEmpty() }?.let {
+                    val customPaste = onPasteText
+                    if (customPaste != null) {
+                        customPaste(it)
+                    } else {
+                        activeInput?.flushComposing()
+                        controller.send(engine.paste(it))
+                    }
+                    return true
+                }
+                return true
+            }
             if (keyCode == KeyEvent.KEYCODE_DEL && activeInput?.hasComposingText == true) {
                 activeInput?.deleteSurroundingTextInCodePoints(1, 0)
                 return true
@@ -445,6 +491,7 @@ internal class TerminalView(context: Context, private val controller: TerminalCo
     // GestureDetector calls performClick only for taps, after link and selection handling.
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (inputPaused) return true
         if (cols == 0 || rows.isEmpty() || visibleRows.isEmpty() || scale <= 0f ||
             !TerminalViewportLayout.hasValidCellMetrics(cellWidth, cellHeight)
         ) return false
@@ -510,6 +557,7 @@ internal class TerminalView(context: Context, private val controller: TerminalCo
     }
 
     override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+        if (inputPaused) return true
         if (event.action == MotionEvent.ACTION_SCROLL && rows.isNotEmpty()) {
             if (selection != null) return true
             scrollGesture.onDiscreteWheel(
@@ -563,8 +611,20 @@ internal class TerminalView(context: Context, private val controller: TerminalCo
                 selection?.let { range ->
                     clipboard.setPrimaryClip(ClipData.newPlainText(clipboardLabel, rows.selectedText(cols, range)))
                 }
-            } else {
-                clipboard.readText(context)?.let { controller.send(engine.paste(it)) }
+            } else if (!inputPaused) {
+                val images = extractImageInputsFromClipboard(context, clipboard)
+                if (images.isNotEmpty()) {
+                    onPastePhotos?.invoke(images)
+                } else {
+                    clipboard.readText(context)?.takeIf { it.isNotEmpty() }?.let { text ->
+                        val customPaste = onPasteText
+                        if (customPaste != null) {
+                            customPaste(text)
+                        } else {
+                            controller.send(engine.paste(text))
+                        }
+                    }
+                }
             }
             mode.finish()
             return true

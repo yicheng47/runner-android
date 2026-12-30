@@ -41,6 +41,7 @@ internal class TerminalController(
             val draft: String?,
             val expectedConnectionId: Long,
             val inputGen: Long,
+            val completion: CompletableDeferred<Result<Unit>>? = null,
         ) : PendingInput()
 
         class Wheel(
@@ -68,6 +69,7 @@ internal class TerminalController(
     private val inputQueue = ArrayDeque<PendingInput>()
     private val inFlightWheelReplies = HashSet<InFlightWheel>()
     private val inFlightWheelWrites = HashSet<InFlightWheel>()
+    private val discreteIdleWaiters = ArrayList<CompletableDeferred<Unit>>()
     private var nextWheelDispatchId = 1L
     private var discreteInFlight = false
     private var pumping = false
@@ -83,6 +85,12 @@ internal class TerminalController(
     private val attachAttemptGen = AtomicLong(0L)
     @Volatile private var requested = false
     @Volatile private var disposed = false
+    @Volatile var inputPaused: Boolean = false
+        set(value) {
+            if (field == value) return
+            field = value
+            if (value) discardPendingWheel()
+        }
 
     val isDisposed: Boolean
         get() = disposed
@@ -301,7 +309,7 @@ internal class TerminalController(
     }
 
     fun enqueueScroll(context: TerminalScrollContext, up: Boolean, steps: Int) {
-        if (disposed || steps <= 0) return
+        if (disposed || inputPaused || steps <= 0) return
         if (context.destination == TerminalScrollDestination.LocalHistory) return
         val connId = store.activeConnectionId()
         if (connId == 0L || !interactive || !engine.matchesScrollContext(context, interactive = true)) {
@@ -361,16 +369,31 @@ internal class TerminalController(
     }
 
     fun cancelScrolling(dropQueuedDiscrete: Boolean = false) {
+        val dropped = ArrayList<PendingInput.Discrete>()
+        val waitersToWake = ArrayList<CompletableDeferred<Unit>>()
         val nextGen = synchronized(inputLock) {
             revokeUnwrittenWheelsLocked()
             if (dropQueuedDiscrete) {
                 discreteInputGen.incrementAndGet()
+                for (item in inputQueue) {
+                    if (item is PendingInput.Discrete) dropped.add(item)
+                }
                 inputQueue.clear()
+                if (!discreteInFlight && discreteIdleWaiters.isNotEmpty()) {
+                    waitersToWake.addAll(discreteIdleWaiters)
+                    discreteIdleWaiters.clear()
+                }
             } else {
                 removePendingWheelsLocked()
             }
             cancelWheelExpiryLocked()
             ++scrollCancelGen
+        }
+        for (item in dropped) {
+            item.completion?.complete(Result.failure(CancellationException("Terminal input cancelled.")))
+        }
+        for (waiter in waitersToWake) {
+            waiter.complete(Unit)
         }
         _scrollCancellation.value = nextGen
         if (!dropQueuedDiscrete) {
@@ -378,8 +401,17 @@ internal class TerminalController(
         }
     }
 
+    suspend fun awaitPendingDiscreteDrained() {
+        val waiter: CompletableDeferred<Unit>? = synchronized(inputLock) {
+            val hasDiscrete = discreteInFlight || inputQueue.any { it is PendingInput.Discrete }
+            if (!hasDiscrete) null
+            else CompletableDeferred<Unit>().also { discreteIdleWaiters.add(it) }
+        }
+        waiter?.await()
+    }
+
     fun send(bytes: ByteArray, draft: String? = null) {
-        if (bytes.isEmpty() || !interactive) return
+        if (bytes.isEmpty() || inputPaused || !interactive) return
         val connId = store.activeConnectionId()
         if (connId == 0L) return
         engine.scroll(0)
@@ -393,6 +425,29 @@ internal class TerminalController(
         }
         _scrollCancellation.value = nextGen
         pumpInputQueue()
+    }
+
+    suspend fun sendDraftAndAwait(bytes: ByteArray, draft: String): Result<Unit> {
+        if (bytes.isEmpty() || inputPaused || !interactive) {
+            return Result.failure(IllegalStateException("Terminal input is unavailable."))
+        }
+        val connId = store.activeConnectionId()
+        if (connId == 0L) return Result.failure(IllegalStateException("Host is not connected."))
+        val completion = CompletableDeferred<Result<Unit>>()
+        engine.scroll(0)
+        revision.update { it + 1 }
+        val nowMs = clockMs()
+        val nextGen = synchronized(inputLock) {
+            if (disposed || inputPaused) {
+                return Result.failure(IllegalStateException("Terminal input is unavailable."))
+            }
+            expireStaleWheelsLocked(nowMs)
+            inputQueue.addLast(PendingInput.Discrete(bytes.copyOf(), draft, connId, discreteInputGen.get(), completion))
+            ++scrollCancelGen
+        }
+        _scrollCancellation.value = nextGen
+        pumpInputQueue()
+        return completion.await()
     }
 
     fun dispose() {
@@ -548,22 +603,30 @@ internal class TerminalController(
 
                 when (nextToDispatch) {
                     is PendingInput.Discrete -> {
+                        val isDraft = nextToDispatch.draft != null
+                        // Do not drop already-queued prior discrete input when inputPaused turns true
+                        // (for example, a multi-chunk paste ahead of photo transfer), while blocking
+                        // queued Draft input if a non-shell NeedsYou prompt arrives before dispatch.
                         val stillEligible: () -> Boolean = {
-                            !disposed && discreteInputGen.get() == nextToDispatch.inputGen
+                            !disposed &&
+                                discreteInputGen.get() == nextToDispatch.inputGen &&
+                                (!isDraft || !store.isTerminalAnsweringPrompt(session))
                         }
                         // Enter must not overtake a multiframe paste, even on a high-latency route.
                         scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                            var outcome: Result<Unit> = Result.failure(CancellationException("Terminal input invalidated."))
                             try {
                                 if (stillEligible() &&
                                     interactive &&
                                     store.canDispatchTerminalInput(session, nextToDispatch.expectedConnectionId)
                                 ) {
-                                    store.sendTerminalInput(
+                                    outcome = store.sendTerminalInput(
                                         sessionId = session,
                                         bytes = nextToDispatch.bytes,
                                         expectedConnectionId = nextToDispatch.expectedConnectionId,
                                         shouldDispatch = stillEligible,
                                     )
+                                    outcome
                                         .onFailure { err ->
                                             if (err !is CancellationException) {
                                                 error.value = err.message
@@ -571,8 +634,12 @@ internal class TerminalController(
                                         }
                                         .onSuccess {
                                             val draft = nextToDispatch.draft
+                                            // Do not re-require !isTerminalAnsweringPrompt after the host
+                                            // already acknowledged this Draft: a NeedsYou push between receipt
+                                            // and ack must still clear the submitted Draft text.
                                             if (draft != null &&
-                                                stillEligible() &&
+                                                !disposed &&
+                                                discreteInputGen.get() == nextToDispatch.inputGen &&
                                                 store.terminals.value[session]?.draftText == draft
                                             ) {
                                                 store.clearDraft(session)
@@ -580,8 +647,17 @@ internal class TerminalController(
                                         }
                                 }
                             } finally {
+                                nextToDispatch.completion?.complete(outcome)
+                                val waitersToWake = ArrayList<CompletableDeferred<Unit>>()
                                 synchronized(inputLock) {
                                     discreteInFlight = false
+                                    if (discreteIdleWaiters.isNotEmpty() && inputQueue.none { it is PendingInput.Discrete }) {
+                                        waitersToWake.addAll(discreteIdleWaiters)
+                                        discreteIdleWaiters.clear()
+                                    }
+                                }
+                                for (waiter in waitersToWake) {
+                                    waiter.complete(Unit)
                                 }
                                 pumpInputQueue()
                             }

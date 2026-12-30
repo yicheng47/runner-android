@@ -31,8 +31,10 @@ class CompanionProtocolTest {
         "create_project", "update_project", "delete_project", "start_mission", "stop_mission",
         "resume_mission", "link_mission", "unlink_mission", "add_mission_role", "remove_mission_role",
         "overview_request", "feed_request", "follow", "unfollow", "answer",
-        "post", "post_everyone", "attach", "attach_if_free", "attach_resume",
+        "post", "post_everyone", "post_uploads", "attach", "attach_if_free", "attach_resume",
         "input", "take_control", "viewport", "detach", "ping",
+        "upload_start", "upload_start_unbound", "upload_chunk", "upload_cancel",
+        "terminal_paste_uploads", "attachment_fetch",
         "v1_without_later_fields", "unknown_request", "unknown_control",
     )
 
@@ -40,10 +42,11 @@ class CompanionProtocolTest {
         "result_role", "result_crew", "welcome", "result_catalog", "result_usage",
         "result_folders", "result_session", "result_mission", "result_mission_role", "result_resume_mission",
         "result_layout", "result_project", "result_delete_project", "result_empty", "result_attach_resumed",
+        "result_upload_start", "result_terminal_paste_uploads", "result_attachment_fetch",
         "result_overview", "result_feed", "result_feed_start", "error_not_found", "error_bad_request",
         "error_bad_request_body", "error_unknown_request", "error_not_running", "error_failed", "error_version_gate",
         "unsupported_version", "overview_push", "overview_without_sidebar", "unknown_sidebar_kind", "status",
-        "feed_appended", "feed_entry_too_large", "snapshot", "snapshot_final", "snapshot_rep",
+        "feed_appended", "feed_appended_attachments", "feed_entry_too_large", "snapshot", "snapshot_final", "snapshot_rep",
         "snapshot_rep_unfinished", "output", "resized", "resized_desktop", "resized_browser",
         "resized_none", "closed", "closed_stopped", "closed_archived", "closed_unknown",
         "closing_paused", "pong", "unknown_status", "unknown_reason", "unknown_push",
@@ -194,6 +197,60 @@ class CompanionProtocolTest {
         val attachRes = (CompanionJson.decodeFromJsonElement<HostMessage>(readFixtureJson("result_attach_resumed")) as HostMessage.Result).value
         val attach = CompanionJson.decodeFromJsonElement<AttachResult>(attachRes.result)
         assertTrue(attach.resumed)
+
+        val uploadStartRes = (CompanionJson.decodeFromJsonElement<HostMessage>(readFixtureJson("result_upload_start")) as HostMessage.Result).value
+        val uploadStart = CompanionJson.decodeFromJsonElement<UploadStartResult>(uploadStartRes.result)
+        assertEquals(uploadStartRes.result, CompanionJson.encodeToJsonElement(uploadStart))
+        assertEquals("01JABCDEF00000000000000099", uploadStart.uploadId)
+        assertEquals(65_536L, uploadStart.chunkSize)
+
+        val pasteRes = (CompanionJson.decodeFromJsonElement<HostMessage>(readFixtureJson("result_terminal_paste_uploads")) as HostMessage.Result).value
+        val paste = CompanionJson.decodeFromJsonElement<TerminalPasteUploadsResult>(pasteRes.result)
+        assertEquals(pasteRes.result, CompanionJson.encodeToJsonElement(paste))
+        assertEquals(2, paste.count)
+
+        val fetchRes = (CompanionJson.decodeFromJsonElement<HostMessage>(readFixtureJson("result_attachment_fetch")) as HostMessage.Result).value
+        val fetch = CompanionJson.decodeFromJsonElement<AttachmentFetchResult>(fetchRes.result)
+        assertEquals(fetchRes.result, CompanionJson.encodeToJsonElement(fetch))
+        assertEquals(12L, fetch.totalBytes)
+        assertTrue(fetch.eof)
+        assertEquals("hello world!", fetch.data.bytes.toString(Charsets.UTF_8))
+
+        val feedAtt = (CompanionJson.decodeFromJsonElement<HostMessage>(readFixtureJson("feed_appended_attachments")) as HostMessage.Feed).value
+        val msg = feedAtt.entries.single().content as FeedContent.Message
+        assertEquals(2, msg.attachmentCount)
+        assertEquals(2, msg.attachments?.size)
+        assertEquals(AttachmentKind.Image, msg.attachments?.get(0)?.kind)
+        assertEquals(AttachmentKind.File, msg.attachments?.get(1)?.kind)
+    }
+
+    @Test
+    fun photoAttachmentUnknownKindCapabilitiesAndRedaction() {
+        val unknownKindWire = """{"id":"e9","ts":"2026-10-20T04:05:00Z","from":"qa","to":[],"kind":"message","text":"","attachmentCount":1,"attachments":[{"index":0,"kind":"audio","name":"clip.wav","bytes":1024}]}"""
+        val decoded = CompanionJson.decodeFromJsonElement<FeedEntry>(CompanionJson.parseToJsonElement(unknownKindWire))
+        val msg = decoded.content as FeedContent.Message
+        assertEquals(AttachmentKind.Unrecognized("audio"), msg.attachments?.single()?.kind)
+        assertEquals(CompanionJson.parseToJsonElement(unknownKindWire), CompanionJson.encodeToJsonElement(decoded))
+
+        assertTrue(listOf("upload", "terminalPasteUploads").canPastePhotos())
+        assertFalse(listOf("upload").canPastePhotos())
+        assertTrue(listOf("post", "upload", "postAttachments").canPostPhotos())
+        assertFalse(listOf("post", "upload").canPostPhotos())
+        assertTrue(listOf("postAttachments").canReadPhotos())
+        assertFalse(listOf("upload").canReadPhotos())
+
+        val uploadStart = UploadStartRequest(id = 1, name = "secret-photo.png", size = 42, mediaType = "image/png", terminalSession = "s1")
+        assertFalse(uploadStart.toString().contains("secret-photo"))
+
+        val plainPost: ClientMessage = ClientMessage.Post(PostRequest(id = 1, mission = "m", to = emptyList(), text = "hi"))
+        assertFalse("uploads" in CompanionJson.encodeToJsonElement(plainPost).jsonObject)
+        assertEquals(setOf("post"), plainPost.requiredDispatchFeatures())
+        assertFalse(plainPost.usesPhotoTimeout)
+
+        val photoPost: ClientMessage = ClientMessage.Post(PostRequest(id = 2, mission = "m", to = emptyList(), text = "", uploads = listOf("u1")))
+        assertTrue("uploads" in CompanionJson.encodeToJsonElement(photoPost).jsonObject)
+        assertEquals(setOf("post", "upload", "postAttachments"), photoPost.requiredDispatchFeatures())
+        assertTrue(photoPost.usesPhotoTimeout)
     }
 
     @Test

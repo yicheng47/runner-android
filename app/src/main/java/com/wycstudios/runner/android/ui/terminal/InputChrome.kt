@@ -1,17 +1,21 @@
 package com.wycstudios.runner.android.ui.terminal
 
 import androidx.annotation.StringRes
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.content.contentReceiver
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -28,6 +32,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.PlatformTextStyle
@@ -36,27 +41,41 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.wycstudios.runner.android.R
+import com.wycstudios.runner.android.services.photos.PhotoInput
 import com.wycstudios.runner.android.terminal.ALT
 import com.wycstudios.runner.android.terminal.CTRL
 import com.wycstudios.runner.android.ui.components.RunnerIcons
+import com.wycstudios.runner.android.ui.components.rememberImageReceiveContentListener
 import com.wycstudios.runner.android.ui.theme.RunnerThemeTokens
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.floor
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun DraftPanel(
-    text: String,
-    enabled: Boolean,
+    textFieldState: TextFieldState,
+    sendEnabled: Boolean,
     showKeyboard: Boolean,
-    onChange: (String) -> Unit,
+    showPhotoButton: Boolean,
+    photosEnabled: Boolean,
+    onAddLibrary: () -> Unit,
+    onAddCamera: () -> Unit,
+    onReceiveImages: (List<PhotoInput>) -> Unit,
     onCancel: () -> Unit,
     onSend: () -> Unit,
 ) {
     val colors = RunnerThemeTokens.colors
     val focus = remember { FocusRequester() }
     val ime = LocalSoftwareKeyboardController.current
+    var photoMenuOpen by remember { mutableStateOf(false) }
+    val imageReceiver = rememberImageReceiveContentListener(
+        enabled = true,
+        onReceiveImages = onReceiveImages,
+    )
+    val textEmpty = textFieldState.text.isEmpty()
+
     BoxWithConstraints(Modifier.fillMaxWidth().background(colors.panel)) {
         LaunchedEffect(showKeyboard) {
             if (showKeyboard) {
@@ -64,38 +83,110 @@ internal fun DraftPanel(
                 ime?.show()
             }
         }
-        val compact = maxHeight < 164.dp
-        val actions: @Composable RowScope.() -> Unit = {
-            Text(stringResource(R.string.common_cancel), color = colors.fg2, fontSize = 14.sp, modifier = Modifier.clickable(onClick = onCancel)
-                .padding(horizontal = if (compact) 12.dp else 0.dp, vertical = 10.dp))
-            if (!compact) Text(stringResource(R.string.terminal_draft_hint), color = colors.fg3, fontSize = 11.sp,
-                lineHeight = 13.sp, modifier = Modifier.weight(1f).padding(horizontal = 9.dp))
-            Button(onClick = onSend, enabled = enabled && text.isNotEmpty(),
-                contentPadding = PaddingValues(horizontal = 18.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.accentInk)) {
-                Text(stringResource(R.string.common_send))
+        val compact = maxHeight < 148.dp
+        val photoAddControl: @Composable () -> Unit = {
+            if (showPhotoButton) {
+                Box {
+                    Box(
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(CircleShape)
+                            .background(colors.accentTint)
+                            .clickable(enabled = photosEnabled, role = Role.Button) { photoMenuOpen = true },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = RunnerIcons.Plus,
+                            contentDescription = stringResource(R.string.photo_add_photos_cd),
+                            modifier = Modifier.size(20.dp),
+                            tint = if (photosEnabled) colors.accent else colors.fg3,
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = photoMenuOpen,
+                        onDismissRequest = { photoMenuOpen = false },
+                        containerColor = colors.panel,
+                        shape = RoundedCornerShape(16.dp),
+                    ) {
+                        DropdownMenuItem(
+                            enabled = photosEnabled,
+                            leadingIcon = { Icon(RunnerIcons.Images, null, tint = colors.fg, modifier = Modifier.size(18.dp)) },
+                            text = { Text(stringResource(R.string.photo_menu_library), color = colors.fg) },
+                            onClick = {
+                                photoMenuOpen = false
+                                onAddLibrary()
+                            },
+                        )
+                        DropdownMenuItem(
+                            enabled = photosEnabled,
+                            leadingIcon = { Icon(RunnerIcons.Camera, null, tint = colors.fg, modifier = Modifier.size(18.dp)) },
+                            text = { Text(stringResource(R.string.photo_menu_camera), color = colors.fg) },
+                            onClick = {
+                                photoMenuOpen = false
+                                onAddCamera()
+                            },
+                        )
+                    }
+                }
             }
         }
-        Column(Modifier.padding(horizontal = 12.dp, vertical = if (compact) 2.dp else 6.dp)) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                BasicTextField(
-                    value = text, onValueChange = onChange, minLines = 2, maxLines = if (compact) 2 else 4,
-                    textStyle = TextStyle(color = colors.fg, fontSize = 15.sp, lineHeight = 20.sp),
-                    cursorBrush = SolidColor(colors.accent),
-                    modifier = Modifier.weight(1f).focusRequester(focus)
-                        .background(colors.raised, RoundedCornerShape(14.dp))
-                        .padding(horizontal = 12.dp, vertical = if (compact) 3.dp else 12.dp),
-                    decorationBox = { inner ->
-                        Box {
-                            if (text.isEmpty()) Text(stringResource(R.string.terminal_draft_label), fontSize = 15.sp, color = colors.fg3)
-                            inner()
+
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = if (compact) 4.dp else 8.dp),
+            verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 6.dp),
+        ) {
+            BasicTextField(
+                state = textFieldState,
+                lineLimits = TextFieldLineLimits.MultiLine(
+                    minHeightInLines = 2,
+                    maxHeightInLines = if (compact) 2 else 4,
+                ),
+                textStyle = TextStyle(color = colors.fg, fontSize = 15.sp, lineHeight = 20.sp),
+                cursorBrush = SolidColor(colors.accent),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .focusRequester(focus)
+                    .contentReceiver(imageReceiver)
+                    .background(colors.raised, RoundedCornerShape(14.dp))
+                    .padding(horizontal = 12.dp, vertical = if (compact) 6.dp else 10.dp),
+                decorator = { inner ->
+                    Box {
+                        if (textEmpty) {
+                            Text(stringResource(R.string.terminal_draft_label), fontSize = 15.sp, color = colors.fg3)
                         }
-                    },
+                        inner()
+                    }
+                },
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth().heightIn(min = 42.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                photoAddControl()
+                Text(
+                    text = stringResource(R.string.common_cancel),
+                    color = colors.fg2,
+                    fontSize = 14.sp,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(role = Role.Button, onClick = onCancel)
+                        .padding(horizontal = 4.dp, vertical = 10.dp),
                 )
-                if (compact) actions()
+                Spacer(Modifier.weight(1f))
+                Button(
+                    onClick = onSend,
+                    enabled = sendEnabled && !textEmpty,
+                    shape = CircleShape,
+                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 8.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.accentButtonBg,
+                        contentColor = colors.accentInk,
+                    ),
+                ) {
+                    Text(stringResource(R.string.common_send), fontWeight = FontWeight.SemiBold)
+                }
             }
-            if (!compact) Row(Modifier.fillMaxWidth().height(48.dp),
-                verticalAlignment = Alignment.CenterVertically, content = actions)
         }
     }
 }
@@ -265,14 +356,21 @@ internal fun KeyBar(
     docked: Boolean,
     mods: Int,
     moreKeys: List<String>?,
+    draftMode: Boolean = false,
+    showAddMenu: Boolean = false,
+    photosEnabled: Boolean = false,
     onKey: (String) -> Unit,
     onDraft: () -> Unit,
+    onAddLibrary: () -> Unit = {},
+    onAddCamera: () -> Unit = {},
+    onLive: () -> Unit = {},
     onKeyboard: () -> Unit,
 ) {
     val colors = RunnerThemeTokens.colors
-    val shape = if (docked) RectangleShape else CircleShape
+    val shape = if (docked && !draftMode) RectangleShape else CircleShape
     var more by remember(moreKeys, enabled) { mutableStateOf(false) }
-    LaunchedEffect(docked) { if (!docked) more = false }
+    var addMenuOpen by remember(enabled, showAddMenu, draftMode) { mutableStateOf(false) }
+    LaunchedEffect(docked, draftMode) { if (!docked && !draftMode) more = false }
     val hasMoreToggle = moreKeys != null
     val visibleKeys = if (more && moreKeys != null) moreKeys else keys
     val itemCount = visibleKeys.size + if (hasMoreToggle) 1 else 0
@@ -288,8 +386,8 @@ internal fun KeyBar(
     Row(
         Modifier
             .fillMaxWidth()
-            .padding(if (docked) 0.dp else 10.dp)
-            .height(if (docked) 44.dp else 50.dp)
+            .padding(if (docked && !draftMode) 0.dp else 10.dp)
+            .height(if (docked && !draftMode) 44.dp else 50.dp)
             .alpha(if (enabled) 1f else .45f)
             .clip(shape)
             .background(colors.panel)
@@ -297,17 +395,72 @@ internal fun KeyBar(
             .padding(horizontal = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        // Draw exact 38 dp circular end buttons directly so M3 IconButton's 48 dp minimum touch target
-        // does not expand the background circle into the adjacent key strip or outer capsule border.
-        Box(
-            modifier = Modifier
-                .size(38.dp)
-                .clip(CircleShape)
-                .background(colors.raised)
-                .clickable(enabled = enabled, role = Role.Button, onClick = onDraft),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(RunnerIcons.Edit, stringResource(R.string.terminal_draft_label), Modifier.size(18.dp), tint = colors.fg)
+        if (!draftMode) {
+            // Draw exact 38 dp circular leading '+' button directly so M3 IconButton's 48 dp touch
+            // target does not expand the background circle into the adjacent key strip or border.
+            Box {
+                Box(
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(CircleShape)
+                        .background(colors.raised)
+                        .clickable(enabled = enabled, role = Role.Button) {
+                            if (showAddMenu) {
+                                addMenuOpen = true
+                            } else {
+                                onDraft()
+                            }
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = RunnerIcons.Plus,
+                        contentDescription = if (showAddMenu) {
+                            stringResource(R.string.photo_add_terminal_cd)
+                        } else {
+                            stringResource(R.string.terminal_draft_label)
+                        },
+                        modifier = Modifier.size(20.dp),
+                        tint = colors.fg,
+                    )
+                }
+                if (showAddMenu) {
+                    DropdownMenu(
+                        expanded = addMenuOpen,
+                        onDismissRequest = { addMenuOpen = false },
+                        containerColor = colors.panel,
+                        shape = RoundedCornerShape(16.dp),
+                    ) {
+                        DropdownMenuItem(
+                            leadingIcon = { Icon(RunnerIcons.SquarePen, null, tint = colors.fg, modifier = Modifier.size(18.dp)) },
+                            text = { Text(stringResource(R.string.photo_menu_write_draft), color = colors.fg) },
+                            onClick = {
+                                addMenuOpen = false
+                                onDraft()
+                            },
+                        )
+                        HorizontalDivider(color = colors.line)
+                        DropdownMenuItem(
+                            enabled = photosEnabled,
+                            leadingIcon = { Icon(RunnerIcons.Images, null, tint = if (photosEnabled) colors.fg else colors.fg3, modifier = Modifier.size(18.dp)) },
+                            text = { Text(stringResource(R.string.photo_menu_library), color = if (photosEnabled) colors.fg else colors.fg3) },
+                            onClick = {
+                                addMenuOpen = false
+                                onAddLibrary()
+                            },
+                        )
+                        DropdownMenuItem(
+                            enabled = photosEnabled,
+                            leadingIcon = { Icon(RunnerIcons.Camera, null, tint = if (photosEnabled) colors.fg else colors.fg3, modifier = Modifier.size(18.dp)) },
+                            text = { Text(stringResource(R.string.photo_menu_camera), color = if (photosEnabled) colors.fg else colors.fg3) },
+                            onClick = {
+                                addMenuOpen = false
+                                onAddCamera()
+                            },
+                        )
+                    }
+                }
+            }
         }
         BoxWithConstraints(Modifier.weight(1f)) {
             val layout = KeyBarStripLayout.resolve(
@@ -407,20 +560,47 @@ internal fun KeyBar(
                 }
             }
         }
-        Box(
-            modifier = Modifier
-                .size(38.dp)
-                .clip(CircleShape)
-                .background(if (docked) colors.raised else colors.accentTint)
-                .clickable(enabled = enabled, role = Role.Button, onClick = onKeyboard),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                RunnerIcons.Keyboard,
-                if (docked) stringResource(R.string.terminal_keyboard_hide) else stringResource(R.string.terminal_keyboard_show),
-                Modifier.size(18.dp),
-                tint = if (docked) colors.fg else colors.accent,
-            )
+        if (draftMode) {
+            val liveCd = stringResource(R.string.terminal_live_button_cd)
+            Box(
+                modifier = Modifier
+                    .height(34.dp)
+                    .clip(CircleShape)
+                    .background(colors.raised)
+                    .border(1.dp, colors.lineStrong, CircleShape)
+                    .clickable(enabled = enabled, role = Role.Button, onClick = onLive)
+                    .semantics { contentDescription = liveCd }
+                    .padding(horizontal = 12.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = stringResource(R.string.terminal_live_button),
+                    color = colors.fg2,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                )
+            }
+        } else {
+            Box(
+                modifier = Modifier
+                    .size(38.dp)
+                    .clip(CircleShape)
+                    .background(if (docked) colors.raised else colors.accentTint)
+                    .clickable(enabled = enabled, role = Role.Button, onClick = onKeyboard),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = if (docked) RunnerIcons.KeyboardOff else RunnerIcons.Keyboard,
+                    contentDescription = if (docked) {
+                        stringResource(R.string.terminal_keyboard_hide)
+                    } else {
+                        stringResource(R.string.terminal_keyboard_show)
+                    },
+                    modifier = Modifier.size(18.dp),
+                    tint = if (docked) colors.fg else colors.accent,
+                )
+            }
         }
     }
 }

@@ -6,4 +6,4 @@ Use the same `<issue>-<slug>.md` as the feature spec. Keep active plans here and
 
 ## Active
 
-None yet.
+- [#17 · Photo transfer, input and Feed previews](17-photo-attachments.md)

@@ -2,14 +2,19 @@ package com.wycstudios.runner.android.terminal.view
 
 import android.content.ClipboardManager
 import android.content.Context
+import android.net.Uri
+import android.os.Bundle
 import android.text.InputType
 import android.text.Selection
 import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
+import android.view.inputmethod.InputContentInfo
 import android.view.inputmethod.InputMethodManager
 import androidx.core.content.getSystemService
+import androidx.core.view.inputmethod.EditorInfoCompat
 import com.wycstudios.runner.android.terminal.ALT
 import com.wycstudios.runner.android.terminal.CTRL
 import com.wycstudios.runner.android.terminal.SHIFT
@@ -108,11 +113,22 @@ internal fun planImeDelete(
 internal fun ClipboardManager.readText(context: Context): String? =
     primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString()
 
+internal val TERMINAL_IMAGE_MIME_TYPES: Array<String> = arrayOf(
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/heif",
+    "image/heic",
+    "image/*",
+)
+
 internal class TerminalInput(
     private val view: View,
     info: EditorInfo,
     private val text: (String, Int) -> Unit,
     private val key: (TerminalKey, Int) -> Unit,
+    private val isPaused: () -> Boolean = { false },
+    private val onCommitImage: ((Uri, () -> Unit) -> Boolean)? = null,
 ) : BaseInputConnection(view, true) {
     private var batchDepth = 0
     private var swallowedDelDown = false
@@ -126,14 +142,19 @@ internal class TerminalInput(
             EditorInfo.IME_FLAG_NO_FULLSCREEN or EditorInfo.IME_ACTION_NONE
         info.initialSelStart = 0
         info.initialSelEnd = 0
+        if (onCommitImage != null) {
+            EditorInfoCompat.setContentMimeTypes(info, TERMINAL_IMAGE_MIME_TYPES)
+        }
     }
 
     override fun beginBatchEdit(): Boolean {
+        if (isPaused()) return false
         batchDepth++
         return super.beginBatchEdit()
     }
 
     override fun endBatchEdit(): Boolean {
+        if (isPaused()) return false
         val result = super.endBatchEdit()
         if (batchDepth > 0) batchDepth--
         if (batchDepth == 0) drainAndSync()
@@ -141,36 +162,42 @@ internal class TerminalInput(
     }
 
     override fun setComposingText(value: CharSequence?, newCursorPosition: Int): Boolean {
+        if (isPaused()) return false
         val result = super.setComposingText(value, newCursorPosition)
         if (batchDepth == 0) drainAndSync()
         return result
     }
 
     override fun setComposingRegion(start: Int, end: Int): Boolean {
+        if (isPaused()) return false
         val result = super.setComposingRegion(start, end)
         if (batchDepth == 0) drainAndSync()
         return result
     }
 
     override fun commitText(value: CharSequence?, newCursorPosition: Int): Boolean {
+        if (isPaused()) return false
         val result = super.commitText(value, newCursorPosition)
         if (batchDepth == 0) drainAndSync()
         return result
     }
 
     override fun finishComposingText(): Boolean {
+        if (isPaused()) return false
         val result = super.finishComposingText()
         if (batchDepth == 0) drainAndSync()
         return result
     }
 
     override fun setSelection(start: Int, end: Int): Boolean {
+        if (isPaused()) return false
         val result = super.setSelection(start, end)
         if (batchDepth == 0) syncSelection()
         return result
     }
 
     override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
+        if (isPaused()) return false
         val buf = editable
         val s = buf?.let { Selection.getSelectionStart(it).coerceIn(0, it.length) } ?: 0
         val e = buf?.let { Selection.getSelectionEnd(it).coerceIn(0, it.length) } ?: 0
@@ -193,6 +220,7 @@ internal class TerminalInput(
     }
 
     override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean {
+        if (isPaused()) return false
         val buf = editable
         val s = buf?.let { Selection.getSelectionStart(it).coerceIn(0, it.length) } ?: 0
         val e = buf?.let { Selection.getSelectionEnd(it).coerceIn(0, it.length) } ?: 0
@@ -217,12 +245,36 @@ internal class TerminalInput(
     }
 
     override fun performEditorAction(actionCode: Int): Boolean {
+        if (isPaused()) return true
         flushComposing()
         key(TerminalKey.Enter, 0)
         return true
     }
 
+    override fun commitContent(inputContentInfo: InputContentInfo, flags: Int, opts: Bundle?): Boolean {
+        if (isPaused()) return false
+        val handler = onCommitImage ?: return false
+        val desc = inputContentInfo.description
+        val hasImage = (0 until desc.mimeTypeCount).any { idx ->
+            desc.getMimeType(idx).startsWith("image/", ignoreCase = true)
+        }
+        if (!hasImage) return false
+        val needsGrant = (flags and InputConnection.INPUT_CONTENT_GRANT_READ_URI_PERMISSION) != 0
+        if (needsGrant) {
+            runCatching { inputContentInfo.requestPermission() }.onFailure { return false }
+        }
+        val release = {
+            if (needsGrant) {
+                runCatching { inputContentInfo.releasePermission() }
+            }
+        }
+        val accepted = runCatching { handler(inputContentInfo.contentUri, release) }.getOrDefault(false)
+        if (!accepted) release()
+        return accepted
+    }
+
     override fun sendKeyEvent(event: KeyEvent): Boolean {
+        if (isPaused()) return true
         if (event.keyCode == KeyEvent.KEYCODE_DEL) {
             if (event.action == KeyEvent.ACTION_DOWN) {
                 if (hasComposingText) {
@@ -242,6 +294,11 @@ internal class TerminalInput(
     }
 
     override fun closeConnection() {
+        clearComposing()
+        super.closeConnection()
+    }
+
+    fun clearComposing() {
         val buf = editable
         if (buf != null) {
             removeComposingSpans(buf)
@@ -250,10 +307,11 @@ internal class TerminalInput(
         }
         batchDepth = 0
         swallowedDelDown = false
-        super.closeConnection()
+        syncSelection()
     }
 
     fun flushComposing() {
+        if (isPaused()) return
         val buf = editable ?: return
         if (buf.isEmpty()) return
         batchDepth = 0

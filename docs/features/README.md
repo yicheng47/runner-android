@@ -6,6 +6,6 @@ A feature is filed as a GitHub issue with the `feature` skill, and its spec is w
 
 ## Active
 
-None yet.
+- [#17 · Photos in terminals and Mission Feed](17-photo-attachments.md)
 
 Shipped feature decisions live in [`docs/arch/arch.md`](../arch/arch.md), and historical QA evidence stays in [`docs/tests/runs/`](../tests/runs/).

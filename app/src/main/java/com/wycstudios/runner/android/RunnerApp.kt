@@ -16,6 +16,7 @@ import com.wycstudios.runner.android.services.keepalive.NotificationDispatcher
 import com.wycstudios.runner.android.services.keystore.AndroidKeystoreSecretStore
 import com.wycstudios.runner.android.services.keystore.LocalComputerStore
 import com.wycstudios.runner.android.services.keystore.SecretStore
+import com.wycstudios.runner.android.services.photos.PhotoTempStorage
 import com.wycstudios.runner.android.services.telemetry.OkHttpTelemetryHttpClient
 import com.wycstudios.runner.android.services.telemetry.TelemetryArch
 import com.wycstudios.runner.android.services.telemetry.TelemetryBuild
@@ -82,6 +83,9 @@ class RunnerApp : Application() {
         NotificationChannels.ensureCreated(this)
 
         val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        appScope.launch(Dispatchers.IO) {
+            PhotoTempStorage.cleanAllTempFiles(this@RunnerApp)
+        }
         val dataDir = File(filesDir, "runner")
         val secretStore = AndroidKeystoreSecretStore(this)
         val localComputerStore = LocalComputerStore(
@@ -107,6 +111,7 @@ class RunnerApp : Application() {
             ioDispatcher = Dispatchers.IO,
             onHostActivity = { keepAliveRef?.touchActivity() },
             canAutoReconnect = { keepAliveRef?.allowForegroundAutoReconnect ?: true },
+            photoPayloadStore = { bytes -> PhotoTempStorage.storePayload(this, bytes) },
         )
         val router = AppRouter(
             hasPairedComputers = localComputerStore.current.computers.isNotEmpty(),
