@@ -363,7 +363,6 @@ class HostStore(
                 sessionAttachGenerations.remove(id)
                 sessionAttachmentTokens.remove(id)
                 terminalControlStates.remove(id)
-                resumedSessionsOnActiveConn.remove(id)
             }
             synchronized(viewportDebounceJobs) { viewportDebounceJobs.remove(id)?.cancel() }
             _terminals.update { map ->
@@ -1137,7 +1136,13 @@ class HostStore(
         val client = boundClient ?: return Result.failure(IllegalStateException("Host is not connected."))
         return client.request { id ->
             ClientMessage.Action(ActionRequest.Stop(id = id, session = sessionId))
-        }.map { }
+        }.map { }.also { res ->
+            if (res.isSuccess && boundClient === client) {
+                synchronized(subscriptionLock) {
+                    resumedSessionsOnActiveConn.remove(sessionId)
+                }
+            }
+        }
     }
 
     suspend fun resumeSession(sessionId: String, cols: Int = 80, rows: Int = 24): Result<Unit> {
@@ -1151,6 +1156,14 @@ class HostStore(
         val known = _overview.value?.sessions?.get(sessionId)
         if (known != null && !known.canResumeConversation()) {
             return Result.failure(IllegalStateException("Session is not resumable."))
+        }
+        val alreadyLive = synchronized(subscriptionLock) {
+            if (sessionId in unavailableSessionRecords) return@synchronized false
+            if (_terminals.value[sessionId]?.closedReason != null) return@synchronized false
+            sessionId in resumedSessionsOnActiveConn || (known != null && !known.hasNoLiveTerminal())
+        }
+        if (alreadyLive) {
+            return Result.success(Unit)
         }
         val job = synchronized(resumeLock) {
             val existing = inFlightResumes[sessionId]
@@ -1206,11 +1219,30 @@ class HostStore(
                 true
             }
             if (!stillCurrent) return
+            // Promote stale non-live overview state immediately so Terminal, Sessions, and reopen agree even if overview refresh fails.
+            val currentOverview = _overview.value
+            val existingSession = currentOverview?.sessions?.get(sessionId)
+            if (existingSession != null && existingSession.hasNoLiveTerminal()) {
+                val resumedSession = existingSession.copy(
+                    status = existingSession.status.copy(
+                        status = Status.Idle,
+                        reason = null,
+                        interruptedSince = null,
+                    ),
+                )
+                _overview.value = currentOverview.copy(
+                    sessions = currentOverview.sessions + (sessionId to resumedSession),
+                )
+            }
             _terminals.update { map ->
                 val cur = map[sessionId] ?: return@update map
                 if (cur.closedReason == null) map else map + (sessionId to cur.copy(closedReason = null))
             }
         }
+    }
+
+    internal fun isResumedOnActiveConnection(sessionId: String): Boolean = synchronized(subscriptionLock) {
+        sessionId in resumedSessionsOnActiveConn
     }
 
     internal fun canAttachTerminal(sessionId: String): Boolean = synchronized(subscriptionLock) {
@@ -1681,7 +1713,6 @@ class HostStore(
                 retiredTerminalSessions.add(sessionId)
                 sessionAttachGenerations.remove(sessionId)
                 sessionAttachmentTokens.remove(sessionId)
-                resumedSessionsOnActiveConn.remove(sessionId)
                 val deferred = if (client != null) {
                     pendingDetachAcks[sessionId] = (pendingDetachAcks[sessionId] ?: 0) + 1
                     client.enqueueRequest { id -> ClientMessage.Detach(SessionRequest(id, sessionId)) }

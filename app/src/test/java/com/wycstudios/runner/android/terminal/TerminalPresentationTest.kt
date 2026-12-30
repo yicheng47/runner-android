@@ -172,5 +172,23 @@ class TerminalPresentationTest {
             TerminalRunAction.None,
             endedShell.runAction(TerminalOverlay.Ended, sessionPresent = true, attached = true),
         )
+
+        // Unrecognized future session kinds must never coerce to resumable Chat even with absent or true resumable flag.
+        for (resumable in listOf(null, true, false)) {
+            val unknownKind = project(SessionKind.Unrecognized("notebook"), Status.Error, resumable = resumable)
+            assertFalse(unknownKind.canResume)
+            assertFalse(unknownKind.canToggleRunning)
+            assertEquals(TerminalOverlay.Ended, unknownKind.overlay(null))
+            assertEquals(TerminalOverlay.Ended, unknownKind.overlay(null, attached = true))
+            assertEquals(TerminalRunAction.None, unknownKind.runAction(TerminalOverlay.Ended, sessionPresent = true))
+        }
+
+        // Legacy absent resumable flag still permits Resume for raw Chat and Agent kinds.
+        for (kind in listOf(SessionKind.Chat, SessionKind.Agent)) {
+            val legacy = project(kind, Status.Error, resumable = null)
+            assertTrue(legacy.canResume)
+            assertEquals(TerminalOverlay.Stopped, legacy.overlay(null))
+            assertEquals(TerminalRunAction.Resume, legacy.runAction(TerminalOverlay.Stopped, sessionPresent = true))
+        }
     }
 }

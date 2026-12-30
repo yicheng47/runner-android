@@ -163,13 +163,27 @@ internal fun TerminalScreen(
             unavailableSessions = unavailableSessions,
         )
     }
+    val currentMenuLive = remember(id, session, state?.closedReason, state?.attached, unavailableSessions) {
+        session != null && isTerminalLiveForActions(
+            sessionId = id,
+            session = session,
+            closedReason = state?.closedReason,
+            attached = state?.attached == true,
+            unavailableSessions = unavailableSessions,
+        )
+    }
     val currentMenuRunAction = remember(menuActions) {
         menuActions.firstOrNull { it == TerminalMenuAction.Stop || it == TerminalMenuAction.Resume }
     }
 
-    LaunchedEffect(menuPin, id, online, menuActions, currentMenuRunAction) {
+    LaunchedEffect(menuPin, id, online, menuActions, currentMenuRunAction, currentMenuLive) {
         val opened = menuPin ?: return@LaunchedEffect
-        if (!online || menuActions.isEmpty() || opened.sessionId != id || opened.runAction != currentMenuRunAction) {
+        if (!online ||
+            menuActions.isEmpty() ||
+            opened.sessionId != id ||
+            opened.runAction != currentMenuRunAction ||
+            opened.isLive != currentMenuLive
+        ) {
             menuPin = null
         }
     }
@@ -345,7 +359,7 @@ internal fun TerminalScreen(
             }
             Box {
                 IconButton(
-                    onClick = { menuPin = TerminalMenuPin(id, currentMenuRunAction) },
+                    onClick = { menuPin = TerminalMenuPin(id, currentMenuRunAction, currentMenuLive) },
                     enabled = menuActions.isNotEmpty() && !busy,
                 ) {
                     Icon(
@@ -361,15 +375,51 @@ internal fun TerminalScreen(
                             TerminalMenuAction.TakeControl -> DropdownMenuItem(
                                 text = { Text(stringResource(R.string.terminal_take_control)) },
                                 enabled = online && !busy,
-                                onClick = { menuPin = null; action { controller.takeControl() } },
+                                onClick = {
+                                    val activePin = menuPin ?: return@DropdownMenuItem
+                                    menuPin = null
+                                    val liveOnline = host.connectionState.value is HostConnectionState.Connected
+                                    val liveOverview = host.overview.value
+                                    val liveState = host.terminals.value[id]
+                                    val liveUnavailable = host.unavailableSessions.value
+                                    val pinValid = liveOnline && activePin.sessionId == id && (
+                                        liveOverview == null || isTerminalMenuPinValid(
+                                            pin = activePin,
+                                            sessionId = id,
+                                            overview = liveOverview,
+                                            features = features,
+                                            online = true,
+                                            closedReason = liveState?.closedReason,
+                                            attached = liveState?.attached == true,
+                                            unavailableSessions = liveUnavailable,
+                                        )
+                                    )
+                                    if (pinValid) {
+                                        action { controller.takeControl() }
+                                    }
+                                },
                             )
                             TerminalMenuAction.Rename -> DropdownMenuItem(
                                 text = { Text(stringResource(R.string.common_rename)) },
                                 enabled = online && session != null && !busy,
                                 onClick = {
+                                    val activePin = menuPin ?: return@DropdownMenuItem
                                     menuPin = null
+                                    val liveOnline = host.connectionState.value is HostConnectionState.Connected
                                     val liveOverview = host.overview.value
-                                    if (online && "rename" in features && liveOverview?.sessions?.get(id) != null) {
+                                    val liveState = host.terminals.value[id]
+                                    val liveUnavailable = host.unavailableSessions.value
+                                    if ("rename" in features && isTerminalMenuPinValid(
+                                            pin = activePin,
+                                            sessionId = id,
+                                            overview = liveOverview,
+                                            features = features,
+                                            online = liveOnline,
+                                            closedReason = liveState?.closedReason,
+                                            attached = liveState?.attached == true,
+                                            unavailableSessions = liveUnavailable,
+                                        )
+                                    ) {
                                         val liveTab = resolveOwningTerminalTab(liveOverview, id, destination.tabId)
                                         rename = PinnedTerminalRename(
                                             target = resolveTerminalRenameTarget(id, liveTab),
@@ -382,17 +432,20 @@ internal fun TerminalScreen(
                                 text = { Text(stringResource(R.string.common_stop)) },
                                 enabled = online && session != null && !busy,
                                 onClick = {
+                                    val activePin = menuPin ?: return@DropdownMenuItem
                                     menuPin = null
+                                    val liveOnline = host.connectionState.value is HostConnectionState.Connected
                                     val liveState = host.terminals.value[id]
                                     if (canDispatchTerminalRunAction(
                                             action = TerminalMenuAction.Stop,
                                             sessionId = id,
                                             overview = host.overview.value,
                                             features = features,
-                                            online = online,
+                                            online = liveOnline,
                                             closedReason = liveState?.closedReason,
                                             attached = liveState?.attached == true,
                                             unavailableSessions = host.unavailableSessions.value,
+                                            menuPin = activePin,
                                         )
                                     ) {
                                         action { host.stopSession(id) }
@@ -403,17 +456,20 @@ internal fun TerminalScreen(
                                 text = { Text(stringResource(R.string.common_resume)) },
                                 enabled = online && session != null && !busy,
                                 onClick = {
+                                    val activePin = menuPin ?: return@DropdownMenuItem
                                     menuPin = null
+                                    val liveOnline = host.connectionState.value is HostConnectionState.Connected
                                     val liveState = host.terminals.value[id]
                                     if (canDispatchTerminalRunAction(
                                             action = TerminalMenuAction.Resume,
                                             sessionId = id,
                                             overview = host.overview.value,
                                             features = features,
-                                            online = online,
+                                            online = liveOnline,
                                             closedReason = liveState?.closedReason,
                                             attached = liveState?.attached == true,
                                             unavailableSessions = host.unavailableSessions.value,
+                                            menuPin = activePin,
                                         )
                                     ) {
                                         action { controller.resume() }
@@ -424,7 +480,9 @@ internal fun TerminalScreen(
                                 text = { Text(stringResource(R.string.common_archive), color = colors.danger) },
                                 enabled = online && session != null && !busy,
                                 onClick = {
+                                    val activePin = menuPin ?: return@DropdownMenuItem
                                     menuPin = null
+                                    val liveOnline = host.connectionState.value is HostConnectionState.Connected
                                     val liveOverview = host.overview.value
                                     val liveTab = resolveOwningTerminalTab(liveOverview, id, destination.tabId)
                                     val liveState = host.terminals.value[id]
@@ -436,10 +494,12 @@ internal fun TerminalScreen(
                                             tab = liveTab,
                                             overview = liveOverview,
                                             features = features,
-                                            online = online,
+                                            online = liveOnline,
                                             fallbackTitle = presentation.title,
                                             closedReason = liveState?.closedReason,
+                                            attached = liveState?.attached == true,
                                             unavailableSessions = host.unavailableSessions.value,
+                                            menuPin = activePin,
                                         )
                                     ) {
                                         TerminalArchiveDecision.Ignore -> Unit
@@ -457,7 +517,9 @@ internal fun TerminalScreen(
                                 text = { Text(stringResource(R.string.sessions_action_close_terminal), color = colors.danger) },
                                 enabled = online && session != null && !busy,
                                 onClick = {
+                                    val activePin = menuPin ?: return@DropdownMenuItem
                                     menuPin = null
+                                    val liveOnline = host.connectionState.value is HostConnectionState.Connected
                                     val liveOverview = host.overview.value
                                     val liveTab = resolveOwningTerminalTab(liveOverview, id, destination.tabId)
                                     val liveState = host.terminals.value[id]
@@ -468,10 +530,12 @@ internal fun TerminalScreen(
                                         tab = liveTab,
                                         overview = liveOverview,
                                         features = features,
-                                        online = online,
+                                        online = liveOnline,
                                         fallbackTitle = presentation.title,
                                         closedReason = liveState?.closedReason,
+                                        attached = liveState?.attached == true,
                                         unavailableSessions = host.unavailableSessions.value,
+                                        menuPin = activePin,
                                     )
                                 },
                             )

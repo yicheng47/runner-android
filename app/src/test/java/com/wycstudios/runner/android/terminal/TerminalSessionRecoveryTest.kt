@@ -36,16 +36,22 @@ import com.wycstudios.runner.android.services.keystore.PairedHostKeys
 import com.wycstudios.runner.android.stores.HostStore
 import com.wycstudios.runner.android.stores.TerminalUnavailableKind
 import com.wycstudios.runner.android.testsupport.FakeRunnerHost
+import com.wycstudios.runner.android.ui.sessions.ActionConfirmation
 import com.wycstudios.runner.android.ui.sessions.SessionListItem
 import com.wycstudios.runner.android.ui.sessions.SessionRowAction
 import com.wycstudios.runner.android.ui.sessions.SessionRowActions
 import com.wycstudios.runner.android.ui.sessions.ValidatedWireAction
+import com.wycstudios.runner.android.ui.terminal.TerminalArchiveDecision
 import com.wycstudios.runner.android.ui.terminal.TerminalBannerAction
+import com.wycstudios.runner.android.ui.terminal.TerminalMenuAction
 import com.wycstudios.runner.android.ui.terminal.TerminalOverlay
 import com.wycstudios.runner.android.ui.terminal.TerminalPresentation
 import com.wycstudios.runner.android.ui.terminal.TerminalRunAction
 import com.wycstudios.runner.android.ui.terminal.bannerAction
+import com.wycstudios.runner.android.ui.terminal.canDispatchTerminalRunAction
 import com.wycstudios.runner.android.ui.terminal.overlay
+import com.wycstudios.runner.android.ui.terminal.resolveTerminalArchiveDecision
+import com.wycstudios.runner.android.ui.terminal.resolveTerminalMenuActions
 import com.wycstudios.runner.android.ui.terminal.runAction
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -1479,6 +1485,315 @@ class TerminalSessionRecoveryTest {
             staleRestoreRelease.complete(Unit)
             delay(60)
             assertNull("Stale restore error must not clobber replacement controller", ctrl2.error.value)
+        } finally {
+            store.retire()
+            client.disconnect()
+            client.close()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun successfulResumeWithFailedOverviewStaysLiveAcrossArchiveGuardSecondResumeSessionsAndReopen(): Unit = runBlocking {
+        val scope = testScope()
+        val liveSessions = mutableSetOf<String>()
+        val crashedOverview = overviewWith(
+            "s-chat" to Session(
+                kind = SessionKind.Chat,
+                title = "Resumed chat",
+                runtime = "codex",
+                status = SessionStatus(status = Status.Error, unread = false),
+                resumable = true,
+            ),
+        )
+        lateinit var host: FakeRunnerHost
+        host = FakeRunnerHost(
+            onClientMessage = { msg, reply ->
+                when (msg) {
+                    is ClientMessage.Overview -> reply(
+                        HostMessage.Error(ErrorMessage(id = msg.request.id, code = ErrorCode.Failed, message = "Overview unavailable")),
+                    )
+                    is ClientMessage.Action -> when (val action = msg.request) {
+                        is ActionRequest.Resume -> {
+                            liveSessions.add(action.session)
+                            reply(
+                                HostMessage.Result(
+                                    ResultMessage(action.id, CompanionJson.parseToJsonElement("""{"session":"${action.session}"}""")),
+                                ),
+                            )
+                        }
+                        else -> reply(HostMessage.Result(ResultMessage(action.id, JsonNull)))
+                    }
+                    is ClientMessage.Attach -> if (msg.request.session in liveSessions) {
+                        reply(
+                            HostMessage.Result(
+                                ResultMessage(msg.request.id, CompanionJson.parseToJsonElement("""{"resumed":false}""")),
+                            ),
+                        )
+                    } else {
+                        reply(
+                            HostMessage.Error(
+                                ErrorMessage(id = msg.request.id, code = ErrorCode.NotRunning, message = "The session has no live terminal."),
+                            ),
+                        )
+                    }
+                    else -> msg.requestId()?.let { id -> reply(HostMessage.Result(ResultMessage(id, JsonNull))) }
+                }
+            },
+        )
+        val (client, store) = connectHarness(scope, host)
+        val allFeatures = setOf("rename", "pin", "move", "stop", "resume", "archive", "close")
+        try {
+            val routes = listOf(RouteTarget.Direct(RouteKind.Lan, DirectEndpoint("192.168.1.42", 41920)))
+            client.connect(routes, pairKeysFor(host)).getOrThrow()
+            waitUntil { store.connectionState.value is HostConnectionState.Connected }
+            val server = host.activeServerSessions.single()
+            server.sendMessage(HostMessage.OverviewPush(crashedOverview))
+            waitUntil { store.overview.value?.sessions?.get("s-chat")?.status?.status == Status.Error }
+
+            val ctrl1 = store.openTerminal("s-chat")
+            ctrl1.viewport(Grid(44, 28, 9, 18))
+            assertTrue(ctrl1.resume().isSuccess)
+            waitUntil { store.terminals.value["s-chat"]?.attached == true }
+            // Subsequent overview refresh fails without any StatusPush.
+            assertTrue(store.refreshOverview().isFailure)
+            assertTrue(store.unavailableSessions.value.isEmpty())
+
+            // Terminal actions treat the resumed chat as live: Stop (not Resume), running Archive warning, zero duplicate Resume.
+            val termState = store.terminals.value["s-chat"]!!
+            assertEquals(
+                listOf(TerminalMenuAction.Rename, TerminalMenuAction.Stop, TerminalMenuAction.ArchiveChat),
+                resolveTerminalMenuActions(
+                    sessionId = "s-chat",
+                    overview = store.overview.value,
+                    features = allFeatures,
+                    online = true,
+                    readOnly = false,
+                    overlay = null,
+                    closedReason = termState.closedReason,
+                    attached = termState.attached,
+                    unavailableSessions = store.unavailableSessions.value,
+                ),
+            )
+            assertFalse(
+                canDispatchTerminalRunAction(
+                    TerminalMenuAction.Resume,
+                    "s-chat",
+                    store.overview.value,
+                    allFeatures,
+                    online = true,
+                    closedReason = termState.closedReason,
+                    attached = termState.attached,
+                    unavailableSessions = store.unavailableSessions.value,
+                ),
+            )
+            val archiveDecision = resolveTerminalArchiveDecision(
+                sessionId = "s-chat",
+                hostFingerprint = store.fingerprint,
+                hostName = "Mac Studio",
+                tab = store.overview.value?.tabs?.firstOrNull { it.id == "tab-s-chat" },
+                overview = store.overview.value,
+                features = allFeatures,
+                online = true,
+                fallbackTitle = "Resumed chat",
+                closedReason = termState.closedReason,
+                attached = termState.attached,
+                unavailableSessions = store.unavailableSessions.value,
+            )
+            assertTrue(
+                "Resumed live chat must require running-chat Archive confirmation even when refresh fails",
+                archiveDecision is TerminalArchiveDecision.Confirm && !archiveDecision.confirmation.isStopped,
+            )
+            assertTrue(ctrl1.resume().isSuccess)
+            assertTrue(store.resumeSession("s-chat").isSuccess)
+            assertEquals(
+                1,
+                host.receivedClientMessages.count { it is ClientMessage.Action && it.request is ActionRequest.Resume },
+            )
+
+            // Navigating back to Sessions keeps the resumed chat live: Stop (not Resume) and running Archive warning.
+            store.releaseTerminal("s-chat")
+            val row = SessionRowActions.resolveLiveItem(
+                "tab:tab-s-chat",
+                store.overview.value,
+                store.unavailableSessions.value,
+            ) as SessionListItem.TabRow
+            assertFalse(row.isStoppedForAction)
+            assertEquals(
+                listOf(
+                    SessionRowAction.Rename,
+                    SessionRowAction.Pin,
+                    SessionRowAction.MoveToProject,
+                    SessionRowAction.Stop,
+                    SessionRowAction.ArchiveChat,
+                ),
+                SessionRowActions.resolveActions(
+                    item = row,
+                    overview = store.overview.value,
+                    features = allFeatures,
+                    online = true,
+                    unavailableSessions = store.unavailableSessions.value,
+                ),
+            )
+            val sessionsArchiveConfirm = SessionRowActions.buildConfirmation(
+                item = row,
+                action = SessionRowAction.ArchiveChat,
+                hostFingerprint = store.fingerprint,
+                hostName = "Mac Studio",
+                overview = store.overview.value,
+                features = allFeatures,
+                online = true,
+                unavailableSessions = store.unavailableSessions.value,
+            ) as? ActionConfirmation.ArchiveChat
+            assertNotNull(sessionsArchiveConfirm)
+            assertFalse(sessionsArchiveConfirm!!.isStopped)
+            assertNull(
+                SessionRowActions.validateDirectAction(
+                    pinned = SessionRowActions.pinTarget(store.fingerprint, row),
+                    action = SessionRowAction.Resume,
+                    activeHostFingerprint = store.fingerprint,
+                    overview = store.overview.value,
+                    features = allFeatures,
+                    online = true,
+                    unavailableSessions = store.unavailableSessions.value,
+                ),
+            )
+
+            // Reopening the terminal on the same connection attaches cleanly without sending a second Resume.
+            assertTrue(store.canAttachTerminal("s-chat"))
+            val ctrl2 = store.openTerminal("s-chat")
+            ctrl2.viewport(Grid(44, 28, 9, 18))
+            ctrl2.attach()
+            waitUntil { store.terminals.value["s-chat"]?.attached == true }
+            assertEquals(2, host.receivedClientMessages.count { it is ClientMessage.Attach && it.request.session == "s-chat" })
+            assertTrue(ctrl2.resume().isSuccess)
+            assertEquals(
+                1,
+                host.receivedClientMessages.count { it is ClientMessage.Action && it.request is ActionRequest.Resume },
+            )
+
+            // Newer host evidence (StatusPush(Error)) cleanly reverts live authority back to Error / Resume.
+            liveSessions.remove("s-chat")
+            server.sendMessage(HostMessage.Status(StatusPush("s-chat", SessionStatus(status = Status.Error, unread = false))))
+            waitUntil {
+                store.overview.value?.sessions?.get("s-chat")?.status?.status == Status.Error &&
+                    store.terminals.value["s-chat"]?.attached == false &&
+                    !store.canAttachTerminal("s-chat")
+            }
+            val exitedRow = SessionRowActions.resolveLiveItem(
+                "tab:tab-s-chat",
+                store.overview.value,
+                store.unavailableSessions.value,
+            ) as SessionListItem.TabRow
+            assertTrue(exitedRow.isStoppedForAction)
+        } finally {
+            store.retire()
+            client.disconnect()
+            client.close()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun unrecognizedSessionKindErrorRendersEndedCardAndBlocksResumeRequests(): Unit = runBlocking {
+        val scope = testScope()
+        val liveSessions = mutableSetOf<String>()
+        val initialOverview = overviewWith(
+            "s-notebook-null" to Session(
+                kind = SessionKind.Unrecognized("notebook"),
+                title = "Notebook null",
+                status = SessionStatus(status = Status.Error, unread = false),
+                resumable = null,
+            ),
+            "s-notebook-true" to Session(
+                kind = SessionKind.Unrecognized("notebook"),
+                title = "Notebook true",
+                status = SessionStatus(status = Status.Error, unread = false),
+                resumable = true,
+            ),
+            "s-legacy-chat" to Session(
+                kind = SessionKind.Chat,
+                title = "Legacy chat",
+                status = SessionStatus(status = Status.Error, unread = false),
+                resumable = null,
+            ),
+        )
+        lateinit var host: FakeRunnerHost
+        host = FakeRunnerHost(
+            onClientMessage = { msg, reply ->
+                when (msg) {
+                    is ClientMessage.Action -> when (val action = msg.request) {
+                        is ActionRequest.Resume -> {
+                            liveSessions.add(action.session)
+                            reply(
+                                HostMessage.Result(
+                                    ResultMessage(action.id, CompanionJson.parseToJsonElement("""{"session":"${action.session}"}""")),
+                                ),
+                            )
+                        }
+                        else -> reply(HostMessage.Result(ResultMessage(action.id, JsonNull)))
+                    }
+                    is ClientMessage.Attach -> if (msg.request.session in liveSessions) {
+                        reply(
+                            HostMessage.Result(
+                                ResultMessage(msg.request.id, CompanionJson.parseToJsonElement("""{"resumed":false}""")),
+                            ),
+                        )
+                    } else {
+                        reply(
+                            HostMessage.Error(
+                                ErrorMessage(id = msg.request.id, code = ErrorCode.NotRunning, message = "The session has no live terminal."),
+                            ),
+                        )
+                    }
+                    else -> msg.requestId()?.let { id -> reply(HostMessage.Result(ResultMessage(id, JsonNull))) }
+                }
+            },
+        )
+        val (client, store) = connectHarness(scope, host)
+        try {
+            val routes = listOf(RouteTarget.Direct(RouteKind.Lan, DirectEndpoint("192.168.1.42", 41920)))
+            client.connect(routes, pairKeysFor(host)).getOrThrow()
+            waitUntil { store.connectionState.value is HostConnectionState.Connected }
+            host.activeServerSessions.single().sendMessage(HostMessage.OverviewPush(initialOverview))
+            waitUntil { store.overview.value?.sessions?.containsKey("s-notebook-null") == true }
+
+            for (sid in listOf("s-notebook-null", "s-notebook-true")) {
+                val ctrl = store.openTerminal(sid)
+                ctrl.viewport(Grid(44, 28, 9, 18))
+                val pres = TerminalPresentation.project(true, sid, store.overview.value?.sessions?.get(sid), null)
+                assertFalse(pres.canResume)
+                assertEquals(TerminalOverlay.Ended, pres.overlay(store.terminals.value[sid]?.closedReason))
+                assertTrue(ctrl.resume().isFailure)
+                assertTrue(store.resumeSession(sid).isFailure)
+                ctrl.attach()
+            }
+            delay(50)
+            assertEquals(
+                0,
+                host.receivedClientMessages.count {
+                    it is ClientMessage.Action && it.request is ActionRequest.Resume && it.request.session.startsWith("s-notebook")
+                },
+            )
+            assertEquals(
+                0,
+                host.receivedClientMessages.count { it is ClientMessage.Attach && it.request.session.startsWith("s-notebook") },
+            )
+
+            // Legacy Chat with absent resumable flag still recovers cleanly.
+            val legacyCtrl = store.openTerminal("s-legacy-chat")
+            legacyCtrl.viewport(Grid(44, 28, 9, 18))
+            val legacyPres = TerminalPresentation.project(true, "s-legacy-chat", store.overview.value?.sessions?.get("s-legacy-chat"), null)
+            assertTrue(legacyPres.canResume)
+            assertEquals(TerminalOverlay.Stopped, legacyPres.overlay(store.terminals.value["s-legacy-chat"]?.closedReason))
+            assertTrue(legacyCtrl.resume().isSuccess)
+            waitUntil { store.terminals.value["s-legacy-chat"]?.attached == true }
+            assertEquals(
+                1,
+                host.receivedClientMessages.count {
+                    it is ClientMessage.Action && it.request is ActionRequest.Resume && it.request.session == "s-legacy-chat"
+                },
+            )
         } finally {
             store.retire()
             client.disconnect()

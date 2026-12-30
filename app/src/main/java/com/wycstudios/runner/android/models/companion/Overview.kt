@@ -460,7 +460,8 @@ data class Session(
 
     fun hasOpenError(): Boolean = status.status.effective() == Status.Error && !status.errorAcknowledged
 
-    fun canResumeConversation(): Boolean = kind.effective() != SessionKind.Shell && resumable != false
+    fun canResumeConversation(): Boolean =
+        (kind == SessionKind.Chat || kind == SessionKind.Agent) && resumable != false
 }
 
 internal object SessionSerializer : KSerializer<Session> {

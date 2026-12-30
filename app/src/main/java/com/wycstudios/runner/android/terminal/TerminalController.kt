@@ -221,7 +221,12 @@ internal class TerminalController(
         if (known != null && !known.canResumeConversation()) {
             return Result.failure(IllegalStateException("Session is not resumable."))
         }
-        if (known != null && !known.hasNoLiveTerminal() && state?.closedReason == null && unavailable == null) {
+        val alreadyLive = state?.closedReason == null &&
+            unavailable == null &&
+            ((known != null && !known.hasNoLiveTerminal()) ||
+                store.isResumedOnActiveConnection(session) ||
+                state?.attached == true)
+        if (alreadyLive) {
             if (!requested && state?.attached != true) {
                 attach()
             }
