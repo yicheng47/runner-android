@@ -265,10 +265,21 @@ class SessionsProjectionTest {
 
         val proj = SessionsProjector.projectProjects(ov)
         val tabRow = proj.recents.first { it is SessionListItem.TabRow } as SessionListItem.TabRow
-        // Tab-wide badge reflects working pane B, while action target (primary pane A) is Stopped -> Resume.
+        // Split tab reflects worst tab-wide badge visually, and never infers a primary pane for row actions.
         assertEquals(Status.Working, tabRow.status)
         assertEquals(Status.Stopped, tabRow.primarySessionStatus)
-        assertTrue(tabRow.isStoppedForAction)
+        assertTrue(tabRow.isSplit)
+        assertEquals(null, tabRow.singleSessionId)
+        assertFalse(tabRow.isStoppedForAction)
+        assertEquals(
+            listOf(SessionRowAction.Rename, SessionRowAction.Pin, SessionRowAction.MoveToProject),
+            SessionRowActions.resolveActions(
+                item = tabRow,
+                overview = ov,
+                features = setOf("rename", "pin", "move", "stop", "resume", "archive", "close"),
+                online = true,
+            ),
+        )
 
         val missionRow = proj.recents.first { it is SessionListItem.MissionRow } as SessionListItem.MissionRow
         // Stopped mission with Failed phase renders Error visually, yet action state is stopped -> Resume.

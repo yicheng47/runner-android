@@ -1,0 +1,42 @@
+# #37 Archive chats and close shells on Runner Phone
+
+## December 29–30, 2026 · Reviewed candidate 6fca941
+
+| Item | Identity |
+| --- | --- |
+| Branch and base | `fix/37-archive-close` at base `da2a2dc0fcebd2357def2b15865bfc711ccfe913` |
+| Reviewed revision | `6fca94151d5f0b13a11a47e4595bc032200a3ded`, clean product worktree at handoff |
+| Candidate diff | SHA-256 `011a682cd74ae26c1b878f95c13b903dd13088f0635ed890dc21225dc0e1f2b5` from the base-to-candidate Git diff |
+| Installed Debug APK | `make emu DEVICE=emulator-5580`. The pre-build, post-build and installed APK hashes matched `733db8a1ad2ea47e5aa8348e6de38e565eb61d0ec20989b7f4622716163bd339`. |
+| Android | Disposable Compact `runner_phone`, Pixel 9 portrait, Android 17 API 37, ARM64, 16,384-byte pages, 1080 × 2424 px at 420 dpi |
+| Host and route | Runner 0.23.0 (dev) on macOS ARM64, isolated development socket under the operator-held desktop lock. The disposable Android grant showed an active direct LAN route on the host. |
+| Fixtures | Fresh chats, shells, two projects, a single-worker mission and two project-order anchors. The real Codex runtime used isolated local configuration with a loopback model endpoint. No personal accounts were used. |
+
+Opened the emulator via a disposable macOS app bundle with fresh guest storage. Used native macOS computer use for the initial Android tap, direct-pairing confirmation and desktop UI. After the macOS control call timed out mid-sequence, continued Android taps and screenshots through ADB against the same app and emulator. Used the isolated dev CLI to compare exact host session targets and status. Evidence names refer to private files with host identifiers redacted.
+
+| Check | Result | Observed behavior and evidence |
+| --- | --- | --- |
+| Running chat from Sessions | Passed | The row showed Archive with a stop warning and directions to restore from Archived. Cancel left the same chat running. Confirm stopped and archived that chat. Its linked mission became a standalone Android row. The host still showed the mission and its link to the archived chat. `01-running-row-menu.png` through `04-running-row-archive.png`. |
+| Stopped chat from Sessions and stale confirmation | Passed | The stopped chat still required confirmation and showed restore instructions. Resuming the same chat on the host dismissed the stale dialog and left it running and unarchived. After stopping it again, opening a fresh dialog and confirming archived it. `05-stopped-row-confirm.png` through `07-stopped-row-archived.png`, `07-host-archived.json`. |
+| Running chat from the terminal | Passed | The overflow opened Archive with a stop warning. Cancel kept the terminal open and the host session running. Confirm archived that session and returned to Projects. `08-terminal-running-menu.png` through `11-terminal-running-archive.png`, `10-terminal-host-after-cancel.json`. |
+| Stopped chat from the terminal | Passed | Tapping Archive in the stopped terminal applied it immediately and returned to Projects. The host listed the exact chat in Archived. `12-terminal-stopped-menu.png`, `13-terminal-stopped-immediate.png`, `13-host-archived.json`. |
+| Shell from Sessions and the terminal | Passed | Both entry points offered Close terminal and displayed the shell name and permanent effect on the host. Neither menu offered chat actions. Cancel left each original shell running. Confirm returned to Projects and the host reported each original session missing. `14-shell-row-menu.png` through `17-shell-row-closed.png`, `21-shell-terminal-menu.png` through `24-shell-terminal-closed.png`, and corresponding host results. |
+| Mission archive | Passed | The standalone mission's Archive prompted with mission-specific copy. Confirm removed the mission from Projects and put it in desktop Archived. Archived chat records were still present. `18-mission-confirm.png`, `19-mission-archived.png`, `20-desktop-archived.png`. |
+| Desktop restore | Passed | Restored one chat from each Android entry point via desktop Settings → Archived → Restore. Both reappeared in Android Projects and the host confirmed their original IDs and stopped state. `20-desktop-archived.png`, `25-desktop-restored-row-chat.png`, `26-desktop-restored-terminal-chat.png`, `26-restored-same-chat-ids.json`. |
+| Split row menu and pinning | Passed | The row used the split icon and the long-press sheet contained Rename, Pin and Move to project. Renaming updated the tab. Pin changed the saved tab and produced Unpin. Unpin returned the tab below the existing unpinned project row. `28-split-tab-menu.png`, `29-renamed-split-row.png`, `32-split-pinned.png`, `33-split-unpin-option.png`, `38-split-unpinned.png`. |
+| Move the split tab with pinned and unpinned neighbors | Passed | The picker showed the two projects, a current accent checkmark and a divider above No project. The unpinned split appended after the destination's existing unpinned tab and left the pinned anchor in place. After pinning, moving to No project and back to Alpha preserved the relative pinned order and both host shell sessions followed the tab. Current checkmarks followed Beta → Alpha → No project. `30-move-picker-current-beta.png` through `38-split-unpinned.png` and the matching host state snapshots. |
+| Close a selected non-primary pane | Passed | The pane switcher moved selection to the second shell. Its overflow confirmed Close terminal. The host reported the second session missing and the first shell still running in the original saved tab. Android showed the surviving terminal without a Back tap. Its pane switcher contained one shell, and one Back returned to Projects with the tab still reachable. `39-split-switcher-initial.png` through `45-back-to-projects.png`, `43-tab-id-preserved.txt`. |
+| Disconnect during a confirmation | Passed | With a stopped chat's Archive confirmation open, disabled both QA guest networks. Android dismissed the confirmation, displayed Offline above the cached list and left the named chat unarchived. Restoring both networks recovered LAN and the original row without replaying the action. `46-disconnect-confirm-before.png`, `47-disconnect-confirm-offline.png`, `48-disconnect-recovered.png`, `48-after-reconnect-archived.json`. |
+| Mixed shell and desktop-only Files pane | Passed | Adding Files on desktop changed Android's one-visible-shell row to the split icon and tab-only menu. The pane switcher listed the shell and tapping disabled Add pane left the switcher open. Confirming the shell close returned directly to Projects and the host reported the shell missing. The existing desktop Files pane still showed the scratch marker and opened it successfully. `50-desktop-files-and-shell.png` through `58-desktop-files-marker-open.png`. |
+| Action rejection banner | Skipped | Conditional check. The host accepted the valid actions. The stale and offline confirmations dismissed before submission. The coder's JVM host-store checks covered an action rejection. |
+| Foldable and physical devices | Skipped | The approved live scope was the single Compact emulator. |
+
+**Verdict — Passed.** All required live checks passed on the reviewed candidate. The conditional action rejection banner was outside the observed live paths.
+
+### Setup recovery and cleanup
+
+The first pairing attempt stopped at the local guard because it expected the address and port in one field. Verified the distinct LAN address and port fields and host fingerprint before opening the disposable pairing link. The first mixed-fixture lookup used the earlier custom Android title. The desktop Files split published the row as `zsh`, and the retry matched that row and the sole shell session on the host.
+
+Closed the QA Files pane, archived the remaining test chats, and removed the QA projects, crew and role. The isolated host subsequently stopped listing the six archived test chats after fixture removal. Same-ID desktop recovery had already been verified and recorded before cleanup. The archived test mission and its feed remained accessible. Verified zero live sessions, active missions, projects and device grants. Revoked the sole QA pairing, deleted temporary pairing transcripts, and stopped and unregistered the disposable emulator.
+
+The operator verified that the isolated dev Runner and daemon exited, the desktop bundle was unregistered, the LAN listener stopped and the emulator was absent. The desktop QA lock was released.

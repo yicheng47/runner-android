@@ -67,6 +67,8 @@ sealed interface SessionListItem {
         val runtime: String?,
         val cwd: String?,
         val paneCount: Int,
+        val isSplit: Boolean = false,
+        val singleSessionId: String? = null,
         override val status: Status,
         override val unread: Boolean,
         override val pinned: Boolean,
@@ -76,7 +78,10 @@ sealed interface SessionListItem {
     ) : SessionListItem {
         override val key: String = "tab:$tabId"
         override val isStoppedForAction: Boolean
-            get() = primarySessionStatus.effective() == Status.Stopped
+            get() = !isSplit &&
+                singleSessionId != null &&
+                kind == SessionKind.Chat &&
+                (primarySessionStatus.effective() == Status.Stopped || primarySessionStatus.effective() == Status.Error)
     }
 
     data class MissionRow(
@@ -232,9 +237,11 @@ object SessionsProjector {
         }
 
         // Single pass over missions: partition into linked-to-tab rollups vs standalone rows.
+        val missionMemberIds = HashSet<String>(overview.missions.size * 3)
         val linkedByTabId = HashMap<String, MutableList<MissionItem>>()
         val standaloneMissions = ArrayList<MissionItem>()
         for (mission in overview.missions) {
+            for (member in mission.members) missionMemberIds.add(member.session)
             val item = mission.toMissionItem(overview.sessions, projectNames)
             val linkedSession = mission.linkedChat?.takeIf { !it.archived }?.sessionId
             val parentTabId = linkedSession?.let { sessionToTabId[it] }
@@ -255,7 +262,7 @@ object SessionsProjector {
         // Single pass over tabs.
         overview.tabs.forEachIndexed { idx, tab ->
             val linked = linkedByTabId[tab.id].orEmpty()
-            val row = tab.toTabRow(overview.sessions, projectNames, linked)
+            val row = tab.toTabRow(overview.sessions, projectNames, linked, missionMemberIds)
             val key = SidebarNodeKind.Tab to tab.id
             val order = sidebarPos[key] ?: idx.toLong()
             if (row.pinned) {
@@ -347,9 +354,11 @@ object SessionsProjector {
             }
         }
 
+        val missionMemberIds = HashSet<String>(overview.missions.size * 3)
         val linkedByTabId = HashMap<String, MutableList<MissionItem>>()
         val standaloneMissions = ArrayList<MissionItem>()
         for (mission in overview.missions) {
+            for (member in mission.members) missionMemberIds.add(member.session)
             val item = mission.toMissionItem(overview.sessions, projectNames)
             val isActive = item.running ||
                 item.status.effective() == Status.NeedsYou ||
@@ -372,7 +381,7 @@ object SessionsProjector {
 
         overview.tabs.forEachIndexed { idx, tab ->
             val linked = linkedByTabId[tab.id].orEmpty()
-            val row = tab.toTabRow(overview.sessions, projectNames, linked)
+            val row = tab.toTabRow(overview.sessions, projectNames, linked, missionMemberIds)
             val key = SidebarNodeKind.Tab to tab.id
             if (row.pinned) {
                 val pOrder = pinnedPos[key] ?: sidebarPos[key] ?: idx.toLong()
@@ -418,9 +427,13 @@ object SessionsProjector {
         for (p in overview.projects) projectNames[p.id] = p.name
 
         val results = ArrayList<SearchResultItem>()
+        val missionMemberIds = HashSet<String>(overview.missions.size * 3)
+        for (mission in overview.missions) {
+            for (member in mission.members) missionMemberIds.add(member.session)
+        }
 
         for (tab in overview.tabs) {
-            val row = tab.toTabRow(overview.sessions, projectNames, emptyList())
+            val row = tab.toTabRow(overview.sessions, projectNames, emptyList(), missionMemberIds)
             if (needle.isEmpty() || matchesTab(row, needle)) {
                 results.add(SearchResultItem.SessionMatch(row))
             }
@@ -477,21 +490,39 @@ object SessionsProjector {
             (item.projectName?.lowercase()?.contains(needle) == true) ||
             (item.branch?.lowercase()?.contains(needle) == true)
 
-    private fun Tab.toTabRow(
+    internal fun Tab.toTabRow(
         sessions: Map<String, Session>,
         projectNames: Map<String, String>,
         linkedMissions: List<MissionItem>,
+        missionMemberIds: Set<String> = emptySet(),
     ): SessionListItem.TabRow {
-        val sessionIds = panes.sessionIds()
-        val tabSessions = sessionIds.mapNotNull { sessions[it] }
-        val primaryId = sessionIds.firstOrNull()
-        val primary = primaryId?.let { sessions[it] }
+        val rawPaneIds = panes.sessionIds()
+        val livePaneIds = rawPaneIds.filter { it in sessions }
+        val liveDrawerShellIds = shells.filter { it in sessions }
+        val split = isSplitTab(this)
+        val singleDirect = resolveSingleDirectSession(this, sessions, missionMemberIds)
+        val tabSessions = if (livePaneIds.isNotEmpty()) {
+            livePaneIds.mapNotNull { sessions[it] }
+        } else {
+            liveDrawerShellIds.mapNotNull { sessions[it] }
+        }
+        val primaryId = singleDirect?.sessionId
+            ?: livePaneIds.firstOrNull()
+            ?: liveDrawerShellIds.firstOrNull()
+            ?: rawPaneIds.firstOrNull()
+        val primary = singleDirect?.session ?: primaryId?.let { sessions[it] }
         val primaryStatus = primary?.status?.status ?: Status.Idle
         val effectiveStatus = pickWorstStatus(tabSessions.map { it.status.status }) ?: Status.Idle
         val anyUnread = tabSessions.any { it.status.unread }
         val branch = (primary?.checkout as? Checkout.Git)?.branch
         val rollup = computeRollup(linkedMissions)
-        val displayTitle = name.ifBlank { primary?.title ?: primary?.cwd ?: id }
+        val displayTitle = name.ifBlank { primary?.title?.ifBlank { null } ?: primary?.cwd?.ifBlank { null } ?: id }
+        val resolvedKind = when {
+            singleDirect != null -> singleDirect.session.kind
+            tabSessions.isNotEmpty() && tabSessions.all { it.kind == SessionKind.Shell } -> SessionKind.Shell
+            else -> primary?.kind ?: SessionKind.Chat
+        }
+        val visiblePaneCount = maxOf(panes.leafCount(), livePaneIds.size) + if (hasLocalFiles) 1 else 0
         return SessionListItem.TabRow(
             tabId = id,
             primarySessionId = primaryId,
@@ -500,11 +531,13 @@ object SessionsProjector {
             projectId = project,
             projectName = project?.let { projectNames[it] },
             branch = branch,
-            kind = primary?.kind ?: SessionKind.Chat,
+            kind = resolvedKind,
             roleHandle = primary?.roleHandle,
             runtime = primary?.runtime,
             cwd = primary?.cwd,
-            paneCount = sessionIds.size.coerceAtLeast(1),
+            paneCount = visiblePaneCount.coerceAtLeast(1),
+            isSplit = split,
+            singleSessionId = singleDirect?.sessionId,
             status = effectiveStatus,
             unread = anyUnread,
             pinned = pinned,
@@ -514,7 +547,7 @@ object SessionsProjector {
         )
     }
 
-    private fun Mission.toMissionItem(
+    internal fun Mission.toMissionItem(
         sessions: Map<String, Session>,
         projectNames: Map<String, String>,
     ): MissionItem {

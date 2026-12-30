@@ -31,9 +31,11 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -54,6 +56,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -82,6 +85,7 @@ import com.wycstudios.runner.android.models.companion.Catalog
 import com.wycstudios.runner.android.models.companion.CatalogCrew
 import com.wycstudios.runner.android.models.companion.CatalogRole
 import com.wycstudios.runner.android.models.companion.Overview
+import com.wycstudios.runner.android.models.companion.Project
 import com.wycstudios.runner.android.models.companion.SessionKind
 import com.wycstudios.runner.android.models.companion.Status
 import com.wycstudios.runner.android.services.connection.HostConnectionState
@@ -167,6 +171,16 @@ fun SessionsScreen(
         overview = overview,
     )
 
+    val online = connectionState is HostConnectionState.Connected
+    val hostFeatures = remember(connectionState) {
+        (connectionState as? HostConnectionState.Connected)?.welcome?.features.orEmpty().toSet()
+    }
+    val activeHostName = activeComputer?.name
+        ?: (connectionState as? HostConnectionState.Connected)?.welcome?.name
+        ?: stringResource(R.string.common_computer_fallback)
+    val latestHostFp by rememberUpdatedState(activeComputer?.fingerprint)
+    val actionGuard = remember { ActionInFlightGuard() }
+
     val sessionsView = navState.sessionsView == SessionsView.Projects || navState.sessionsView == SessionsView.Active
     val isTeamView = navState.sessionsView == SessionsView.Crews || navState.sessionsView == SessionsView.Roles
     val showLoading = isLoadingSessions && overview == null && (sessionsView || activeComputer == null)
@@ -176,11 +190,47 @@ fun SessionsScreen(
     var newMenuOpen by remember(showLoading) { mutableStateOf(false) }
     var hostSwitcherOpen by remember { mutableStateOf(false) }
     var teamFilterFocused by remember { mutableStateOf(false) }
-    var contextTarget by remember { mutableStateOf<SessionListItem?>(null) }
-    var renameTarget by remember { mutableStateOf<SessionListItem?>(null) }
+    var contextTarget by remember { mutableStateOf<PinnedRowTarget?>(null) }
+    var renameTarget by remember { mutableStateOf<PinnedRowTarget?>(null) }
+    var pendingConfirmation by remember { mutableStateOf<ActionConfirmation?>(null) }
     var actionFeedback by remember { mutableStateOf<String?>(null) }
     var hasLanGrant by remember { mutableStateOf(LocalNetworkPermission.hasGrant(context)) }
     var askedLanPermission by remember { mutableStateOf(false) }
+
+    fun openContextSheet(item: SessionListItem) {
+        val fp = activeComputer?.fingerprint ?: return
+        val actions = SessionRowActions.resolveActions(item, overview, hostFeatures, online)
+        if (actions.isEmpty()) return
+        contextTarget = SessionRowActions.pinTarget(fp, item)
+    }
+
+    fun dispatchSessionsAction(
+        originHostFp: String,
+        targetStore: HostStore,
+        wireAction: ValidatedWireAction,
+        fallbackErrorResId: Int,
+    ) {
+        val guardKey = "$originHostFp:${wireAction.inFlightKey}"
+        if (!actionGuard.tryAcquire(guardKey)) return
+        if (latestHostFp == originHostFp) {
+            actionFeedback = null
+        }
+        scope.launch {
+            try {
+                val res = targetStore.dispatchValidatedAction(wireAction)
+                res.onFailure { err ->
+                    if (latestHostFp == originHostFp) {
+                        actionFeedback = err.message ?: resources.getString(fallbackErrorResId)
+                    }
+                }
+                res.onSuccess {
+                    targetStore.refreshOverview()
+                }
+            } finally {
+                actionGuard.release(guardKey)
+            }
+        }
+    }
 
     val lanPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
@@ -208,7 +258,52 @@ fun SessionsScreen(
 
     LaunchedEffect(activeComputer?.fingerprint) {
         teamFilterFocused = false
+        contextTarget = null
+        renameTarget = null
+        pendingConfirmation = null
+        actionFeedback = null
         router.syncActiveHost(activeComputer?.fingerprint)
+    }
+
+    val liveContextItem = remember(contextTarget, activeComputer?.fingerprint, overview) {
+        val pinned = contextTarget ?: return@remember null
+        SessionRowActions.resolvePinnedItem(pinned, activeComputer?.fingerprint, overview)
+    }
+    val liveContextActions = remember(liveContextItem, overview, hostFeatures, online) {
+        liveContextItem?.let { SessionRowActions.resolveActions(it, overview, hostFeatures, online) }.orEmpty()
+    }
+    val liveRenameItem = remember(renameTarget, activeComputer?.fingerprint, overview) {
+        val pinned = renameTarget ?: return@remember null
+        SessionRowActions.resolvePinnedItem(pinned, activeComputer?.fingerprint, overview)
+    }
+
+    LaunchedEffect(contextTarget, liveContextItem, liveContextActions, online) {
+        val pinned = contextTarget ?: return@LaunchedEffect
+        if (!online || liveContextItem == null || liveContextActions.isEmpty()) {
+            contextTarget = null
+        } else if (pinned.showingMovePicker && SessionRowAction.MoveToProject !in liveContextActions) {
+            contextTarget = pinned.copy(showingMovePicker = false)
+        }
+    }
+
+    LaunchedEffect(renameTarget, liveRenameItem, online, hostFeatures) {
+        if (renameTarget != null && (!online || liveRenameItem == null || "rename" !in hostFeatures)) {
+            renameTarget = null
+        }
+    }
+
+    LaunchedEffect(pendingConfirmation, activeComputer?.fingerprint, overview, hostFeatures, online) {
+        val pending = pendingConfirmation ?: return@LaunchedEffect
+        if (SessionRowActions.validateConfirmation(
+                confirmation = pending,
+                activeHostFingerprint = activeComputer?.fingerprint,
+                overview = overview,
+                features = hostFeatures,
+                online = online,
+            ) == null
+        ) {
+            pendingConfirmation = null
+        }
     }
 
     LaunchedEffect(activeStore, connectionState is HostConnectionState.Connected, isTeamView, catalog == null) {
@@ -315,6 +410,23 @@ fun SessionsScreen(
                     },
                 )
 
+                if (!showLoading && actionFeedback != null) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 4.dp),
+                    ) {
+                        RunnerStatusBanner(
+                            title = stringResource(R.string.common_action_failed),
+                            body = actionFeedback!!,
+                            tone = BannerTone.Warning,
+                            icon = RunnerIcons.AlertTriangle,
+                            secondaryActionLabel = stringResource(R.string.common_dismiss),
+                            onSecondaryAction = { actionFeedback = null },
+                        )
+                    }
+                }
+
                 val contentBottomPad = 92.dp
                 LazyColumn(
                     state = listState,
@@ -340,19 +452,6 @@ fun SessionsScreen(
                                 icon = RunnerIcons.AlertTriangle,
                                 secondaryActionLabel = stringResource(R.string.common_dismiss),
                                 onSecondaryAction = { router.clearDeepLinkError() },
-                            )
-                        }
-                    }
-
-                    if (actionFeedback != null) {
-                        item(key = "action_feedback") {
-                            RunnerStatusBanner(
-                                title = stringResource(R.string.common_action_failed),
-                                body = actionFeedback!!,
-                                tone = BannerTone.Warning,
-                                icon = RunnerIcons.AlertTriangle,
-                                secondaryActionLabel = stringResource(R.string.common_dismiss),
-                                onSecondaryAction = { actionFeedback = null },
                             )
                         }
                     }
@@ -467,7 +566,7 @@ fun SessionsScreen(
                                                 val fp = activeComputer?.fingerprint ?: return@SessionRowBlock
                                                 router.navigate(Destination.Mission(fp, mission.id))
                                             },
-                                            onLongPress = { contextTarget = it },
+                                            onLongPress = ::openContextSheet,
                                         )
                                     }
                                 }
@@ -500,7 +599,7 @@ fun SessionsScreen(
                                                             val fp = activeComputer?.fingerprint ?: return@SessionRowBlock
                                                             router.navigate(Destination.Mission(fp, mission.id))
                                                         },
-                                                        onLongPress = { contextTarget = it },
+                                                        onLongPress = ::openContextSheet,
                                                     )
                                                 }
                                             }
@@ -527,7 +626,7 @@ fun SessionsScreen(
                                                 val fp = activeComputer?.fingerprint ?: return@SessionRowBlock
                                                 router.navigate(Destination.Mission(fp, mission.id))
                                             },
-                                            onLongPress = { contextTarget = it },
+                                            onLongPress = ::openContextSheet,
                                         )
                                     }
                                 }
@@ -569,7 +668,7 @@ fun SessionsScreen(
                                                 val fp = activeComputer?.fingerprint ?: return@SessionRowBlock
                                                 router.navigate(Destination.Mission(fp, mission.id))
                                             },
-                                            onLongPress = { contextTarget = it },
+                                            onLongPress = ::openContextSheet,
                                         )
                                     }
                                 }
@@ -592,7 +691,7 @@ fun SessionsScreen(
                                                 val fp = activeComputer?.fingerprint ?: return@SessionRowBlock
                                                 router.navigate(Destination.Mission(fp, mission.id))
                                             },
-                                            onLongPress = { contextTarget = it },
+                                            onLongPress = ::openContextSheet,
                                         )
                                     }
                                 }
@@ -612,7 +711,7 @@ fun SessionsScreen(
                                                 router.navigate(Destination.Terminal(fp, sid, tab.tabId))
                                             },
                                             onOpenMission = { },
-                                            onLongPress = { contextTarget = it },
+                                            onLongPress = ::openContextSheet,
                                         )
                                     }
                                 }
@@ -836,60 +935,152 @@ fun SessionsScreen(
         }
     }
 
-    val targetForActions = contextTarget
-    if (targetForActions != null && activeStore != null) {
+    val pinnedContext = contextTarget
+    val targetForActions = liveContextItem
+    val liveOverview = overview
+    if (pinnedContext != null && targetForActions != null && activeStore != null && liveOverview != null && liveContextActions.isNotEmpty()) {
+        val currentProjectId = remember(targetForActions, liveOverview) {
+            val tabRow = targetForActions as? SessionListItem.TabRow ?: return@remember null
+            val tab = liveOverview.tabs.firstOrNull { it.id == tabRow.tabId } ?: return@remember tabRow.projectId
+            SessionRowActions.currentTabProjectId(liveOverview, tab)
+        }
         SessionContextActionsSheet(
             item = targetForActions,
+            actions = liveContextActions,
+            showingMovePicker = pinnedContext.showingMovePicker,
+            projects = liveOverview.projects,
+            currentProjectId = currentProjectId,
             onDismiss = { contextTarget = null },
-            onRename = {
-                contextTarget = null
-                renameTarget = targetForActions
-            },
-            onTogglePin = {
-                contextTarget = null
-                scope.launch {
-                    val res = activeStore.pinTarget(targetForActions.actionTarget, !targetForActions.pinned)
-                    res.onFailure { actionFeedback = it.message ?: resources.getString(R.string.sessions_pin_failed) }
-                    res.onSuccess { activeStore.refreshOverview() }
-                }
-            },
-            onStopOrResume = {
-                contextTarget = null
-                scope.launch {
-                    val shouldResume = targetForActions.isStoppedForAction
-                    val res = when (targetForActions) {
-                        is SessionListItem.TabRow -> {
-                            val sid = targetForActions.primarySessionId
-                            if (sid == null) Result.failure(IllegalStateException(resources.getString(R.string.sessions_session_id_unavailable)))
-                            else if (shouldResume) activeStore.resumeSession(sid)
-                            else activeStore.stopSession(sid)
-                        }
-                        is SessionListItem.MissionRow -> {
-                            if (shouldResume) {
-                                activeStore.resumeMission(targetForActions.mission.id).map { }
-                            } else {
-                                activeStore.stopMission(targetForActions.mission.id)
-                            }
-                        }
+            onBackFromMovePicker = { contextTarget = pinnedContext.copy(showingMovePicker = false) },
+            onSelectAction = { action ->
+                when (action) {
+                    SessionRowAction.Rename -> {
+                        contextTarget = null
+                        val freshTarget = SessionRowActions.resolvePinnedItem(
+                            pinned = pinnedContext,
+                            activeHostFingerprint = activeComputer?.fingerprint,
+                            overview = activeStore.overview.value,
+                        ) ?: return@SessionContextActionsSheet
+                        renameTarget = SessionRowActions.pinTarget(pinnedContext.hostFingerprint, freshTarget)
                     }
-                    res.onFailure { actionFeedback = it.message ?: resources.getString(R.string.sessions_state_failed) }
-                    res.onSuccess { activeStore.refreshOverview() }
+                    SessionRowAction.MoveToProject -> {
+                        if (SessionRowActions.resolvePinnedItem(
+                                pinned = pinnedContext,
+                                activeHostFingerprint = activeComputer?.fingerprint,
+                                overview = activeStore.overview.value,
+                            ) == null
+                        ) {
+                            contextTarget = null
+                            return@SessionContextActionsSheet
+                        }
+                        contextTarget = pinnedContext.copy(showingMovePicker = true)
+                    }
+                    SessionRowAction.Pin,
+                    SessionRowAction.Stop,
+                    SessionRowAction.Resume,
+                    -> {
+                        contextTarget = null
+                        val validated = SessionRowActions.validateDirectAction(
+                            pinned = pinnedContext,
+                            action = action,
+                            activeHostFingerprint = activeComputer?.fingerprint,
+                            overview = activeStore.overview.value,
+                            features = hostFeatures,
+                            online = online,
+                        ) ?: return@SessionContextActionsSheet
+                        val fallbackRes = if (action == SessionRowAction.Pin) {
+                            R.string.sessions_pin_failed
+                        } else {
+                            R.string.sessions_state_failed
+                        }
+                        dispatchSessionsAction(pinnedContext.hostFingerprint, activeStore, validated, fallbackRes)
+                    }
+                    SessionRowAction.ArchiveChat,
+                    SessionRowAction.CloseTerminal,
+                    SessionRowAction.ArchiveMission,
+                    -> {
+                        contextTarget = null
+                        val freshOverview = activeStore.overview.value
+                        val freshTarget = SessionRowActions.resolvePinnedItem(
+                            pinned = pinnedContext,
+                            activeHostFingerprint = activeComputer?.fingerprint,
+                            overview = freshOverview,
+                        ) ?: return@SessionContextActionsSheet
+                        pendingConfirmation = SessionRowActions.buildConfirmation(
+                            item = freshTarget,
+                            action = action,
+                            hostFingerprint = pinnedContext.hostFingerprint,
+                            hostName = activeHostName,
+                            overview = freshOverview,
+                            features = hostFeatures,
+                            online = online,
+                        )
+                    }
                 }
             },
-            onArchive = {
+            onSelectMoveProject = { destinationProjectId ->
                 contextTarget = null
-                scope.launch {
-                    val res = activeStore.archiveTarget(targetForActions.actionTarget)
-                    res.onFailure { actionFeedback = it.message ?: resources.getString(R.string.sessions_archive_failed) }
-                    res.onSuccess { activeStore.refreshOverview() }
-                }
+                val tabRow = targetForActions as? SessionListItem.TabRow ?: return@SessionContextActionsSheet
+                val validated = SessionRowActions.validateMove(
+                    tabId = tabRow.tabId,
+                    destinationProjectId = destinationProjectId,
+                    hostFingerprint = pinnedContext.hostFingerprint,
+                    activeHostFingerprint = activeComputer?.fingerprint,
+                    overview = activeStore.overview.value,
+                    features = hostFeatures,
+                    online = online,
+                    expectedSingleSessionId = pinnedContext.expectedSingleSessionId,
+                    expectedSingleSessionKind = pinnedContext.expectedSingleSessionKind,
+                    enforceSingleSessionPin = true,
+                ) ?: return@SessionContextActionsSheet
+                dispatchSessionsAction(
+                    originHostFp = pinnedContext.hostFingerprint,
+                    targetStore = activeStore,
+                    wireAction = validated,
+                    fallbackErrorResId = R.string.sessions_move_failed,
+                )
             },
         )
     }
 
-    val targetForRename = renameTarget
-    if (targetForRename != null && activeStore != null) {
-        var newName by remember(targetForRename.key) { mutableStateOf(targetForRename.title) }
+    val activeConfirmation = pendingConfirmation
+    if (activeConfirmation != null && activeStore != null) {
+        ActionConfirmationDialog(
+            confirmation = activeConfirmation,
+            onDismiss = { pendingConfirmation = null },
+            onConfirm = {
+                pendingConfirmation = null
+                val validated = SessionRowActions.validateConfirmation(
+                    confirmation = activeConfirmation,
+                    activeHostFingerprint = activeComputer?.fingerprint,
+                    overview = activeStore.overview.value,
+                    features = hostFeatures,
+                    online = online,
+                ) ?: return@ActionConfirmationDialog
+                val fallbackRes = when (validated) {
+                    is ValidatedWireAction.CloseShell -> R.string.sessions_close_terminal_failed
+                    else -> R.string.sessions_archive_failed
+                }
+                dispatchSessionsAction(
+                    originHostFp = activeConfirmation.hostFingerprint,
+                    targetStore = activeStore,
+                    wireAction = validated,
+                    fallbackErrorResId = fallbackRes,
+                )
+            },
+        )
+    }
+
+    val pinnedRename = renameTarget
+    val targetForRename = liveRenameItem
+    if (pinnedRename != null && targetForRename != null && activeStore != null) {
+        var newName by remember(
+            pinnedRename.hostFingerprint,
+            pinnedRename.itemKey,
+            pinnedRename.expectedSingleSessionId,
+        ) {
+            mutableStateOf(targetForRename.title)
+        }
         AlertDialog(
             onDismissRequest = { renameTarget = null },
             containerColor = colors.panel,
@@ -906,15 +1097,25 @@ fun SessionsScreen(
             },
             confirmButton = {
                 TextButton(
-                    enabled = newName.trim().isNotEmpty(),
+                    enabled = online && newName.trim().isNotEmpty(),
                     onClick = {
                         val trimmed = newName.trim()
                         renameTarget = null
-                        scope.launch {
-                            val res = activeStore.renameTarget(targetForRename.actionTarget, trimmed)
-                            res.onFailure { actionFeedback = it.message ?: resources.getString(R.string.sessions_rename_failed) }
-                            res.onSuccess { activeStore.refreshOverview() }
-                        }
+                        val validated = SessionRowActions.validateDirectAction(
+                            pinned = pinnedRename,
+                            action = SessionRowAction.Rename,
+                            activeHostFingerprint = activeComputer?.fingerprint,
+                            overview = activeStore.overview.value,
+                            features = hostFeatures,
+                            online = online,
+                            newName = trimmed,
+                        ) ?: return@TextButton
+                        dispatchSessionsAction(
+                            originHostFp = pinnedRename.hostFingerprint,
+                            targetStore = activeStore,
+                            wireAction = validated,
+                            fallbackErrorResId = R.string.sessions_rename_failed,
+                        )
                     },
                 ) {
                     Text(stringResource(R.string.common_save), color = colors.accent)
@@ -1712,6 +1913,12 @@ private fun SessionRowBlock(
                 is SessionListItem.TabRow -> {
                     val stopped = item.status.effective() == Status.Stopped
                     when {
+                        item.isSplit -> Icon(
+                            imageVector = RunnerIcons.Columns2,
+                            contentDescription = stringResource(R.string.sessions_split_tab_cd),
+                            tint = if (stopped) colors.fg3 else colors.fg2,
+                            modifier = Modifier.size(18.dp),
+                        )
                         !item.roleHandle.isNullOrBlank() -> RoleAvatar(
                             seed = item.roleHandle,
                             size = 22.dp,
@@ -2439,56 +2646,152 @@ private fun FloatingSessionsBottomBar(
 @Composable
 private fun SessionContextActionsSheet(
     item: SessionListItem,
+    actions: List<SessionRowAction>,
+    showingMovePicker: Boolean,
+    projects: List<Project>,
+    currentProjectId: String?,
     onDismiss: () -> Unit,
-    onRename: () -> Unit,
-    onTogglePin: () -> Unit,
-    onStopOrResume: () -> Unit,
-    onArchive: () -> Unit,
+    onBackFromMovePicker: () -> Unit,
+    onSelectAction: (SessionRowAction) -> Unit,
+    onSelectMoveProject: (String?) -> Unit,
 ) {
     val colors = RunnerThemeTokens.colors
-    val stopped = item.isStoppedForAction
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = colors.panel,
         contentColor = colors.fg,
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            Text(
-                text = item.title,
-                style = MaterialTheme.typography.titleMedium,
-                color = colors.fg,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(bottom = 8.dp),
-            )
-            ContextActionRow(
-                icon = RunnerIcons.Edit,
-                label = stringResource(R.string.common_rename),
-                onClick = onRename,
-            )
-            ContextActionRow(
-                icon = RunnerIcons.Pin,
-                label = if (item.pinned) stringResource(R.string.sessions_action_unpin) else stringResource(R.string.sessions_action_pin),
-                onClick = onTogglePin,
-            )
-            ContextActionRow(
-                icon = if (stopped) RunnerIcons.Play else RunnerIcons.StopSquare,
-                label = if (stopped) stringResource(R.string.common_resume) else stringResource(R.string.common_stop),
-                onClick = onStopOrResume,
-            )
-            ContextActionRow(
-                icon = RunnerIcons.Archive,
-                label = stringResource(R.string.common_archive),
-                tint = colors.danger,
-                onClick = onArchive,
-            )
-            Spacer(modifier = Modifier.height(16.dp))
+        if (showingMovePicker && item is SessionListItem.TabRow) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .clickable(onClick = onBackFromMovePicker),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = RunnerIcons.ArrowLeft,
+                            contentDescription = stringResource(R.string.common_back),
+                            tint = colors.fg,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    Text(
+                        text = stringResource(R.string.sessions_action_move_to_project),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = colors.fg,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 360.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    for (project in projects) {
+                        ContextActionRow(
+                            icon = RunnerIcons.Folder,
+                            label = project.name,
+                            selected = project.id == currentProjectId,
+                            onClick = { onSelectMoveProject(project.id) },
+                        )
+                    }
+                    if (projects.isNotEmpty()) {
+                        HorizontalDivider(
+                            color = colors.line,
+                            modifier = Modifier.padding(vertical = 4.dp),
+                        )
+                    }
+                    ContextActionRow(
+                        icon = RunnerIcons.History,
+                        label = stringResource(R.string.sessions_move_no_project),
+                        selected = currentProjectId == null,
+                        onClick = { onSelectMoveProject(null) },
+                    )
+                }
+                Spacer(modifier = Modifier.height(16.dp))
+            }
+        } else {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    text = item.title,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = colors.fg,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(bottom = 8.dp),
+                )
+                for (action in actions) {
+                    when (action) {
+                        SessionRowAction.Rename -> ContextActionRow(
+                            icon = RunnerIcons.Edit,
+                            label = stringResource(R.string.common_rename),
+                            onClick = { onSelectAction(action) },
+                        )
+                        SessionRowAction.Pin -> ContextActionRow(
+                            icon = RunnerIcons.Pin,
+                            label = if (item.pinned) {
+                                stringResource(R.string.sessions_action_unpin)
+                            } else {
+                                stringResource(R.string.sessions_action_pin)
+                            },
+                            onClick = { onSelectAction(action) },
+                        )
+                        SessionRowAction.MoveToProject -> ContextActionRow(
+                            icon = RunnerIcons.FolderInput,
+                            label = stringResource(R.string.sessions_action_move_to_project),
+                            onClick = { onSelectAction(action) },
+                        )
+                        SessionRowAction.Stop -> ContextActionRow(
+                            icon = RunnerIcons.StopSquare,
+                            label = stringResource(R.string.common_stop),
+                            onClick = { onSelectAction(action) },
+                        )
+                        SessionRowAction.Resume -> ContextActionRow(
+                            icon = RunnerIcons.Play,
+                            label = stringResource(R.string.common_resume),
+                            onClick = { onSelectAction(action) },
+                        )
+                        SessionRowAction.ArchiveChat,
+                        SessionRowAction.ArchiveMission,
+                        -> ContextActionRow(
+                            icon = RunnerIcons.Archive,
+                            label = stringResource(R.string.common_archive),
+                            tint = colors.danger,
+                            onClick = { onSelectAction(action) },
+                        )
+                        SessionRowAction.CloseTerminal -> ContextActionRow(
+                            icon = RunnerIcons.CircleX,
+                            label = stringResource(R.string.sessions_action_close_terminal),
+                            tint = colors.danger,
+                            onClick = { onSelectAction(action) },
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(16.dp))
+            }
         }
     }
 }
@@ -2498,8 +2801,10 @@ private fun ContextActionRow(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     label: String,
     tint: androidx.compose.ui.graphics.Color = RunnerThemeTokens.colors.fg,
+    selected: Boolean = false,
     onClick: () -> Unit,
 ) {
+    val colors = RunnerThemeTokens.colors
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -2510,7 +2815,22 @@ private fun ContextActionRow(
         horizontalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         Icon(icon, null, tint = tint, modifier = Modifier.size(18.dp))
-        Text(text = label, style = MaterialTheme.typography.bodyLarge, color = tint)
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyLarge,
+            color = tint,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        if (selected) {
+            Icon(
+                imageVector = RunnerIcons.Check,
+                contentDescription = stringResource(R.string.common_selected),
+                tint = colors.accent,
+                modifier = Modifier.size(18.dp),
+            )
+        }
     }
 }
 

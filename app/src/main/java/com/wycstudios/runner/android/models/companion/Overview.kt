@@ -194,6 +194,7 @@ data class Project(
     val name: String,
 )
 
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class Tab(
     val id: String,
@@ -202,6 +203,8 @@ data class Tab(
     val pinned: Boolean,
     val panes: Pane,
     val shells: List<String>,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val hasLocalFiles: Boolean = false,
 )
 
 @Serializable(with = PaneSerializer::class)

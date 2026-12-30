@@ -167,7 +167,10 @@ fun RunnerShell(container: RunnerContainer) {
                 )
 
                 is Destination.Terminal -> key(dest.hostFingerprint, dest.sessionId) {
+                    val hostName = computers.firstOrNull { it.fingerprint == dest.hostFingerprint }?.name
+                        ?: stringResource(R.string.common_computer_fallback)
                     TerminalScreen(
+                        hostName = hostName,
                         host = container.hosts.hostStoreFor(dest.hostFingerprint),
                         onReconnect = {
                             container.keepAliveController.onUserInitiatedConnect()

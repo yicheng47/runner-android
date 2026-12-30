@@ -991,6 +991,17 @@ class HostStore(
         }.map { }
     }
 
+    suspend fun moveTarget(
+        target: ActionTarget,
+        project: String?,
+        order: List<ActionTarget>,
+    ): Result<Unit> {
+        val client = boundClient ?: return Result.failure(IllegalStateException("Host is not connected."))
+        return client.request { id ->
+            ClientMessage.Action(ActionRequest.Move(id = id, target = target, project = project, order = order))
+        }.map { }
+    }
+
     suspend fun archiveTarget(target: ActionTarget, withMissions: Boolean = false): Result<Unit> {
         val client = boundClient ?: return Result.failure(IllegalStateException("Host is not connected."))
         return client.request { id ->
